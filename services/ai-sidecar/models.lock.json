@@ -1,0 +1,214 @@
+{
+  "transnet": {
+    "repo": "edgetools/transnetv2",
+    "revision": "4b2cef0e4f246904228785e9f0a693a2363e0a6b",
+    "files": {
+      "transnetv2.onnx": {
+        "size": 31250929,
+        "sha256": "c4d54a682bace32f25136ef83ca2c9d403e8f8193775efeb995172a0d95a8e0c"
+      }
+    }
+  },
+  "demucs": {
+    "repo": "smank/htdemucs-onnx",
+    "revision": "fb1fd25aa6260c253d86bbb4aa26b73aebc79f10",
+    "files": {
+      "htdemucs.onnx": {
+        "size": 304321552,
+        "sha256": "d2b401f322558cd57d67a752ed7be3fa55178a0626011eda8ac7bb74e17280c0"
+      }
+    }
+  },
+  "clap": {
+    "repo": "laion/clap-htsat-unfused",
+    "revision": "8fa0f1c6d0433df6e97c127f64b2a1d6c0dcda8a",
+    "files": {
+      "config.json": {
+        "size": 5390,
+        "sha256": "9efb9557bc804f2ca6e394486af2e45dfed0b18554909735a99c6220b84e4288"
+      },
+      "merges.txt": {
+        "size": 456356,
+        "sha256": "fe36cab26d4f4421ed725e10a2e9ddb7f799449c603a96e7f29b5a3c82a95862"
+      },
+      "preprocessor_config.json": {
+        "size": 541,
+        "sha256": "9739f58296aa6f9ac18008fd0150fb2649bc554985fbde86d0a4041c882ac753"
+      },
+      "pytorch_model.bin": {
+        "size": 614525833,
+        "sha256": "1cd3c601bc4afe0fa87be3de4c13dd2cfadd249fac1e29acf74a9b296c3219bb"
+      },
+      "special_tokens_map.json": {
+        "size": 280,
+        "sha256": "06e405a36dfe4b9604f484f6a1e619af1a7f7d09e34a8555eb0b77b66318067f"
+      },
+      "tokenizer_config.json": {
+        "size": 384,
+        "sha256": "377f91458f7729a4574a84c77bdce67dbc3c58c1a345a29bbf8c4eb1307948a3"
+      },
+      "vocab.json": {
+        "size": 798293,
+        "sha256": "ed19656ea1707df69134c4af35c8ceda2cc9860bf2c3495026153a133670ab5e"
+      }
+    }
+  },
+  "birefnet": {
+    "repo": "onnx-community/BiRefNet_lite-ONNX",
+    "revision": "de15b22ba131738a16dff04aab8bdf8dc32e3ac1",
+    "files": {
+      "onnx/model.onnx": {
+        "size": 224005088,
+        "sha256": "5600024376f572a557870a5eb0afb1e5961636bef4e1e22132025467d0f03333"
+      },
+      "preprocessor_config.json": {
+        "size": 391,
+        "sha256": "447d9ccb2c4129ab0ca045fc293e7d79dbc45e293ac1e94818d865db77f65a54"
+      }
+    }
+  },
+  "punkt": {
+    "repo": "RedHatAI/nltk-punkt-tab",
+    "revision": "c677a47506d03f8873bd35d77333dd18915beb7f",
+    "files": {
+      "english/abbrev_types.txt": {
+        "size": 619,
+        "sha256": "92a3e070f43d9b4c5534758ca40ad7343b04e7e29bfe0c2eb658a39445a4f779"
+      },
+      "english/collocations.tab": {
+        "size": 594,
+        "sha256": "8e2da1225e4dd2cc9dba261ee231ccb134859e21b46006e7f472c5ee269af0cf"
+      },
+      "english/ortho_context.tab": {
+        "size": 236303,
+        "sha256": "4bbcca25ed3d3f06c02402abf8419b9f033b8adc06e7b482eca4e45f81a5dc4c"
+      },
+      "english/sent_starters.txt": {
+        "size": 241,
+        "sha256": "f3f8535483e1dba487241b764945168123bca3209a9645e59acd1225dc76edac"
+      }
+    }
+  },
+  "qwen": {
+    "repo": "Qwen/Qwen2.5-0.5B-Instruct",
+    "revision": "7ae557604adf67be50417f59c2c2f167def9a775",
+    "files": {
+      "config.json": {
+        "size": 659,
+        "sha256": "18e18afcaccafade98daf13a54092927904649e1dd4eba8299ab717d5d94ff45"
+      },
+      "generation_config.json": {
+        "size": 242,
+        "sha256": "e558847a8b4402616f1273797b015104dc266fe4b520056fca88823ba8f8ebe6"
+      },
+      "model.safetensors": {
+        "size": 988097824,
+        "sha256": "fdf756fa7fcbe7404d5c60e26bff1a0c8b8aa1f72ced49e7dd0210fe288fb7fe"
+      },
+      "merges.txt": {
+        "size": 1671839,
+        "sha256": "599bab54075088774b1733fde865d5bd747cbcc7a547c5bc12610e874e26f5e3"
+      },
+      "vocab.json": {
+        "size": 2776833,
+        "sha256": "ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910"
+      },
+      "tokenizer_config.json": {
+        "size": 7305,
+        "sha256": "5b5d4f65d0acd3b2d56a35b56d374a36cbc1c8fa5cf3b3febbbfabf22f359583"
+      }
+    }
+  },
+  "sensevoice": {
+    "repo": "csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17",
+    "revision": "2365baeacb507f821a0c8120fcee3d484dba7a07",
+    "files": {
+      "model.int8.onnx": {
+        "size": 239233841,
+        "sha256": "c71f0ce00bec95b07744e116345e33d8cbbe08cef896382cf907bf4b51a2cd51"
+      },
+      "tokens.txt": {
+        "size": 315894,
+        "sha256": "f449eb28dc567533d7fa59be34e2abca8784f771850c78a47fb731a31429a1dc"
+      }
+    }
+  },
+  "whisper": {
+    "repo": "Systran/faster-whisper-base",
+    "revision": "ebe41f70d5b6dfa9166e2c581c45c9c0cfc57b66",
+    "files": {
+      "config.json": {
+        "size": 2309,
+        "sha256": "56a6d8110d311f19c8f0471e562832c7527f146b567275bfca59fcf7c184da9a"
+      },
+      "model.bin": {
+        "size": 145217532,
+        "sha256": "d01c3014881c9c6f3133c182f3d2887eb6ca1c789a7538c5c007196857a0a6a9"
+      },
+      "tokenizer.json": {
+        "size": 2203239,
+        "sha256": "fb7b63191e9bb045082c79fd742a3106a12c99513ab30df4a0d47fa6cb6fd0ab"
+      },
+      "vocabulary.txt": {
+        "size": 459861,
+        "sha256": "34ce3fe1c5041027b3f8d42912270993f986dbc4bb34cf27f951e34a1e453913"
+      }
+    }
+  },
+  "align-zh": {
+    "repo": "jonatasgrosman/wav2vec2-large-xlsr-53-chinese-zh-cn",
+    "revision": "99ccb2737be22b8bb50dcfcc39ad4d567fb90cfd",
+    "files": {
+      "config.json": {
+        "size": 1567,
+        "sha256": "9af98614e322a5300c75605227d93c98af0c8f78754aba1dfc279166688afddd"
+      },
+      "preprocessor_config.json": {
+        "size": 158,
+        "sha256": "c403ce09975b90dff0dd8302c42d422e9de1f166cd7772df23490069893cb0cf"
+      },
+      "pytorch_model.bin": {
+        "size": 1276296151,
+        "sha256": "de031fd4b29e0c0667e5346450fadfe1326c89936b888b59c4ede608db763ee4"
+      },
+      "special_tokens_map.json": {
+        "size": 85,
+        "sha256": "bb7068de1150661a10b55f9e4b12a0e77af8bf91f5e45e1b58afaf1d0e17f675"
+      },
+      "vocab.json": {
+        "size": 44357,
+        "sha256": "33fea3444869c2cd2433f59da079b04ce91515f946d21fe1b0ff3825398bcec7"
+      }
+    }
+  },
+  "align-en": {
+    "repo": "facebook/wav2vec2-base-960h",
+    "revision": "22aad52d435eb6dbaf354bdad9b0da84ce7d6156",
+    "files": {
+      "config.json": {
+        "size": 1596,
+        "sha256": "d3ec255c063d9f95057b553b19c20135b259875834a4fe9deb218a6be25b4cf3"
+      },
+      "preprocessor_config.json": {
+        "size": 159,
+        "sha256": "b225d617c025463b9e157e06afea8b90dc7078fc70b013c533328423e0486b4a"
+      },
+      "model.safetensors": {
+        "size": 377607901,
+        "sha256": "8aa76ab2243c81747a1f832954586bc566090c83a0ac167df6f31f0fa917d74a"
+      },
+      "special_tokens_map.json": {
+        "size": 85,
+        "sha256": "bb7068de1150661a10b55f9e4b12a0e77af8bf91f5e45e1b58afaf1d0e17f675"
+      },
+      "vocab.json": {
+        "size": 291,
+        "sha256": "19727f8944fe6459fc3f240ae2c198395b740f6a029bd23e06656266b83bcf64"
+      },
+      "tokenizer_config.json": {
+        "size": 163,
+        "sha256": "dc790594f5bc351a4311c6624f40acd95850d4aaf2a5cb3c656c9b610720b608"
+      }
+    }
+  }
+}

@@ -1,0 +1,652 @@
+import { randomUUID } from 'node:crypto'
+import { copyFile, mkdir, rename, rm, stat } from 'node:fs/promises'
+import { join } from 'node:path'
+import { z } from 'zod'
+import {
+  SECOND,
+  evidence,
+  semanticHit,
+  speech,
+  ticks,
+  type MediaAsset,
+  type Reference,
+  type StudioCommand,
+  type Transcript,
+} from '@lumia/core-schema'
+import { checksum, type MediaTools } from './tools'
+import { inputFile, seconds, withTemp, importOne, waveform, type Progress } from './media'
+import { Links } from './links'
+import type { Sidecar } from './sidecar'
+import { archiveEntry, Skills } from './skills'
+
+interface Heat {
+  start_time: number
+  end_time: number
+  value: number
+  reason?: string
+}
+interface Video extends Reference {
+  file?: string
+  platform: string
+  cookie?: string
+  heat: Heat[]
+  audio: boolean
+  assetId?: string
+}
+export type Task = { signal: AbortSignal; report: Progress }
+const step =
+  (task: Task, from: number, to: number): Progress =>
+  (value, stage) =>
+    task.report(from + (to - from) * value, stage)
+export function highlights(
+  duration: number,
+  heat: Heat[],
+  cuts: number[],
+  transcript?: Transcript,
+  peaks?: number[],
+  offset = 0,
+  span = duration,
+) {
+  const last = Math.max(0, duration - 5 * SECOND)
+  const candidates: { at: number; reason: string; score: number }[] = []
+  const add = (at: number, score: number, reason: string) => {
+    const start = Math.round(Math.min(last, Math.max(0, at - 2 * SECOND)))
+    const existing = candidates.find((c) => Math.abs(c.at - start) < 2 * SECOND)
+    if (!existing) candidates.push({ at: start, score, reason })
+    else if (!existing.reason.includes(reason)) {
+      existing.score += score
+      existing.reason += ' / ' + reason
+    }
+  }
+  for (const h of [...heat].sort((a, b) => b.value - a.value).slice(0, 30))
+    add(h.start_time * SECOND, 3 * h.value, h.reason ?? '观看热度')
+  for (const s of transcript?.segments ?? [])
+    add(
+      s.start,
+      Math.min(2, (s.text.length * SECOND) / (s.end - s.start) / 5) + Number(/[!！?？哈]/.test(s.text)),
+      '语音峰值',
+    )
+  for (const c of cuts) add(c, 1.5, '镜头切换')
+  if (peaks)
+    peaks
+      .map((v, i) => ({ v, i }))
+      .sort((a, b) => b.v - a.v)
+      .slice(0, 24)
+      .filter((s) => s.v > 0.02)
+      .forEach(({ i, v }) => add(offset + (i * span) / peaks.length, v, '音量峰值'))
+  return candidates
+    .sort((a, b) => b.score - a.score)
+    .slice(0, 6)
+    .map((c) => ({ at: c.at, reason: c.reason }))
+}
+const shotResult = z.object({ cuts: z.array(ticks), transitions: z.array(ticks) })
+const stems = ['drums', 'bass', 'other', 'vocals'] as const
+export class StudioMedia {
+  private videos = new Map<string, Video>()
+  private previews = new Map<string, string>()
+  private generated = new Set<string>()
+  private links: Links
+  constructor(
+    readonly skills: Skills,
+    readonly tools: MediaTools,
+    readonly ai: Sidecar,
+    readonly directory: () => string,
+    readonly media: Map<string, MediaAsset>,
+    readonly transcripts: () => Transcript[],
+  ) {
+    this.links = new Links(() => ai.python(), tools.folder)
+  }
+  get cache() {
+    return join(this.directory(), 'cache')
+  }
+  getFile(key: string) {
+    return this.previews.get(key)
+  }
+  async close() {
+    this.previews.clear()
+    this.videos.clear()
+    await Promise.allSettled([...this.generated].map((path) => rm(path, { force: true })))
+    this.generated.clear()
+  }
+  private previewFile(name: string) {
+    const path = join(this.cache, name)
+    this.generated.add(path)
+    return path
+  }
+  private register(file: string) {
+    const key = randomUUID()
+    this.previews.set(key, file)
+    return key
+  }
+  private async clip(input: string, output: string, at: number, length: number, signal: AbortSignal) {
+    await this.tools.ffmpeg(
+      [
+        '-v',
+        'error',
+        '-ss',
+        seconds(at),
+        ...inputFile(input),
+        '-t',
+        seconds(length),
+        '-map',
+        '0:V:0',
+        '-map',
+        '0:a:0?',
+        '-vf',
+        "scale='min(iw,960)':'min(ih,540)':force_original_aspect_ratio=decrease:force_divisible_by=2,fps=30,setsar=1",
+        '-c:v',
+        'libx264',
+        '-preset',
+        'veryfast',
+        '-crf',
+        '19',
+        '-pix_fmt',
+        'yuv420p',
+        '-g',
+        '30',
+        '-c:a',
+        'aac',
+        '-movflags',
+        '+faststart',
+        output,
+      ],
+      { signal, cwd: this.cache, timeout: 180000 },
+    )
+    const meta = await this.tools.probe(output, signal)
+    const video = meta.streams.find((s) => s.codec_type === 'video')
+    if (!video || Number(video.duration) < length / SECOND - 0.08)
+      throw Error('源片段长度不足，请调整区间或改用本地文件')
+    return meta.streams.some((s) => s.codec_type === 'audio')
+  }
+  private remember(v: Video): Reference {
+    this.videos.set(v.id, v)
+    return {
+      id: v.id,
+      name: v.name,
+      offset: v.offset,
+      duration: v.duration,
+      preview: v.preview,
+      url: v.url,
+      candidates: v.candidates,
+    }
+  }
+  async local(file: string, task: Task, asset?: MediaAsset) {
+    const { signal, report } = task
+    report(0.05, '读取本地视频')
+    const data = await this.tools.probe(file, signal)
+    const video = data.streams.find((s) => s.codec_type === 'video' && !s.disposition?.attached_pic)
+    const duration = Math.round((Number(video?.duration) || Number(data.format.duration)) * SECOND)
+    if (!video || !Number.isFinite(duration) || duration < 5 * SECOND) throw Error('请选择至少 5 秒的视频')
+    const id = randomUUID()
+    let preview = asset?.proxyPath
+    if (!preview || !(await stat(preview).catch(() => null))) {
+      if (
+        data.format.format_name.includes('mp4') &&
+        video.codec_name === 'h264' &&
+        file.toLowerCase().endsWith('.mp4') &&
+        (video.height ?? 0) <= 1080
+      )
+        preview = file
+      else {
+        report(0.18, '生成低清预览')
+        preview = this.previewFile(id + '.mp4')
+        await this.clip(file, preview, 0, duration, signal)
+      }
+    }
+    const transcript = this.transcripts().find((t) => t.assetId === asset?.id)
+    return this.remember({
+      id,
+      name: asset?.name ?? file.split(/[\\/]/).pop()!,
+      assetId: asset?.id,
+      platform: '本地',
+      file,
+      preview: this.register(preview),
+      duration,
+      offset: 0,
+      heat: [],
+      audio: data.streams.some((s) => s.codec_type === 'audio'),
+      candidates: highlights(duration, [], [], transcript, asset?.waveform),
+    })
+  }
+  async link(url: string, cookie: string | undefined, at: number, task: Task) {
+    const { signal, report } = task
+    return withTemp(this.cache, async (dir) => {
+      report(0.05, '读取链接信息')
+      const meta = await this.links.metadata(dir, url, cookie, signal)
+      if (meta.duration < 5 * SECOND) throw Error('视频短于 5 秒')
+      const offset = Math.min(Math.max(0, meta.duration - 5 * SECOND), at)
+      const end = Math.min(meta.duration, offset + 15 * SECOND)
+      const id = randomUUID()
+      report(0.25, '下载预览区间')
+      const download = await this.links.download(dir, url, cookie, offset, end, meta.duration, signal)
+      const preview = this.previewFile(id + '.mp4')
+      report(0.82, '精确裁切预览')
+      const audio = await this.clip(download.file, preview, download.trim, end - offset, signal)
+      return this.remember({
+        ...meta,
+        id,
+        url,
+        cookie,
+        audio,
+        offset,
+        preview: this.register(preview),
+        candidates: highlights(meta.duration, meta.heat, []),
+      })
+    })
+  }
+  async capture(command: Extract<StudioCommand, { action: 'capture' }>, task: Task) {
+    const { signal, report } = task
+    const video = this.videos.get(command.referenceId)
+    const { startTicks, endTicks, skillId, revision, title, tags, note } = command
+    if (!video || endTicks > video.duration) throw Error('参考视频或区间无效')
+    const id = randomUUID()
+    return withTemp(this.cache, async (dir) => {
+      report(0.1, '准备片段')
+      const source = video.file
+        ? { file: video.file, trim: startTicks }
+        : await this.links.download(
+            dir,
+            video.url!,
+            video.cookie,
+            startTicks,
+            endTicks,
+            video.duration,
+            signal,
+          )
+      const clip = join(dir, 'clip.mp4')
+      report(0.35, '精确裁切凭证')
+      const hasAudio = await this.clip(source.file, clip, source.trim, endTicks - startTicks, signal)
+      const previewClipPath = 'clips/' + id + '.mp4'
+      const item = evidence.parse({
+        schemaVersion: 1,
+        id,
+        title,
+        tags,
+        source: {
+          platform: video.platform,
+          url: video.url,
+          localPath: previewClipPath,
+          startTicks,
+          endTicks,
+        },
+        notes: { userNote: note, aiObservation: '', updatedAt: new Date().toISOString() },
+        previewClipPath,
+        analysisPath: 'evidences/' + id + '.md',
+        extractedAssets: { sfx: [], fx: [], stickers: [] },
+        contentHash: await checksum(clip, signal),
+      })
+      if (hasAudio) {
+        const path = 'sfx/' + id + '-original.wav'
+        await this.tools.ffmpeg(
+          ['-v', 'error', ...inputFile(clip), '-vn', '-ar', '44100', '-ac', '2', join(dir, 'original.wav')],
+          { signal },
+        )
+        item.extractedAssets.sfx.push(path)
+      }
+      report(0.85, '写入凭证')
+      const skill = await this.skills.update(skillId, revision, async (items, target) => {
+        signal.throwIfAborted()
+        await copyFile(clip, archiveEntry(target, previewClipPath))
+        if (hasAudio)
+          await copyFile(join(dir, 'original.wav'), archiveEntry(target, item.extractedAssets.sfx[0]))
+        items.push(item)
+      })
+      return { skill, item }
+    })
+  }
+  async importRange(
+    url: string,
+    cookie: string | undefined,
+    from: number,
+    end: number,
+    proxy: import('@lumia/core-schema').ProxySize,
+    task: Task,
+  ) {
+    return withTemp(this.cache, async (dir) => {
+      task.report(0.05, '读取视频信息')
+      const meta = await this.links.metadata(dir, url, cookie, task.signal, false)
+      if (end > meta.duration) throw Error('区间超出视频长度，请调整起点或时长')
+      task.report(0.2, '下载选定区间')
+      const input = await this.links.download(dir, url, cookie, from, end, meta.duration, task.signal)
+      const output = join(this.directory(), 'media', randomUUID() + '.mp4')
+      try {
+        await this.clip(input.file, output, input.trim, end - from, task.signal)
+        const asset = await importOne(
+          this.tools,
+          this.directory(),
+          output,
+          proxy,
+          task.signal,
+          step(task, 0.6, 1),
+        )
+        asset.name = meta.name + ' ' + (from / SECOND).toFixed(1) + 's.mp4'
+        return asset
+      } catch (error) {
+        await rm(output, { force: true })
+        throw error
+      }
+    })
+  }
+  private async shots(file: string, dir: string, signal: AbortSignal, report: Progress, at = 0, max = 15) {
+    const path = join(dir, 'shots.rgb')
+    await this.tools.ffmpeg(
+      [
+        '-v',
+        'error',
+        '-ss',
+        seconds(at),
+        ...inputFile(file),
+        '-t',
+        String(max),
+        '-an',
+        '-vf',
+        'fps=25,scale=48:27',
+        '-pix_fmt',
+        'rgb24',
+        '-f',
+        'rawvideo',
+        path,
+      ],
+      { signal },
+    )
+    const result = await this.ai.process({ type: 'analyze-shot', path }, signal, report)
+    return shotResult.parse(result)
+  }
+  private async transcript(
+    file: string,
+    dir: string,
+    length: number,
+    signal: AbortSignal,
+    report: Progress,
+  ) {
+    const path = join(dir, 'speech.wav')
+    await this.tools.ffmpeg(
+      ['-v', 'error', ...inputFile(file), '-t', seconds(length), '-vn', '-ar', '16000', '-ac', '1', path],
+      { signal },
+    )
+    try {
+      return speech.parse(
+        await this.ai.process(
+          { type: 'transcribe', path, language: 'auto', duration: length },
+          signal,
+          report,
+        ),
+      )
+    } catch (error) {
+      if (String(error).includes('未检测到可转写的语音')) return
+      throw error
+    }
+  }
+  async recommend(id: string, task: Task) {
+    const source = this.videos.get(id)
+    if (!source?.preview) throw Error('请先载入视频')
+    const file = this.previews.get(source.preview)!
+    const media = source.assetId ? this.media.get(source.assetId) : undefined
+    const existing = this.transcripts().find((t) => t.assetId === source.assetId)
+    const cuts: number[] = []
+    const warnings: string[] = []
+    let useShots = true
+    let useSpeech = !existing && source.audio
+    const transcript: Transcript = existing ?? {
+      assetId: id,
+      source: 'WhisperX',
+      language: 'auto',
+      segments: [],
+    }
+    return withTemp(this.cache, async (dir) => {
+      const span = source.file ? source.duration : Math.min(source.duration - source.offset, 15 * SECOND)
+      const chunks = Math.ceil(span / (60 * SECOND))
+      for (let i = 0; i < chunks; i++) {
+        const offset = i * 60 * SECOND
+        const length = Math.min(60 * SECOND, span - offset)
+        if (useShots)
+          try {
+            const result = await this.shots(
+              file,
+              dir,
+              task.signal,
+              step(task, i / chunks, (i + 0.5) / chunks),
+              offset,
+              length / SECOND,
+            )
+            cuts.push(...result.cuts.map((c) => c + offset + source.offset))
+          } catch (error) {
+            task.signal.throwIfAborted()
+            warnings.push('镜头分析不可用，' + String(error).slice(0, 70))
+            useShots = false
+          }
+        if (useSpeech)
+          try {
+            const part = join(dir, 'portion.wav')
+            await this.tools.ffmpeg(
+              [
+                '-v',
+                'error',
+                '-ss',
+                seconds(offset),
+                ...inputFile(file),
+                '-t',
+                seconds(length),
+                '-vn',
+                '-ar',
+                '16000',
+                '-ac',
+                '1',
+                part,
+              ],
+              { signal: task.signal },
+            )
+            const speechPart = await this.transcript(
+              part,
+              dir,
+              length,
+              task.signal,
+              step(task, (i + 0.5) / chunks, (i + 1) / chunks),
+            )
+            for (const s of speechPart?.segments ?? [])
+              transcript.segments.push({
+                ...s,
+                start: s.start + offset + source.offset,
+                end: s.end + offset + source.offset,
+              })
+          } catch (error) {
+            task.signal.throwIfAborted()
+            warnings.push('转写不可用，' + String(error).slice(0, 70))
+            useSpeech = false
+          }
+        if (!useSpeech && !useShots) break
+      }
+      let peaks = media?.waveform
+      if (!peaks && source.audio) {
+        try {
+          peaks = await waveform(this.tools, file, span / SECOND, task.signal)
+        } catch {
+          task.signal.throwIfAborted()
+          warnings.push('无法提取波形')
+        }
+      }
+      return {
+        candidates: highlights(source.duration, source.heat, cuts, transcript, peaks, source.offset, span),
+        notice: warnings.join('。'),
+      }
+    })
+  }
+  async analysis(skillId: string, id: string, revision: number, task: Task) {
+    const { signal, report } = task
+    const item = await this.skills.get(skillId, id)
+    const clip = archiveEntry(this.skills.dir(skillId), item.previewClipPath)
+    return withTemp(this.cache, async (dir) => {
+      const warnings: string[] = []
+      const optional = async <T>(label: string, run: () => Promise<T>) => {
+        try {
+          return await run()
+        } catch (error) {
+          signal.throwIfAborted()
+          warnings.push(label + '失败，' + String(error).slice(0, 85))
+        }
+      }
+      const length = item.source.endTicks - item.source.startTicks
+      const hasAudio = item.extractedAssets.sfx.some((file) => file.endsWith('-original.wav'))
+      const tags = [...item.tags]
+      const observation: string[] = []
+      let separated = false
+      const results = await optional('镜头分析', () => this.shots(clip, dir, signal, step(task, 0, 0.2)))
+      if (results) {
+        item.cuts = results.cuts
+        item.transitions = results.transitions
+        observation.push(
+          'TransNetV2 检测到 ' + item.cuts.length + ' 个切点、' + item.transitions.length + ' 处转场候选',
+        )
+        const pace = (item.cuts.length * SECOND) / length >= 0.5 ? '快速切换' : '长镜头'
+        if (!tags.includes(pace) && tags.length < 50) tags.push(pace)
+      }
+      if (hasAudio) {
+        const transcript = await optional('语音转写', () =>
+          this.transcript(clip, dir, length, signal, step(task, 0.2, 0.4)),
+        )
+        if (transcript) {
+          item.speech = transcript.segments
+            .map((s) => s.text)
+            .join(' ')
+            .slice(0, 8000)
+          const summary = await optional('内容摘要', () =>
+            this.ai.process(
+              { type: 'analyze', text: transcript.segments.map((s) => s.start + ' ' + s.text).join('\n') },
+              signal,
+              step(task, 0.4, 0.55),
+            ),
+          )
+          if (summary) {
+            observation.push('Qwen / ' + summary.summary)
+            for (const tag of summary.tags)
+              if (tag && tags.length < 50 && !tags.includes(tag)) tags.push(tag)
+          }
+        }
+        const original = join(dir, 'mix.wav')
+        await copyFile(archiveEntry(this.skills.dir(skillId), 'sfx/' + id + '-original.wav'), original)
+        separated = !!(await optional('音轨分离', () =>
+          this.ai.process({ type: 'separate-audio', path: original }, signal, step(task, 0.55, 0.82)),
+        ))
+        if (separated) {
+          item.extractedAssets.sfx = ['original', ...stems].map((name) => 'sfx/' + id + '-' + name + '.wav')
+          observation.push('Demucs 已分离四条音轨')
+        }
+        await optional('声音索引', async () => {
+          await this.index(original, id, item.title, task, skillId, 'sfx/' + id + '-original.wav', 0.82)
+          item.embeddingModel = 'laion/clap-htsat-unfused'
+        })
+      }
+      item.tags = tags
+      if (observation.length) item.notes.aiObservation = observation.join('。')
+      item.notes.updatedAt = new Date().toISOString()
+      report(0.98, '更新凭证索引')
+      const skill = await this.skills.update(skillId, revision, async (items, target) => {
+        if (separated)
+          for (const name of stems) {
+            const dest = archiveEntry(target, 'sfx/' + id + '-' + name + '.wav')
+            await rm(dest, { force: true })
+            await copyFile(join(dir, name + '.wav'), dest)
+          }
+        const idx = items.findIndex((i) => i.id === id)
+        if (idx < 0) throw Error('找不到凭证')
+        items[idx] = evidence.parse(item)
+        signal.throwIfAborted()
+      })
+      return { item, skill, notice: warnings.length ? '凭证已保存。' + warnings.join('。') : undefined }
+    })
+  }
+  async audioOnly(source: MediaAsset, task: Task) {
+    const target = join(this.directory(), 'media', randomUUID() + '.wav')
+    task.report(0.05, '提取视频音轨')
+    try {
+      await this.tools.ffmpeg(
+        [
+          '-v',
+          'error',
+          ...inputFile(source.sourcePath),
+          '-vn',
+          '-map',
+          '0:a:0',
+          '-ar',
+          '48000',
+          '-ac',
+          '2',
+          target,
+        ],
+        { signal: task.signal },
+      )
+      const audio = await importOne(
+        this.tools,
+        this.directory(),
+        target,
+        1080,
+        task.signal,
+        step(task, 0.35, 1),
+      )
+      audio.name = source.name + ' / 音轨'
+      return audio
+    } catch (error) {
+      await rm(target, { force: true })
+      throw error
+    }
+  }
+  async index(input: string, id: string, name: string, task: Task, skill = '', file = '', start = 0) {
+    return withTemp(this.cache, async (dir) => {
+      const path = join(dir, 'index.wav')
+      await this.tools.ffmpeg(
+        ['-v', 'error', ...inputFile(input), '-vn', '-ar', '48000', '-ac', '1', path],
+        { signal: task.signal },
+      )
+      await this.ai.process(
+        { type: 'semantic-index', path, item: id, name: name.slice(0, 180), skill, file },
+        task.signal,
+        step(task, start, 0.98),
+      )
+    })
+  }
+  async search(query: string, task: Task) {
+    const { hits } = await this.ai.process(
+      { type: 'semantic-search', text: query },
+      task.signal,
+      task.report,
+    )
+    const skills = await this.skills.list()
+    return semanticHit
+      .array()
+      .parse(hits)
+      .filter((hit) =>
+        hit.skillId
+          ? skills.some((s) => s.id === hit.skillId && s.evidenceIds.includes(hit.id))
+          : this.media.has(hit.id),
+      )
+      .slice(0, 12)
+  }
+  async frame(input: string, at: number, cutout: boolean, task: Task) {
+    await mkdir(this.cache, { recursive: true })
+    const key = randomUUID()
+    const file = this.previewFile(key + '.png')
+    task.report(0.1, '读取封面画面')
+    await this.tools.ffmpeg(
+      [
+        '-v',
+        'error',
+        '-ss',
+        seconds(at),
+        ...inputFile(input),
+        '-frames:v',
+        '1',
+        '-vf',
+        "scale='min(iw,2560)':'min(ih,2560)':force_original_aspect_ratio=decrease",
+        file,
+      ],
+      { signal: task.signal },
+    )
+    if (!(await stat(file).catch(() => null))) throw Error('该时间点没有可用画面')
+    if (cutout) {
+      const output = join(this.directory(), 'media', '封面主体-' + key + '.png')
+      await this.ai.process({ type: 'cutout', path: file, output }, task.signal, task.report)
+      await rename(output, file)
+    }
+    return this.register(file)
+  }
+}

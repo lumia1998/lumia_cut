@@ -1,0 +1,38 @@
+{
+  "name": "@lumia/desktop",
+  "version": "0.1.0",
+  "private": true,
+  "main": "out/main/index.js",
+  "scripts": {
+    "dev": "electron-vite dev",
+    "build": "electron-vite build"
+  },
+  "dependencies": {
+    "@hyperframes/player": "0.10.68",
+    "@lumia/core-schema": "workspace:*",
+    "@lumia/editor-core": "workspace:*",
+    "@radix-ui/colors": "3.0.0",
+    "@radix-ui/react-dialog": "1.1.15",
+    "@radix-ui/react-slot": "1.2.4",
+    "gsap": "3.14.2",
+    "hyperframes": "0.10.68",
+    "lucide-react": "0.562.0",
+    "react": "19.2.4",
+    "react-dom": "19.2.4",
+    "yauzl": "3.4.0",
+    "yazl": "3.3.1",
+    "zod": "4.3.5",
+    "zustand": "5.0.9"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "4.1.18",
+    "@types/react": "19.2.7",
+    "@types/react-dom": "19.2.3",
+    "@types/yauzl": "3.4.0",
+    "@types/yazl": "3.3.1",
+    "@vitejs/plugin-react": "5.1.2",
+    "electron-vite": "5.0.0",
+    "tailwindcss": "4.1.18",
+    "vite": "7.3.1"
+  }
+}

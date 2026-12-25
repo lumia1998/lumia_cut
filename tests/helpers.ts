@@ -1,0 +1,85 @@
+import { _electron as electron, expect, type ElectronApplication, type Page } from '@playwright/test'
+import { execFileSync } from 'node:child_process'
+import { mkdir } from 'node:fs/promises'
+import { join, resolve } from 'node:path'
+
+export function media(args: string[], tool = 'ffmpeg') {
+  return execFileSync(resolve('vendor/bin/' + tool + '.exe'), ['-v', 'error', ...args], {
+    windowsHide: true,
+    timeout: 90000,
+    encoding: 'utf8',
+    maxBuffer: 4 * 1024 * 1024,
+  })
+}
+export async function fixtures(folder: string, length = 4, height = 1080) {
+  await mkdir(folder, { recursive: true })
+  const video = join(folder, '测试 片段.mp4')
+  const image = join(folder, '画面.png')
+  const audio = join(folder, '静音.wav')
+  media([
+    '-y',
+    '-f',
+    'lavfi',
+    '-i',
+    'testsrc2=size=' + (height * 16) / 9 + 'x' + height + ':rate=60:duration=' + length,
+    '-c:v',
+    'libx264',
+    '-threads',
+    '6',
+    '-pix_fmt',
+    'yuv420p',
+    '-preset',
+    'ultrafast',
+    '-g',
+    '30',
+    video,
+  ])
+  media(['-y', '-f', 'lavfi', '-i', 'color=blue:size=320x180', '-frames:v', '1', image])
+  media(['-y', '-f', 'lavfi', '-i', 'anullsrc=r=48000:cl=stereo', '-t', String(length), audio])
+  return [video, image, audio]
+}
+export async function launch(folder: string, flags: string[] = []) {
+  await mkdir(folder, { recursive: true })
+  const packaged = process.env.LUMIA_PACKAGED === '1'
+  const args = [...flags, '--user-data-dir=' + folder]
+  if (!packaged) args.push(resolve('apps/desktop'))
+  const app = await electron.launch({
+    args,
+    timeout: 20000,
+    executablePath: packaged ? resolve('release/LumiaCut/LumiaCut.exe') : undefined,
+  })
+  app.process().stderr?.on('data', (d) => {
+    if (/Error|failed/i.test(d.toString())) console.log(String(d).slice(-500))
+  })
+  const page = await app.firstWindow({ timeout: 15000 })
+  page.on('pageerror', (e) => console.log('页面错误', String(e)))
+  page.on('console', (m) => {
+    if (m.type() === 'error') console.log(m.text().slice(0, 500))
+  })
+  await page.waitForLoadState('domcontentloaded')
+  await expect(page.locator('main'), await page.locator('body').innerText()).toBeVisible({ timeout: 12000 })
+  expect(await app.evaluate(({ app }) => app.getPath('userData'))).toBe(folder)
+  expect(page.url()).toMatch(/^file:/)
+  await app.context().setOffline(true)
+  return { app, page }
+}
+export const button = (page: Page, name: string) => page.getByRole('button', { name, exact: true })
+export async function loadAssets(app: ElectronApplication, page: Page, files: string[]) {
+  await app.evaluate(({ dialog }, filePaths) => {
+    dialog.showOpenDialog = async () => ({ canceled: false, filePaths })
+  }, files)
+  await button(page, '导入素材').click()
+  await button(page, '本地导入').click()
+  await expect(page.locator('.asset')).toHaveCount(files.length, { timeout: 30000 })
+}
+export async function selectOutput(app: ElectronApplication, file: string) {
+  await app.evaluate(({ dialog }, filePath) => {
+    dialog.showSaveDialog = async () => ({ canceled: false, filePath })
+  }, file)
+}
+export async function verifyExport(page: Page) {
+  const toast = page.locator('.toast').last()
+  await expect(toast).toContainText(/导出完成|处理失败/, { timeout: 90000 })
+  await expect(toast).toContainText('导出完成')
+  await button(page, '关闭通知').click()
+}

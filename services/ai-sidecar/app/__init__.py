@@ -1,0 +1,1 @@
+"""LumiaCut local inference service."""

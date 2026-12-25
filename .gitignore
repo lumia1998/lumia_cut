@@ -1,0 +1,15 @@
+node_modules/
+out/
+vendor/bin/
+vendor/.setup-*/
+release/
+playwright-report/
+test-results/
+*.log
+*.tmp
+*.tsbuildinfo
+.env
+.env.*
+__pycache__/
+.venv/
+.pytest_cache/

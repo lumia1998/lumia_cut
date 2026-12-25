@@ -1,0 +1,11 @@
+{
+  "name": "@lumia/editor-core",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": "./src/index.ts",
+  "dependencies": {
+    "@lumia/core-schema": "workspace:*",
+    "immer": "11.1.3"
+  }
+}

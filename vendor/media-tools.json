@@ -1,0 +1,11 @@
+{
+  "platform": "win32-x64",
+  "version": "9.0",
+  "url": "https://github.com/GyanD/codexffmpeg/releases/download/9.0/ffmpeg-9.0-full_build.zip",
+  "archive": "f42f0c4b04eae3ac918707ff66e3e0ff0cee527bfa6d322624d4bc1160d5055e",
+  "folder": "ffmpeg-9.0-full_build/bin",
+  "files": {
+    "ffmpeg.exe": "05f4251bce9293c2ab492cb17ca7724a0ffd0d06c881ba2ee83b82a89c2fc740",
+    "ffprobe.exe": "51e0780cd881f83749b029ed716cbb841c2eac6289f418050f2f2961b158896b"
+  }
+}

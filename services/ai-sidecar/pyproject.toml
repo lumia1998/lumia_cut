@@ -1,0 +1,19 @@
+[project]
+name = "lumia-ai"
+version = "0.2.0"
+requires-python = ">=3.11,<3.12"
+dependencies = [
+  "opentimelineio==0.18.1", "pyJianYingDraft==0.3.1", "defusedxml==0.7.1",
+  "lancedb==0.25.3", "pyarrow==21.0.0", "yt-dlp==2026.12.12",
+  "fastapi==0.128.0", "uvicorn==0.40.0", "httpx==0.28.1",
+  "sherpa-onnx==1.12.40", "sherpa-onnx-core==1.12.40", "numpy==2.2.6", "onnxruntime==1.23.2",
+  "faster-whisper==1.2.1", "whisperx==3.8.6", "transformers==4.57.3",
+  "torch==2.8.0", "torchaudio==2.8.0", "torchvision==0.23.0"
+]
+[dependency-groups]
+dev = ["pytest==9.0.2"]
+[tool.uv]
+environments = ["sys_platform == 'win32' and platform_machine == 'AMD64'"]
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]

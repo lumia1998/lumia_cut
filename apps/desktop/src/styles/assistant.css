@@ -1,0 +1,295 @@
+.copilot,
+.transcript,
+.ai-scroll,
+.config-list {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  gap: 10px;
+}
+.copilot,
+.transcript {
+  flex: 1;
+  padding: 12px;
+}
+.transcript {
+  padding-top: 0;
+}
+.ai-scroll,
+.transcript,
+.config-list {
+  overflow: auto;
+  font-size: 13px;
+  overscroll-behavior: contain;
+}
+.ai-scroll {
+  flex: 1;
+}
+.ai-welcome {
+  margin: auto 0;
+  display: grid;
+  gap: 8px;
+}
+.ai-welcome h3 {
+  padding-left: 4px;
+  color: var(--muted);
+  font-size: 12px;
+}
+.suggestion {
+  justify-content: flex-start;
+  height: 35px;
+  background: var(--soft);
+  color: var(--ink);
+  padding-inline: 12px;
+}
+.bubble {
+  padding: 9px 11px;
+  border-radius: 8px;
+  align-self: flex-start;
+  background: var(--soft);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+.bubble.user {
+  background: var(--teal-4);
+  color: var(--mint-12);
+  align-self: flex-end;
+}
+.copilot p,
+.transcript p,
+.config-list p,
+.transcript label {
+  font-size: 12px;
+}
+.ai-progress {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.ai-progress progress {
+  height: 5px;
+  display: block;
+  width: 100%;
+  margin-block: 5px;
+}
+.review {
+  padding: 10px;
+  border: var(--line);
+  border-radius: 8px;
+}
+.review-op {
+  border-top: var(--line);
+  margin-top: 7px;
+  padding-top: 8px;
+}
+.review-actions {
+  display: flex;
+  gap: 6px;
+  justify-content: flex-end;
+  margin-top: 8px;
+}
+.review .conflict {
+  color: var(--amber-11);
+}
+.chatbox {
+  padding: 7px;
+  border: var(--line);
+  background: var(--soft);
+  border-radius: 10px;
+}
+.chatbox textarea {
+  border: 0;
+  min-height: 52px;
+  resize: none;
+  padding: 6px;
+}
+.transcript select,
+.transcript input {
+  min-width: 0;
+}
+.transcript > select,
+.transcript details input {
+  width: 100%;
+}
+.transcript details {
+  color: var(--muted);
+}
+.transcript summary {
+  cursor: pointer;
+  padding-block: 5px;
+  font-size: 12px;
+}
+.transcript details button {
+  padding: 4px;
+  white-space: normal;
+}
+.transcript details button:hover {
+  color: var(--mint-11);
+}
+.utterance {
+  padding-top: 8px;
+  border-top: var(--line);
+}
+.utterance .time {
+  color: var(--mint-11);
+  margin-bottom: 5px;
+}
+.utterance textarea {
+  height: 55px;
+  min-height: 44px;
+}
+.config-list {
+  max-height: 60vh;
+}
+.config-list label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.config-list input[type='number'] {
+  width: 90px;
+}
+.config-list .url {
+  word-break: break-all;
+  user-select: text;
+}
+.ghost {
+  position: absolute;
+  inset-block: 2px;
+  z-index: 3;
+  pointer-events: none;
+  border: 0.5px dashed currentColor;
+  background: var(--violet-4);
+  color: var(--violet-12);
+  opacity: 0.92;
+  overflow: hidden;
+  padding: 4px;
+  font-size: 12px;
+}
+.ghost.insert {
+  background: var(--teal-4);
+  color: var(--mint-11);
+}
+.ghost.remove {
+  background: var(--amber-4);
+  color: var(--amber-11);
+}
+.lane.ghost-lane {
+  background: var(--teal-a2);
+}
+.lane.ghost-lane .track-label {
+  color: var(--mint-11);
+}
+.motion,
+hyperframes-player {
+  display: block;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  background: transparent;
+  color-scheme: light;
+}
+.screen.selecting,
+.screen.selecting .layer-target {
+  cursor: crosshair;
+}
+.tool-library .button {
+  min-height: 40px;
+}
+.preset-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(82px, 1fr));
+  gap: 6px;
+}
+.preset-grid .fx-tile {
+  height: 78px;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12px;
+}
+.fx-tile span {
+  font-size: 18px;
+  font-weight: 750;
+  color: var(--amber-11);
+  display: inline-block;
+}
+.fx-tile.slide span,
+.fx-tile.rise span {
+  color: var(--mint-11);
+}
+.fx-tile.pulse span,
+.fx-tile.spin span {
+  color: var(--violet-11);
+}
+@media (prefers-reduced-motion: no-preference) {
+  .fx-tile:is(:hover, :focus-visible) span {
+    animation: fx-preview 0.5s ease-out both;
+  }
+  .fx-tile.pop {
+    --from: scale(0.3);
+  }
+  .fx-tile.slide {
+    --from: translateX(-24px);
+  }
+  .fx-tile.rise {
+    --from: translateY(15px);
+  }
+  .fx-tile.zoom {
+    --from: scale(1.8);
+  }
+  .fx-tile.pulse {
+    --from: scale(1.5) rotate(-12deg);
+  }
+  .fx-tile.spin {
+    --from: rotate(-180deg);
+  }
+  @keyframes fx-preview {
+    from {
+      transform: var(--from);
+      opacity: 0.2;
+    }
+    to {
+      transform: none;
+      opacity: 1;
+    }
+  }
+}
+.key-ruler {
+  height: 22px;
+  margin: 6px 8px 12px;
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+.key-ruler:before {
+  content: '';
+  width: 100%;
+  border-top: var(--line);
+}
+.key-ruler button {
+  position: absolute;
+  translate: -50% 0;
+  color: var(--slate-10);
+  padding: 4px;
+}
+.key-ruler button[aria-pressed='true'] {
+  color: var(--mint-9);
+}
+.keys .button {
+  min-width: 23px;
+  padding: 0 3px;
+}
+.keys .button[aria-pressed='true'] svg {
+  fill: currentColor;
+}
+.clip .key-marker {
+  position: absolute;
+  bottom: 5px;
+  width: 7px;
+  height: 7px;
+  background: var(--amber-9);
+  transform: translateX(-50%) rotate(45deg);
+  pointer-events: none;
+}
