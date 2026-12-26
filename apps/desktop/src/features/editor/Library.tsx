@@ -9,6 +9,7 @@ import {
   FolderOpen,
   Grid2X2,
   Layers3,
+  Link2,
   List,
   MessageSquareText,
   Palette,
@@ -23,7 +24,7 @@ import {
 } from 'lucide-react'
 import { SECOND, type MediaAsset } from '@lumia/core-schema'
 import { Button, MediaArt, Tool, Waveform } from '../../components/ui'
-import { add, commit, importMedia, isBusy, notify, set, useEditor } from './state'
+import { add, commit, importMedia, isBusy, notify, set, useEditor, relink } from './state'
 
 const pages = [
   { name: '素材与抓片', label: '素材', icon: FolderOpen },
@@ -61,7 +62,7 @@ function AssetCard({ asset }: { asset: MediaAsset }) {
       <button
         type="button"
         className="asset-main"
-        title={asset.name}
+        title={[asset.name, asset.origin?.provider, asset.origin?.author, asset.origin?.license, asset.origin?.url].filter(Boolean).join('\n')}
         aria-label={'添加 ' + asset.name}
         draggable
         onDragStart={(event) => {
@@ -103,7 +104,32 @@ function AssetCard({ asset }: { asset: MediaAsset }) {
         <div className="asset-name">
           <Icon size={14} />
           <span className="truncate">{asset.name}</span>
+          {asset.origin && (
+            <span
+              className="text-[10px] px-1 rounded shrink-0"
+              style={{
+                background:
+                  asset.origin.redistribution === 'allowed'
+                    ? 'rgba(34,197,94,0.18)'
+                    : asset.origin.redistribution === 'private'
+                      ? 'rgba(239,68,68,0.2)'
+                      : 'rgba(245,158,11,0.2)',
+                color: 'var(--ink)',
+              }}
+              title={`${asset.origin.provider} / ${asset.origin.license}`}
+            >
+              {asset.origin.redistribution === 'allowed'
+                ? 'CC0'
+                : asset.origin.redistribution === 'private'
+                  ? '参考'
+                  : '核条款'}
+            </span>
+          )}
         </div>
+      </button>
+      <button type="button" className="asset-delete asset-relink" aria-label={'重新链接 ' + asset.name}
+        title="重新链接原片" onClick={() => void relink(asset)}>
+        <Link2 size={12} />
       </button>
       <button
         type="button"

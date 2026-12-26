@@ -11,6 +11,8 @@ function listen<T>(name: string, listener: (payload: T) => void) {
   return () => ipcRenderer.off(name, handler)
 }
 const api: Desktop = {
+  compound: (project, layers) => invoke('compound', project, layers),
+  planStyle: (project, skill, selected, strength, tuning) => invoke('planStyle', project, skill, selected, strength, tuning),
   exportTimeline: (id, p, format) => invoke('exportTimeline', id, p, format),
   studio: (id, command) => invoke('studio', id, command),
   studioFile: (id, file, kind) => invoke('studioFile', id, webUtils.getPathForFile(file), kind),
@@ -64,6 +66,7 @@ const api: Desktop = {
   licenses: () => invoke('licenses'),
   ready: () => invoke('ready'),
   restoreMedia: (ids) => invoke('restoreMedia', ids),
+  relink: (id, height) => invoke('relink', id, height),
   save: (project, important) => invoke('save', project, important),
   importMedia: (files, resolution) =>
     invoke(

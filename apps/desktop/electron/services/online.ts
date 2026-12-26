@@ -43,7 +43,8 @@ const defaults: AssistantSettings = {
   endpoint: '',
   mcp: false,
   shareTranscript: false,
-  shareSkill: true,
+  shareSkill: false,
+  shareFrames: false,
   hotkey: 'F8',
   maxSeconds: 25,
   imageProvider: 'gemini',
@@ -95,7 +96,10 @@ export function detectPngHasAlphaChannel(bytes: Buffer): boolean {
 export class Online {
   settings: AssistantSettings = { ...defaults }
   private credentials: Record<string, string> = {}
-  private downloads = new Map<string, { url: string; ext: string }>()
+  private downloads = new Map<string, { url: string; ext: string; origin: Pick<OnlineMedia, 'url' | 'license' | 'author'> & { provider: string } }>()
+  origin(id: string) {
+    return this.downloads.get(id)?.origin
+  }
   private discoveredCatalog = new Map<
     string,
     { endpoint: string; isMagpie: boolean; models: DiscoveredModel[]; imageModels: DiscoveredModel[] }
@@ -242,7 +246,7 @@ export class Online {
     ) => {
       if (!httpsLink.safeParse(media).success) return
       const id = randomUUID()
-      this.downloads.set(id, { url: media, ext })
+      this.downloads.set(id, { url: media, ext, origin: { provider, author, license, url } })
       items.push({ id, title, author, license, url })
     }
     if (provider === 'freesound')
@@ -499,7 +503,7 @@ export class Online {
     report?: (progress: number, stage: string, extra?: { trace?: string[]; partial?: string }) => void,
   ): Promise<AiJob['result']> {
     const { provider, model, shareTranscript } = this.settings
-    if (input.type === 'analyze' && provider !== 'ollama' && provider !== 'magpie' && !shareTranscript)
+    if (input.type === 'analyze' && !shareTranscript)
       throw Error('请先在设置中允许发送逐字稿')
     if (!model.trim()) throw Error('请填写模型名称')
     const apiKey =
@@ -522,9 +526,16 @@ export class Online {
     }
 
     const isWorkshop = input.scope === 'workshop'
-    const includeSkill = provider === 'ollama' || provider === 'magpie' || !!this.settings.shareSkill
-    const ctx = mcp?.summary(includeSkill, input.workshop)
-    const specs = mcp ? mcp.agentToolSpecs(isWorkshop ? 'workshop' : 'editor') : []
+    const includeSkill = !!this.settings.shareSkill
+    if (isWorkshop && !includeSkill) throw Error('请先在 AI 设置中允许发送风格资料')
+    if (input.image && !this.settings.shareFrames) throw Error('请先在 AI 设置中允许发送参考画面')
+    const ctx = mcp?.summary(includeSkill, includeSkill ? input.workshop : undefined, shareTranscript)
+    const allowed = (name: string) => {
+      if (!shareTranscript && ['get_project_summary', 'read_transcript'].includes(name)) return false
+      if (!includeSkill && ['get_skill_recipe', 'load_skill_evidences', 'search_sfx_semantic'].includes(name)) return false
+      return true
+    }
+    const specs = mcp?.agentToolSpecs(isWorkshop ? 'workshop' : 'editor').filter((tool) => allowed(tool.name)) ?? []
     const accumulator = mcp?.project ? new ProposalAccumulator(mcp.project) : null
 
     const cachedImageModels =
@@ -581,8 +592,18 @@ export class Online {
         report?.(latestProgress, latestStage, { trace: latestTrace, partial: partialText.slice(0, 8000) })
       },
       executeTool: async (name, args) => {
-        if (!mcp) throw Error('工具环境未就绪')
+        if (!mcp || !specs.some((tool) => tool.name === name)) throw Error('当前授权范围内没有此工具')
+        if (includeSkill && !this.settings.shareSkill || shareTranscript && !this.settings.shareTranscript) throw Error('共享设置已变化，请重新发送')
+        if (args.skillId && args.skillId !== (input.workshop?.skillId ?? mcp.studio?.skills.attached?.id))
+          throw Error('仅可访问当前风格')
         const value = await mcp.call(name, args, accumulator?.working, input.workshop)
+        if (name === 'load_skill_evidences' && Array.isArray(value)) {
+          return value.flatMap((entry) => {
+            if (!('annotations' in entry)) return []
+            const { id, title, tags, notes, annotations, cuts, visualSummary } = entry
+            return [{ id, title, tags, notes, annotations, cuts, visualSummary }]
+          })
+        }
         if (name.startsWith('propose_') && accumulator) {
           const prop = value as PatchProposal
           accumulator.addProposal(prop)
@@ -606,6 +627,7 @@ export class Online {
   }
 
   async translateSubtitles(lines: string[], targetLanguage: string, signal: AbortSignal): Promise<string[]> {
+    if (!this.settings.shareTranscript) throw Error('请先在 AI 设置中允许发送逐字稿')
     if (!this.canUseRemoteLlm()) {
       throw Error('请先在 AI 设置中配置 Magpie / OpenAI / Gemini / Claude / Ollama 模型后再执行 AI 双语翻译')
     }
@@ -663,7 +685,7 @@ export class Online {
       }
     }
 
-    if (!this.canUseRemoteLlm()) return heuristic()
+    if (!this.settings.shareTranscript || !this.canUseRemoteLlm()) return heuristic()
     try {
       const numbered = segs.map((s, i) => `[${i}] ${s.text}`).join('\n').slice(0, 45000)
       const answer = await this.complete(
@@ -806,7 +828,7 @@ export class Online {
     try {
       const answer = await this.complete(
         '你是专业短视频导演与分镜师。请将用户的主题或脚本文案拆解为 3 到 8 个节奏紧凑的视频分镜，只返回严格 JSON：{"scenes":[{"narration":"本镜口播旁白(中文10-35字)","visualPrompt":"用于生图模型的画面描述","durationSeconds":4,"transition":"crossfade|fade-black|fade-white|slide-left|zoom|glitch","filter":"none|cinematic|vivid|warm|cool|vintage|cyber"}]}。' +
-          (styleHint ? `\n请融合以下挂载风格要求：${styleHint.slice(0, 1200)}` : ''),
+          (styleHint && this.settings.shareSkill ? `\n请融合以下挂载风格要求：${styleHint.slice(0, 1200)}` : ''),
         script.slice(0, 5000),
         signal,
       )

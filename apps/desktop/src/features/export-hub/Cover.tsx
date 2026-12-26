@@ -196,6 +196,13 @@ export function Cover() {
       (b) => clip && clip.assetId === id && b.at >= clip.start && b.at < clip.end,
     )
     const point = marks.length && clip ? sourceTick(clip, marks[0].at) : peak(current)
+    // Also auto-fill punchy headline from transcript hook if title is empty
+    if (!text.trim()) {
+      const tr = p.transcripts.find((t) => t.assetId === current.id)
+      const hook =
+        tr?.segments.find((s) => /[!！?？]|核心|关键|第一|必看/.test(s.text)) ?? tr?.segments[0]
+      if (hook) edit(hook.text.replace(/[，。！？、]+$/, '').slice(0, 24))
+    }
     void read(id, Math.max(0, Math.min(point, current.durationTicks - frame(p.fps))))
   }
   return (

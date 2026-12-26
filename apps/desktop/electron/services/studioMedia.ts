@@ -1,4 +1,5 @@
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
+import { scanStyle, scanCuts, samplingWindows } from './styleScan'
 import { copyFile, mkdir, readFile, rename, rm, stat } from 'node:fs/promises'
 import { join } from 'node:path'
 import { z } from 'zod'
@@ -301,6 +302,7 @@ export class StudioMedia {
         analysisPath: 'evidences/' + id + '.md',
         extractedAssets: { sfx: [], fx: [], stickers: [] },
         contentHash: await checksum(clip, signal),
+        sourceGroup: createHash('sha256').update(video.url ?? video.file!).digest('hex'),
         annotations: annotations ?? [],
       })
       if (hasAudio) {
@@ -321,6 +323,50 @@ export class StudioMedia {
       })
       return { skill, item }
     })
+  }
+  async learn(command: Extract<StudioCommand, { action: 'learn' }>, task: Task) {
+    const video = this.videos.get(command.referenceId)
+    if (!video) throw Error('请先加载参考视频')
+    let skill = await this.skills.load(command.skillId)
+    if (skill.manifest.revision !== command.revision) throw Error('技能已更新，请重新选择')
+    task.report(0.02, '扫描镜头并选择有代表性的片段')
+    const cuts = video.file ? await scanCuts(this.tools, video.file, task.signal) : []
+    const candidates = [...video.candidates.map((entry) => entry.at), ...cuts.map((at) => Math.max(0, at - 2 * SECOND))]
+    const windows = samplingWindows(video.duration, candidates, command.count)
+    const sourceGroup = createHash('sha256').update(video.url ?? video.file!).digest('hex')
+    const notices = new Set<string>()
+    let completed = 0
+    for (const [index, range] of windows.entries()) {
+      task.signal.throwIfAborted()
+      const subtask: Task = {
+        signal: task.signal,
+        report: (value, stage) => task.report((index + value) / windows.length, (index + 1) + '/' + windows.length + ' ' + stage),
+      }
+      try {
+        const existing = skill.index.find((entry) => entry.sourceGroup === sourceGroup &&
+          entry.source.startTicks === range.startTicks && entry.source.endTicks === range.endTicks && entry.previewClipPath)
+        let evidenceId = existing?.id
+        if (!evidenceId) {
+          const saved = await this.capture({
+            action: 'capture', referenceId: video.id, skillId: command.skillId,
+            revision: skill.manifest.revision, ...range, tags: [], note: '',
+            title: video.name.slice(0, 145) + ' / ' + (range.startTicks / SECOND).toFixed(1) + 's',
+          }, { ...subtask, report: step(subtask, 0, 0.5) })
+          skill = saved.skill
+          evidenceId = saved.item.id
+        }
+        const result = await this.analysis(command.skillId, evidenceId, skill.manifest.revision,
+          { ...subtask, report: step(subtask, 0.5, 1) }, 'quick')
+        skill = result.skill
+        if (result.notice) notices.add(result.notice)
+        completed++
+      } catch (error) {
+        task.signal.throwIfAborted()
+        notices.add(String(error).slice(0, 120))
+        break
+      }
+    }
+    return { skill, notice: ['已分析 ' + completed + ' 段', ...notices].join('。') }
   }
   async importRange(
     url: string,
@@ -368,10 +414,12 @@ export class StudioMedia {
     for (let i = 0; i < count; i++) {
       points.add(Math.round(((i + 0.5) * durationSec * 100) / count) / 100)
     }
-    for (const c of cuts.slice(0, 2)) {
-      points.add(Math.min(durationSec - 0.05, Math.max(0.05, Math.round((c / SECOND) * 100) / 100)))
+    for (const cut of cuts.slice(0, 4)) {
+      for (const offset of [-0.1, 0, 0.1])
+        points.add(Math.min(durationSec - 0.05, Math.max(0.05, Math.round((cut / SECOND + offset) * 100) / 100)))
     }
-    const timestamps = [...points].sort((a, b) => a - b).slice(0, 6)
+    const timestamps = [...points].sort((a, b) => a - b)
+    const captured: number[] = []
     const images: string[] = []
     for (let i = 0; i < timestamps.length; i++) {
       const out = join(dir, 'vlm-' + i + '.jpg')
@@ -393,9 +441,12 @@ export class StudioMedia {
         { signal },
       )
       const buf = await readFile(out).catch(() => null)
-      if (buf?.length) images.push('data:image/jpeg;base64,' + buf.toString('base64'))
+      if (buf?.length) {
+        images.push('data:image/jpeg;base64,' + buf.toString('base64'))
+        captured.push(timestamps[i])
+      }
     }
-    return { timestamps, images }
+    return { timestamps: captured, images }
   }
   private async shots(file: string, dir: string, signal: AbortSignal, report: Progress, at = 0, max = 15) {
     const path = join(dir, 'shots.rgb')
@@ -546,7 +597,7 @@ export class StudioMedia {
     id: string,
     revision: number,
     task: Task,
-    mode: 'all' | 'local' | 'vlm' = 'all',
+    mode: 'all' | 'local' | 'vlm' | 'quick' = 'all',
   ) {
     const { signal, report } = task
     const item = await this.skills.get(skillId, id)
@@ -568,11 +619,21 @@ export class StudioMedia {
       const observation: string[] = []
       let separated = false
 
+      if (mode === 'vlm' && !this.online?.settings.shareFrames) throw Error('请先在 AI 设置中允许发送参考画面')
+      report(0.02, '分析切点、闪光和音画节奏')
+      const scan = await scanStyle(this.tools, clip, length, hasAudio, signal)
+      const preserved = item.annotations.filter((entry) => entry.source !== 'ai')
       if (mode !== 'vlm') {
+        item.cuts = scan.cuts
+        item.transitions = scan.transitions
+        item.annotations = [...preserved, ...scan.annotations].slice(0, 200)
+        observation.push('逐帧检测到 ' + scan.cuts.length + ' 个切点、' + scan.onsets.length + ' 个声音峰值')
+      }
+      if (mode === 'all' || mode === 'local') {
         const results = await optional('镜头分析', () => this.shots(clip, dir, signal, step(task, 0, 0.18)))
         if (results) {
-          item.cuts = results.cuts
-          item.transitions = results.transitions
+          item.cuts = results.cuts.filter((tick) => tick > 0 && tick < length)
+          item.transitions = results.transitions.filter((tick) => tick > 0 && tick < length)
           observation.push(
             'TransNetV2 检测到 ' + item.cuts.length + ' 个切点、' + item.transitions.length + ' 处转场候选',
           )
@@ -619,7 +680,7 @@ export class StudioMedia {
 
       // Parallel VLM Multimodal Style Distillation (uses configured Magpie/Gemini/OpenAI/Anthropic/Ollama vision model)
       if (mode !== 'local') {
-        if (this.online?.canUseRemoteLlm()) {
+        if (this.online?.canUseRemoteLlm() && this.online.settings.shareFrames) {
           await optional('AI 视觉风格蒸馏', async () => {
             report(0.76, '抽取关键帧进行视觉风格分析')
             const { timestamps, images } = await this.sampleFrames(clip, dir, length, item.cuts, signal)
@@ -632,11 +693,13 @@ export class StudioMedia {
               timestamps.map((t) => t + 's').join(', ') +
               '；已检测到切点：' +
               item.cuts.map((c) => (c / SECOND).toFixed(2) + 's').join(', ') +
+              '；声音峰值秒数：' + scan.onsets.map((tick) => (tick / SECOND).toFixed(2)).join(',') +
               '；口播文字：' +
-              (item.speech || '无') +
+              (this.online!.settings.shareTranscript ? item.speech : '未提供') +
               '）。\n' +
               '请严格输出一个 JSON 对象，包含：\n' +
               '{"visualSummary":"用中文总结画面节奏、转场、运镜、文字排版、调色和音效配合规律","tags":["关键词1","关键词2"],"techniques":[{"atSeconds":1.5,"category":"cut|transition|motion|text|sfx|color|pacing|other","technique":"具体技巧名","note":"简明可执行说明"}]}'
+            if (!this.online!.settings.shareFrames) throw Error('已关闭参考画面共享')
             const raw = await this.online!.complete(
               '仅输出合法 JSON，不要附带额外解释。',
               prompt,
@@ -649,8 +712,9 @@ export class StudioMedia {
             for (const tag of parsed.tags)
               if (tag && tags.length < 50 && !tags.includes(tag)) tags.push(tag)
             // Keep all manual & agent annotations intact; replace only previous 'ai' annotations
-            const kept = (item.annotations ?? []).filter((a) => a.source !== 'ai')
-            const aiAnns: TechniqueAnnotation[] = parsed.techniques.map((t) => ({
+            const aiAnns: TechniqueAnnotation[] = parsed.techniques.filter((entry) =>
+              entry.atSeconds <= length / SECOND && (entry.endSeconds ?? entry.atSeconds) >= entry.atSeconds
+            ).map((t) => ({
               id: randomUUID(),
               atTicks: Math.min(length, Math.max(0, Math.round(t.atSeconds * SECOND))),
               ...(t.endSeconds !== undefined
@@ -661,7 +725,9 @@ export class StudioMedia {
               note: t.note,
               source: 'ai',
             }))
-            item.annotations = [...kept, ...aiAnns].slice(0, 200)
+            item.annotations = [...preserved, ...aiAnns, ...scan.annotations.filter((local) =>
+              !aiAnns.some((entry) => entry.category === local.category && Math.abs(entry.atTicks - local.atTicks) < SECOND / 5)
+            )].slice(0, 200)
             observation.push('视觉蒸馏提取 ' + aiAnns.length + ' 条技巧')
           })
         } else if (mode === 'vlm') {

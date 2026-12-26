@@ -41,6 +41,7 @@ import { Colors } from '../editor/Inspector'
 import { Cover } from './Cover'
 import { ExchangeDialog } from './Exchange'
 import { ScriptToVideoModal } from '../editor/CreatorTools'
+import { StyleCompareModal } from '../editor/StyleCompareModal'
 import { fontFamily, renderLayers } from '../editor/graphics'
 
 function Field({ label, children }: { label: string; children: ReactNode }) {
@@ -91,7 +92,7 @@ function Settings() {
     canvasPresets.find((c) => c.width === p.canvas.width && c.height === p.canvas.height)?.key ?? '16:9-1080'
   const [presetKey, setPresetKey] = useState<string>(initialKey)
   const [proxy, height] = useState(p.settings.proxy)
-  const [bgMode, setBgMode] = useState<'black' | 'color' | 'blur'>(p.settings.background?.mode ?? 'black')
+  const [bgMode, setBgMode] = useState<'black' | 'color' | 'blur' | 'extend'>(p.settings.background?.mode ?? 'black')
   const [bgColor, setBgColor] = useState(p.settings.background?.color ?? '#111827')
   const [bgBlur, setBgBlur] = useState(p.settings.background?.blur ?? 24)
   return (
@@ -112,6 +113,7 @@ function Settings() {
         <select value={bgMode} onChange={(e) => setBgMode(e.target.value as typeof bgMode)}>
           <option value="black">纯黑（默认）</option>
           <option value="blur">高斯模糊填充（横转竖推荐）</option>
+          <option value="extend">智能背景扩展（边缘柔和延展）</option>
           <option value="color">自定义纯色背景</option>
         </select>
       </Field>
@@ -157,7 +159,9 @@ function Settings() {
                 ? undefined
                 : bgMode === 'color'
                   ? { mode: 'color' as const, color: bgColor }
-                  : { mode: 'blur' as const, blur: bgBlur }
+                  : bgMode === 'extend'
+                    ? { mode: 'extend' as const }
+                    : { mode: 'blur' as const, blur: bgBlur }
             if (
               commit('修改项目设置', [
                 { type: 'format', fps, canvas },
@@ -193,6 +197,13 @@ function Export() {
   )
   const [pending, busy] = useState(false)
   const end = duration(p.tracks)
+  const usedIds = new Set(
+    [p.tracks.main, ...p.tracks.overlay, ...p.tracks.audio]
+      .flatMap((l) => l.clips)
+      .flatMap((c) => ('assetId' in c ? [c.assetId] : [])),
+  )
+  const privateAssets = p.assets.filter((a) => usedIds.has(a.id) && a.origin?.redistribution === 'private')
+  const reviewAssets = p.assets.filter((a) => usedIds.has(a.id) && a.origin?.redistribution === 'review')
   const submit = async () => {
     busy(true)
     previous = options
@@ -210,6 +221,19 @@ function Export() {
   }
   return (
     <Modal title="导出视频">
+      {privateAssets.length > 0 && (
+        <div className="problem" role="alert">
+          <AlertTriangle size={15} />
+          <span>
+            时间线包含 {privateAssets.length} 个参考/非公开再分发素材（{privateAssets.map((a) => a.name).slice(0, 2).join('、')}），公开或商业发布前请确认已获授权。
+          </span>
+        </div>
+      )}
+      {reviewAssets.length > 0 && !privateAssets.length && (
+        <p className="text-xs text-[var(--muted)]">
+          包含 {reviewAssets.length} 个在线/AI生成素材，商用请遵守对应供应商条款（详见「版权与许可声明」）。
+        </p>
+      )}
       <Field label="格式">
         <select
           aria-label="编码格式"
@@ -348,7 +372,7 @@ function ProjectsModal() {
                   {p.name} {p.current ? '（当前）' : ''}
                 </strong>
                 <p>
-                  {p.canvas.width}×{p.canvas.height} · rev {p.revision}
+                  {p.canvas.width}×{p.canvas.height} / rev {p.revision}
                 </p>
               </div>
               {!p.current && (
@@ -560,6 +584,7 @@ export function Dialogs() {
       {modal === 'licenses' && <LicensesModal />}
       {modal === 'shortcuts' && <ShortcutsModal />}
       {modal === 'script2video' && <ScriptToVideoModal />}
+      {modal === 'styleCompare' && <StyleCompareModal />}
       {modal === 'exchange' && <ExchangeDialog />}
       {modal === 'cover' && <Cover />}
       {modal === 'errors' && <Errors />}

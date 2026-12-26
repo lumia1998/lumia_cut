@@ -6,11 +6,17 @@ import {
   type AiJob,
   type AiStatus,
   type PatchProposal,
+  type Project,
+  type MediaAsset,
+  type StyleDecision,
+  type StyleTuning,
+  type TimelineOperation,
   type Transcript,
   type WorkshopChatContext,
 } from '@lumia/core-schema'
-import { parseCommand, proposalGroups, apply } from '@lumia/editor-core'
-import { acceptAgent, changeHistory, commit, notify, set, state, useEditor, requestSticker } from './state'
+import { parseCommand, proposalGroups, apply, calibrateStyleFromFeedback, insert, patch } from '@lumia/editor-core'
+import { acceptAgent, changeHistory, commit, notify, set, state, useEditor, requestSticker, prepareSticker } from './state'
+import { invokeStudio, useStudio } from '../style-skills/client'
 
 type Message = { role: 'user' | 'assistant'; text: string; source?: string }
 interface Assistant {
@@ -21,6 +27,9 @@ interface Assistant {
   status?: AiStatus
   jobs: AiJob[]
   pending?: PatchProposal
+  lastDecisions?: StyleDecision[]
+  preview?: Project
+  planning?: boolean
   confirmed?: number
   recording: boolean
   assetId?: string
@@ -112,18 +121,113 @@ export function analyze(t: Transcript) {
     text: t.segments.map((s) => s.start + ' ' + s.text).join('\n'),
   })
 }
-export function propose(change: PatchProposal) {
+async function withMedia(change: PatchProposal, project: Project, generate: boolean) {
+  const operations: TimelineOperation[] = change.operations.filter((op) => op.type !== 'builtinSound' && op.type !== 'generateSticker')
+  let working = operations.length ? apply(project, { ...change, operations }) : project
+  const sounds = new Map<string, MediaAsset>()
+  const deferred: TimelineOperation[] = []
+  for (const op of change.operations) {
+    if (op.type !== 'builtinSound' && op.type !== 'generateSticker') continue
+    if (state().project !== project) throw Error('工程已变化，请重新生成提案')
+    if (!generate && op.type === 'generateSticker') {
+      deferred.push(op)
+      continue
+    }
+    const media = op.type === 'builtinSound'
+      ? sounds.get(op.soundId) ?? await window.lumia.useBuiltinSfx(op.soundId, project.settings.proxy)
+      : await prepareSticker(op, project)
+    if (op.type === 'builtinSound') sounds.set(op.soundId, media)
+    const known = working.assets.find((asset) => asset.hash === media.hash)
+    const edits = insert(working, known ?? media, op.at, op.type === 'generateSticker' ? { boundary: 0 } : undefined)
+    if (!known) edits.unshift({ type: 'addAsset', asset: media })
+    const last = edits.at(-1)
+    if (last?.type === 'insert') {
+      if (op.type === 'builtinSound') last.clip.transform.volume = 10 ** (op.gainDb / 20)
+      else if (last.clip.kind === 'image') {
+        last.clip.transform.scale = 0.32
+        last.clip.blendMode = op.blendMode
+      }
+    }
+    working = apply(working, patch(working, '准备素材', edits))
+    operations.push(...edits)
+  }
+  if (state().project !== project) throw Error('工程已变化，请重新生成提案')
+  return { ...change, operations: [...operations, ...deferred], atomic: true }
+}
+export async function applyProposalWithMedia(plan: PatchProposal) {
+  const { project } = state()
+  if (ai().planning) return
+  if (ai().pending) aiSet({ pending: undefined, preview: undefined, confirmed: undefined })
+  aiSet({ planning: true })
+  try {
+    const ready = await withMedia(plan, project, false)
+    propose(ready, true)
+  } finally {
+    aiSet({ planning: false })
+  }
+}
+export async function applyStyle(strength = 1, whole = true, tuning?: StyleTuning) {
+  const active = useStudio.getState().active
+  if (!active || ai().planning || ai().pending) return
+  const { project, selected } = state()
+  aiSet({ planning: true })
+  try {
+    const plan = await window.lumia.planStyle(project, active.id, whole ? [] : selected, strength, tuning ?? active.tuning)
+    const ready = await withMedia(plan, project, false)
+    propose(ready, true)
+  } catch (error) {
+    notify(error)
+  } finally {
+    aiSet({ planning: false })
+  }
+}
+export async function recordStyleFeedback(
+  decision: StyleDecision,
+  verdict: 'less' | 'disable' | 'more',
+) {
+  const active = useStudio.getState().active
+  if (!active) return notify('请先在风格工坊挂载目标风格后再记录个人偏好')
+  try {
+    const loaded = await invokeStudio({ action: 'load', skillId: active.id })
+    const current = loaded.skill?.manifest ?? active
+    const calibrated = calibrateStyleFromFeedback(current, {
+      ruleId: decision.ruleId,
+      actionType: decision.actionType,
+      verdict,
+    })
+    await invokeStudio({
+      action: 'updateStyle',
+      skillId: current.id,
+      revision: current.revision,
+      author: current.author ?? '',
+      license: current.license ?? 'All rights reserved',
+      rules: calibrated.rules,
+      tuning: calibrated.tuning,
+    })
+    notify(
+      verdict === 'disable'
+        ? `已记住偏好：停用「${decision.ruleName}」，下次套用风格将不再触发`
+        : `已记住偏好：降低「${decision.ruleName}」的触发频率与幅度`,
+      'ok',
+    )
+  } catch (error) {
+    notify(error)
+  }
+}
+export function propose(change: PatchProposal, prepared = false) {
   const checked = proposal.parse(change)
-  const sticker = checked.operations.length === 1 && checked.operations[0].type === 'generateSticker'
-  if (
-    checked.actor !== 'agent' ||
-    (!sticker &&
-      checked.operations.some((op) => !['addTrack', 'insert', 'replace', 'remove', 'bookmark'].includes(op.type)))
-  )
+  if (checked.actor !== 'agent' || checked.operations.some((op) =>
+    !['addTrack', 'addScene', 'mix', 'insert', 'replace', 'remove', 'bookmark', 'generateSticker', 'builtinSound'].includes(op.type) &&
+    !(prepared && op.type === 'addAsset')))
     throw Error('提案中含有不支持的操作')
   if (ai().pending) throw Error('请先处理当前提案')
-  if (!sticker) apply(state().project, checked)
-  aiSet({ pending: checked, confirmed: undefined, undoRevision: undefined })
+  if (checked.operations.some((op) => op.type === 'builtinSound')) {
+    void withMedia(checked, state().project, false).then((next) => propose(next, true)).catch(notify)
+    return
+  }
+  const operations = checked.operations.filter((op) => op.type !== 'generateSticker')
+  if (operations.length) apply(state().project, { ...checked, operations })
+  aiSet({ pending: checked, preview: undefined, confirmed: undefined, undoRevision: undefined })
   set({ panel: 'ai', playing: false })
 }
 export function ask(
@@ -144,6 +248,10 @@ export function ask(
     return
   }
   const { project, selected, tick } = state()
+  if (/按.*风格|套用.*风格|一键剪辑/.test(text) && useStudio.getState().active) {
+    void applyStyle(1, !/当前|选中/.test(text))
+    return
+  }
   const region = ai().region
   message(text, 'user', source ?? (region ? '圈选 / ' + region.ids.length + ' 个图层' : undefined), 'editor')
   try {
@@ -174,17 +282,28 @@ export function ask(
 }
 export function decide(index: number, accept: boolean) {
   const { pending, confirmed } = ai()
-  if (!pending) return
+  if (!pending || ai().planning) return
   const groups = proposalGroups(pending)
   const ops = index === -1 ? pending.operations : groups[index]
   if (!ops) return
   const p = state().project
-  if (accept && pending.baseRevision !== p.revision) return notify('工程版本已变化，请拒绝后重新提出修改')
+  if (accept && (pending.baseRevision !== p.revision || pending.projectId && pending.projectId !== p.id))
+    return notify('工程版本已变化，请拒绝后重新提出修改')
   if (accept && confirmed !== index && (ops.length > 1 || ops.some((op) => op.type === 'remove' || op.type === 'replace'))) {
     aiSet({ confirmed: index })
     return
   }
   if (accept) {
+    if (ops.length > 1 && ops.some((op) => op.type === 'generateSticker')) {
+      aiSet({ planning: true, preview: undefined })
+      void withMedia({ ...pending, operations: ops }, p, true).then((result) => {
+        if (ai().pending?.id !== pending.id) return
+        acceptAgent(result)
+        aiSet({ pending: undefined, confirmed: undefined, undoRevision: state().project.revision })
+        message('已应用', 'assistant', pending.intent)
+      }).catch(notify).finally(() => aiSet({ planning: false }))
+      return
+    }
     if (ops[0].type === 'generateSticker') {
       const provider = ops[0].provider
       if (provider !== 'magpie' && !ai().status?.configured.includes(provider))
@@ -212,10 +331,11 @@ export function decide(index: number, accept: boolean) {
       notify(error)
       return
     }
-    aiSet({ undoRevision: state().project.revision })
+    aiSet({ undoRevision: state().project.revision, ...(pending.decisions?.length ? { lastDecisions: pending.decisions } : {}) })
   }
   const rest = groups.filter((_, i) => index !== -1 && index !== i).flat()
   aiSet({
+    preview: undefined,
     confirmed: undefined,
     pending: rest.length
       ? { ...pending, baseRevision: accept ? state().project.revision : pending.baseRevision, operations: rest }

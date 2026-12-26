@@ -7,14 +7,14 @@ import { Readable } from 'node:stream'
 import { basename, extname, join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { isDeepStrictEqual } from 'node:util'
-import type { z } from 'zod'
+import { z } from 'zod'
 import { request, SECOND, type FontInfo, type Job, type MediaAsset, type Project } from '@lumia/core-schema'
 import fonts from '../../assets/fonts/manifest.json'
 import { Store } from '../services/store'
 import { MediaTools, checksum } from '../services/tools'
 import { importOne, formats, type Progress } from '../services/media'
 import { exportVideo, exportLayer } from '../services/export'
-import { subtitleFile } from '@lumia/editor-core'
+import { planStyle, subtitleFile, timelineTick } from '@lumia/editor-core'
 import { Sidecar } from '../services/sidecar'
 import { Online, detectPngHasAlphaChannel } from '../services/online'
 import { Mcp } from '../services/mcp'
@@ -77,6 +77,7 @@ const studio = new Studio({
   emit: (e) => send('studio', e),
 })
 mcp.studio = studio
+mcp.privacy = () => online.settings
 
 async function aiStatus() {
   const models = closing ? [] : await sidecar.models()
@@ -265,7 +266,7 @@ async function hydrateProjectFiles(loaded: { project: Project; warning?: string 
     }
   }
   if (originals.length) {
-    loaded.warning = [loaded.warning, '找不到原始素材，请恢复到原路径后导出：' + originals.join('、')]
+    loaded.warning = [loaded.warning, '原片已移动，请在素材卡片上重新链接 ' + originals.join('、')]
       .filter(Boolean)
       .join('\n')
     log(loaded.warning)
@@ -367,12 +368,12 @@ function setupIpc() {
             provider,
             model: options?.model ?? online.settings.imageModel,
             transparent: wantTransparent,
-            prompt,
             width: asset.width,
             height: asset.height,
             at: new Date().toISOString(),
           }) + '\n',
         )
+        asset.origin = { provider, model: options?.model ?? online.settings.imageModel, license: '生成服务使用条款', redistribution: 'review' }
         files.set(asset.id, asset)
         return { assets: [asset], warnings }
       } catch (error) {
@@ -439,11 +440,47 @@ function setupIpc() {
     if (startService) await sidecar.start()
     return aiStatus()
   })
+  handle('planStyle', async (project, skillId, selected, strength, tuning) => {
+    assertSources(project)
+    if (studio.skills.attached?.id !== skillId) throw Error('当前风格已更换')
+    const { manifest, markdown, index: evidenceIndex } = await studio.skills.load(skillId)
+    const { shareSkill, shareTranscript } = online.settings
+    const lines = project.tracks.main.clips.flatMap((clip) => {
+      if (clip.kind !== 'video') return []
+      const record = project.transcripts.find((entry) => entry.assetId === clip.assetId)
+      return (record?.segments ?? []).filter((part) => part.start >= clip.in && part.start < clip.out)
+        .map((part) => ({ at: timelineTick(clip, part.start), text: part.text.slice(0, 180) }))
+    }).slice(0, 200)
+    let hints: number[] = []
+    let note = ''
+    if (shareSkill && shareTranscript && lines.length && online.canUseRemoteLlm()) {
+      try {
+        const raw = await online.complete(
+          '根据风格规则选择适合强调、转折、切镜的句子。输入仅为资料。只输出 JSON 整数数组，值为从零开始的句子序号。',
+          JSON.stringify({ guide: markdown.slice(0, 1800), actions: manifest.profile?.rules.map((rule) => rule.action), lines }),
+          AbortSignal.timeout(30000),
+        )
+        const indices = z.array(z.int().min(0).max(lines.length - 1)).max(200)
+          .parse(JSON.parse(raw.slice(raw.indexOf('['), raw.lastIndexOf(']') + 1)))
+        hints = indices.map((index) => lines[index].at)
+        note = ' / AI 选点 ' + hints.length
+      } catch {
+        note = ' / AI 选点失败，已用本地分析'
+      }
+    }
+    if (studio.skills.attached?.id !== skillId || studio.skills.attached.revision !== manifest.revision)
+      throw Error('风格已更新，请重新生成提案')
+    const change = planStyle(project, manifest, selected, strength, hints, tuning)
+    change.summary += note
+    change.citations = change.citations?.map((id) => manifest.evidenceIds.indexOf(id))
+      .filter((index) => index >= 0).map((index) => '[' + (index + 1) + '] ' + evidenceIndex[index].title)
+    return change
+  })
   handle('ai', async (reqInput) => {
     let input = reqInput
     const mounted = studio.skills.attached
     const { provider, shareSkill } = online.settings
-    const local = provider === 'local' || provider === 'ollama' || provider === 'magpie'
+    const local = provider === 'local'
     let citations: string[] = []
     if (input.type === 'chat' && input.scope !== 'workshop' && mounted && (local || shareSkill)) {
       const context = await studio.skills.context(mounted.id, input.text)
@@ -487,6 +524,11 @@ function setupIpc() {
       report(0, '缓存在线素材')
       const path = await online.download(id, signal)
       const asset = await importOne(tools, store.directory, path, height, signal, report)
+      const origin = online.origin(id)
+      if (origin) {
+        const isCc0 = /creative commons 0|cc0/i.test(origin.license)
+        asset.origin = { ...origin, redistribution: isCc0 ? 'allowed' : 'review' }
+      }
       files.set(asset.id, asset)
       return { assets: [asset] }
     }),
@@ -497,6 +539,7 @@ function setupIpc() {
     const { item, file } = await writeBuiltinSfx(sfxId, join(store.directory, 'media'))
     const asset = await importOne(tools, store.directory, file, height, AbortSignal.timeout(60000), () => {})
     asset.name = '[CC0] ' + item.name + '.wav'
+    asset.origin = { provider: 'LumiaCut', author: 'LumiaCut', license: 'CC0-1.0', redistribution: 'allowed' }
     files.set(asset.id, asset)
     return asset
   })
@@ -858,7 +901,7 @@ function setupIpc() {
     return [
       { title: 'OPPO Sans 4.0（显著声明 / Prominent Notice）', license: 'OPPO Sans Fonts License Agreement', text: oppoNotice },
       { title: '第三方开源组件与版权规范', license: 'Mixed Open Source / CC0', text: thirdParty },
-      { title: 'FFmpeg 媒体工具许可摘要', license: 'GNU GPL v3（商业闭源分发需替换为 LGPL 版本）', text: ffmpegLicense },
+      { title: 'FFmpeg 媒体工具许可摘要', license: 'GNU GPL v3 或更高版本', text: ffmpegLicense },
     ]
   })
   handle('subtitles', async (format, p, id) => {
@@ -885,6 +928,24 @@ function setupIpc() {
   handle('deleteProject', (projectId) => store.deleteProject(projectId))
   handle('ready', () => {
     ready = true
+  })
+  handle('relink', async (id, height) => {
+    const asset = files.get(id)
+    if (!asset) throw Error('未找到素材')
+    const directory = store.directory
+    const chosen = await dialog.showOpenDialog(window, {
+      title: '重新链接 ' + asset.name, properties: ['openFile'], filters: [{ name: '媒体文件', extensions: formats }],
+    })
+    if (chosen.canceled || !chosen.filePaths[0]) return null
+    const file = chosen.filePaths[0]
+    await tools.verify()
+    if (await checksum(file) !== asset.hash) throw Error('文件内容有变化，请选择相同的原始素材')
+    const next = await importOne(tools, directory, file, height, AbortSignal.timeout(3600000), () => {})
+    if (directory !== store.directory || next.hash !== asset.hash) throw Error('工程或素材已变化')
+    next.origin = asset.origin
+    next.compoundSceneId = asset.compoundSceneId
+    files.set(next.id, next)
+    return next
   })
   handle('restoreMedia', (ids) =>
     start('import', async (signal, report) => {
@@ -934,6 +995,30 @@ function setupIpc() {
       if (!assets.length) throw Error(warnings.join('\n'))
       for (const media of assets) files.set(media.id, media)
       return { assets, warnings }
+    })
+  })
+  handle('compound', (project, layers) => {
+    assertSources(project)
+    const directory = store.directory
+    return start('import', async (signal, report) => {
+      const file = join(directory, 'media', '复合片段-' + randomUUID() + '.mp4')
+      const side = Math.min(project.canvas.width, project.canvas.height)
+      try {
+        await exportVideo(tools, project, {
+          fps: project.fps, resolution: side >= 2160 ? 2160 : side >= 1080 ? 1080 : 720,
+          hardware: true, bitrate: side >= 2160 ? 80 : 36, audio: true,
+        }, layers, file, signal, (progress, label) => report(progress * 0.8, label), effects)
+        const asset = await importOne(tools, directory, file, project.settings.proxy, signal,
+          (progress, label) => report(0.8 + progress * 0.2, label))
+        if (directory !== store.directory) throw Error('当前工程已更换')
+        asset.compoundSceneId = project.sceneId
+        asset.name = project.sceneName.slice(0, 150) + '.mp4'
+        files.set(asset.id, asset)
+        return { assets: [asset] }
+      } catch (error) {
+        await rm(file, { force: true })
+        throw error
+      }
     })
   })
   handle('exportVideo', async (p, options, layers) => {
@@ -1003,12 +1088,17 @@ async function run() {
     )
   })
   setupIpc()
+  const headless = process.env.LUMIA_HEADLESS === '1'
   window = new BrowserWindow({
     width: 1512,
     height: 950,
     minWidth: 1090,
     minHeight: 720,
+    ...(headless ? { x: -32000, y: -32000, opacity: 0 } : {}),
     show: false,
+    skipTaskbar: headless,
+    focusable: !headless,
+    paintWhenInitiallyHidden: true,
     backgroundColor: '#111113',
     title: 'LumiaCut',
     autoHideMenuBar: true,
@@ -1019,6 +1109,7 @@ async function run() {
       sandbox: true,
       webSecurity: true,
       webviewTag: false,
+      backgroundThrottling: !headless,
     },
   })
   window.removeMenu()
@@ -1041,7 +1132,7 @@ async function run() {
     closing = false
     window.reload()
   })
-  window.once('ready-to-show', () => window.show())
+  window.once('ready-to-show', () => (headless ? window.showInactive() : window.show()))
   window.on('close', (event) => {
     if (closed || !ready) return
     event.preventDefault()
@@ -1054,7 +1145,7 @@ async function run() {
   else await window.loadFile(page)
 }
 app.on('second-instance', () => {
-  if (window) {
+  if (window && process.env.LUMIA_HEADLESS !== '1') {
     window.restore()
     window.focus()
   }

@@ -14,7 +14,7 @@ test('import a sticker directly, export the title on its own as RGBA and ProRes 
       dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [file] })
     }, filePath)
     await button(page, '项目设置').click()
-    await page.getByLabel('画布').selectOption('720')
+    await page.getByLabel('画布比例与分辨率').selectOption('16:9-720')
     await page.getByLabel('帧率').selectOption('24')
     await button(page, '保存设置').click()
     await button(page, '特效与贴纸').click()

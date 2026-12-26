@@ -27,13 +27,36 @@ import { choose, notify, seek, set, state, toggle, update, useEditor } from './s
 import { layerSize, paint, type Graphic } from './graphics'
 import { Motion } from './Effects'
 import { useAI, aiSet } from './assistantState'
-import { transformAt, updateTransform } from '@lumia/editor-core'
+import { sourceTick, transformAt, updateTransform } from '@lumia/editor-core'
+import { instantaneousSpeed } from '@lumia/core-schema'
 
 let clock: AudioContext
 function audio() {
   return (clock ??= new AudioContext())
 }
-const sources = new WeakMap<HTMLMediaElement, GainNode>()
+interface AudioNodes {
+  gain: GainNode
+  panner: StereoPannerNode
+  low: BiquadFilterNode
+  mid: BiquadFilterNode
+  high: BiquadFilterNode
+  comp: DynamicsCompressorNode
+}
+const sources = new WeakMap<HTMLMediaElement, AudioNodes>()
+
+function volumeAt(clip: Extract<Clip, { kind: 'audio' | 'video' }>, tick: number): number {
+  const keys = clip.volumeKeys
+  if (!keys?.length) return clip.transform.volume
+  const local = tick - clip.start
+  const sorted = [...keys].sort((a, b) => a.at - b.at)
+  if (local <= sorted[0].at) return clip.transform.volume * sorted[0].value
+  if (local >= sorted[sorted.length - 1].at) return clip.transform.volume * sorted[sorted.length - 1].value
+  const idx = sorted.findIndex((k) => k.at > local)
+  const a = sorted[idx - 1]
+  const b = sorted[idx]
+  const u = (local - a.at) / Math.max(1, b.at - a.at)
+  return clip.transform.volume * (a.value + (b.value - a.value) * u)
+}
 function useClock(playing: boolean, p: Project) {
   useEffect(() => {
     if (!playing) return
@@ -76,10 +99,14 @@ const Playback = memo(function Playback({
   clip,
   muted,
   playing,
+  trackGain = 1,
+  trackPan = 0,
 }: {
   clip: Extract<Clip, { kind: 'audio' | 'video' }>
   muted: boolean
   playing: boolean
+  trackGain?: number
+  trackPan?: number
 }) {
   const ref = useRef<HTMLMediaElement | null>(null)
   const version = useEditor((s) => s.mediaVersion)
@@ -88,15 +115,44 @@ const Playback = memo(function Playback({
   useLayoutEffect(() => {
     const media = ref.current!
     const context = audio()
-    let gain = sources.get(media)
-    if (!gain) {
-      gain = context.createGain()
-      context.createMediaElementSource(media).connect(gain).connect(context.destination)
-      sources.set(media, gain)
+    let nodes = sources.get(media)
+    if (!nodes) {
+      const gain = context.createGain()
+      const panner = context.createStereoPanner()
+      const low = context.createBiquadFilter()
+      low.type = 'lowshelf'
+      low.frequency.value = 120
+      const mid = context.createBiquadFilter()
+      mid.type = 'peaking'
+      mid.frequency.value = 1000
+      mid.Q.value = 1.2
+      const high = context.createBiquadFilter()
+      high.type = 'highshelf'
+      high.frequency.value = 6000
+      const comp = context.createDynamicsCompressor()
+      context
+        .createMediaElementSource(media)
+        .connect(low)
+        .connect(mid)
+        .connect(high)
+        .connect(comp)
+        .connect(gain)
+        .connect(panner)
+        .connect(context.destination)
+      nodes = { gain, panner, low, mid, high, comp }
+      sources.set(media, nodes)
     }
+    const eq = clip.audioFx?.eq
+    nodes.low.gain.value = eq ? eq[0] : 0
+    nodes.mid.gain.value = eq ? eq[1] : 0
+    nodes.high.gain.value = eq ? eq[2] : 0
+    nodes.comp.ratio.value = clip.audioFx?.compression ? Math.max(1, Math.min(20, clip.audioFx.compression)) : 1
+    nodes.comp.threshold.value = clip.audioFx?.compression && clip.audioFx.compression > 1.05 ? -20 : 0
+    nodes.panner.pan.value = Math.max(-1, Math.min(1, trackPan))
+
     const computeGain = (tick: number) => {
-      if (muted) return 0
-      let vol = clip.transform.volume
+      if (muted || trackGain <= 0) return 0
+      let vol = volumeAt(clip, tick) * trackGain
       const fade = clip.audioFade
       if (fade) {
         const fromStart = tick - clip.start
@@ -104,16 +160,17 @@ const Playback = memo(function Playback({
         if (fade.fadeIn > 0 && fromStart < fade.fadeIn) vol *= Math.max(0, fromStart / fade.fadeIn)
         if (fade.fadeOut > 0 && toEnd < fade.fadeOut) vol *= Math.max(0, toEnd / fade.fadeOut)
       }
-      return vol
+      return Math.max(0, vol)
     }
-    gain.gain.value = computeGain(state().tick)
-    media.playbackRate = Math.max(0.1, Math.min(8, speed))
+    nodes.gain.gain.value = computeGain(state().tick)
     const sync = (tick: number, force: boolean) => {
-      if (gain) gain.gain.value = computeGain(tick)
-      const localTicks = (tick - clip.start) * speed
-      const sourcePos = reversed ? Math.max(clip.in, clip.out - localTicks) : clip.in + localTicks
+      const rate = clip.speedCurve ? instantaneousSpeed(clip.speedCurve, (tick - clip.start) / (clip.end - clip.start)) : speed
+      const supportedRate = Math.max(0.25, Math.min(8, rate))
+      if (Math.abs(media.playbackRate - supportedRate) > 0.001) media.playbackRate = supportedRate
+      if (nodes) nodes.gain.gain.value = computeGain(tick)
+      const sourcePos = sourceTick(clip, tick)
       const target = Math.max(0, sourcePos / SECOND)
-      if (force || reversed || (!media.seeking && Math.abs(target - media.currentTime) > 0.085 * speed))
+      if (force || reversed || (!media.seeking && Math.abs(target - media.currentTime) > 0.055 * supportedRate))
         media.currentTime = target
     }
     sync(state().tick, !playing)
@@ -130,7 +187,7 @@ const Playback = memo(function Playback({
       stop()
       media.pause()
     }
-  }, [clip, muted, playing, version, speed, reversed])
+  }, [clip, muted, playing, version, speed, reversed, trackGain, trackPan])
   const props = {
     ref: (element: HTMLMediaElement | null) => {
       ref.current = element
@@ -264,43 +321,111 @@ const ChromaVideo = memo(function ChromaVideo({
   )
 })
 
-function cssMaskStyle(mask?: ClipMask): CSSProperties {
-  if (!mask || mask.shape === 'none') return {}
-  const rPct = Math.round(mask.radius * 50)
-  const fPct = Math.max(1, Math.round(mask.feather * 50))
-  const inner = Math.max(0, rPct - fPct)
-  const outer = Math.min(100, rPct + fPct)
-  if (mask.shape === 'circle') {
-    const grad = mask.invert
-      ? `radial-gradient(circle, transparent ${inner}%, black ${outer}%)`
-      : `radial-gradient(circle, black ${inner}%, transparent ${outer}%)`
-    return { maskImage: grad, WebkitMaskImage: grad }
+function resolveMaskAt(mask: ClipMask | undefined, localTick: number): ClipMask | undefined {
+  if (!mask || mask.shape === 'none') return undefined
+  if (!mask.keys?.length) return mask
+  const sorted = [...mask.keys].sort((a, b) => a.at - b.at)
+  if (localTick <= sorted[0].at) return { ...mask, ...sorted[0] }
+  if (localTick >= sorted[sorted.length - 1].at) return { ...mask, ...sorted[sorted.length - 1] }
+  const idx = sorted.findIndex((k) => k.at > localTick)
+  const a = sorted[idx - 1]
+  const b = sorted[idx]
+  const u = (localTick - a.at) / Math.max(1, b.at - a.at)
+  const lerp = (x: number, y: number) => x + (y - x) * u
+  return {
+    ...mask,
+    centerX: lerp(a.centerX, b.centerX),
+    centerY: lerp(a.centerY, b.centerY),
+    angle: lerp(a.angle, b.angle),
+    radius: lerp(a.radius, b.radius),
+    feather: lerp(a.feather, b.feather),
+    aspect: lerp(a.aspect, b.aspect),
   }
-  if (mask.shape === 'linear') {
-    const pos = Math.round(mask.radius * 100)
-    const soft = Math.max(1, Math.round(mask.feather * 100))
-    const grad = mask.invert
-      ? `linear-gradient(180deg, transparent ${Math.max(0, pos - soft)}%, black ${Math.min(100, pos + soft)}%)`
-      : `linear-gradient(180deg, black ${Math.max(0, pos - soft)}%, transparent ${Math.min(100, pos + soft)}%)`
-    return { maskImage: grad, WebkitMaskImage: grad }
+}
+
+const masks = new WeakMap<ClipMask, CSSProperties>()
+function cssMaskStyle(mask?: ClipMask, localTick = 0): CSSProperties {
+  const active = resolveMaskAt(mask, localTick)
+  if (!active || active.shape === 'none') return {}
+  const useCache = !mask?.keys?.length
+  const cached = useCache && mask ? masks.get(mask) : undefined
+  if (cached) return cached
+  const canvas = document.createElement('canvas')
+  const size = 320
+  canvas.width = canvas.height = size
+  const context = canvas.getContext('2d')!
+  if (active.shape === 'pen') {
+    const pts = active.points && active.points.length >= 3
+      ? active.points
+      : [[0.25, 0.25], [0.75, 0.25], [0.75, 0.75], [0.25, 0.75]]
+    if (active.feather > 0.005) context.filter = `blur(${Math.round(active.feather * 40)}px)`
+    if (active.invert) {
+      context.fillStyle = '#fff'
+      context.fillRect(0, 0, size, size)
+      context.globalCompositeOperation = 'destination-out'
+    } else {
+      context.fillStyle = '#fff'
+    }
+    context.beginPath()
+    pts.forEach(([x, y], i) => (i === 0 ? context.moveTo(x * size, y * size) : context.lineTo(x * size, y * size)))
+    context.closePath()
+    context.fill()
+    const style = { maskImage: 'url(' + canvas.toDataURL() + ')', maskSize: '100% 100%' }
+    if (useCache && mask) masks.set(mask, style)
+    return style
   }
-  const insetPct = Math.max(0, Math.round((1 - mask.radius) * 50))
-  if (mask.shape === 'rounded') {
-    return { clipPath: `inset(${insetPct}% round ${Math.round(14 + mask.feather * 40)}%)` }
+  const image = context.createImageData(size, size)
+  const angle = ((active.angle ?? 0) * Math.PI) / 180
+  const cosine = Math.cos(angle)
+  const sine = Math.sin(angle)
+  for (let pixel = 0; pixel < size * size; pixel++) {
+    const horizontal = (pixel % size) / size - (active.centerX ?? 0.5)
+    const vertical = Math.floor(pixel / size) / size - (active.centerY ?? 0.5)
+    const across = Math.abs((2 * (horizontal * cosine + vertical * sine)) / (active.aspect ?? 1))
+    const down = 2 * (vertical * cosine - horizontal * sine)
+    let distance = Math.max(across, Math.abs(down))
+    switch (active.shape) {
+      case 'circle': distance = Math.hypot(across, down); break
+      case 'rounded': distance = (across ** 4 + down ** 4) ** 0.25; break
+      case 'linear': distance = 0.5 + down / 2; break
+      case 'diamond': distance = across + Math.abs(down); break
+      case 'mirror': distance = Math.abs(down); break
+    }
+    const alpha = Math.max(0, Math.min(1, (active.radius - distance) / Math.max(0.001, active.feather)))
+    image.data[pixel * 4 + 3] = Math.round(255 * (active.invert ? 1 - alpha : alpha))
   }
-  return { clipPath: `inset(${insetPct}%)` }
+  context.putImageData(image, 0, 0)
+  const style = { maskImage: 'url(' + canvas.toDataURL() + ')', maskSize: '100% 100%' }
+  if (useCache && mask) masks.set(mask, style)
+  return style
 }
 
 function cssFilter(f?: ClipFilter): string | undefined {
   if (!f) return undefined
   const parts: string[] = []
-  const bright = 1 + f.brightness + (f.highlights ?? 0) * 0.25 + (f.shadows ?? 0) * 0.25 + (f.fade ?? 0) * 0.08
-  const cont = Math.max(0.2, f.contrast * (1 - (f.fade ?? 0) * 0.25) * (1 + (f.sharpen ?? 0) * 0.12))
+  let curveLift = 0
+  let curveContrast = 1
+  if (f.curves?.master) {
+    const m = f.curves.master
+    curveLift = (m[2] - 0.5) * 0.6
+    curveContrast = Math.max(0.4, Math.min(2, 1 + ((m[3] - m[1]) - 0.5) * 1.1))
+  }
+  const hslAll = f.hsl?.find((h) => h.channel === 'all')
+  const bright =
+    1 +
+    f.brightness +
+    (f.highlights ?? 0) * 0.25 +
+    (f.shadows ?? 0) * 0.25 +
+    (f.fade ?? 0) * 0.08 +
+    curveLift +
+    (hslAll?.lightness ?? 0) * 0.45
+  const cont = Math.max(0.2, f.contrast * curveContrast * (1 - (f.fade ?? 0) * 0.25) * (1 + (f.sharpen ?? 0) * 0.12))
+  const sat = Math.max(0, f.saturation * (1 + (hslAll?.saturation ?? 0)))
   if (Math.abs(bright - 1) > 0.005) parts.push(`brightness(${bright.toFixed(3)})`)
   if (Math.abs(cont - 1) > 0.005) parts.push(`contrast(${cont.toFixed(3)})`)
-  if (f.saturation !== 1) parts.push(`saturate(${f.saturation.toFixed(3)})`)
+  if (Math.abs(sat - 1) > 0.005) parts.push(`saturate(${sat.toFixed(3)})`)
   if (f.temperature > 0.01) parts.push(`sepia(${(f.temperature * 0.7).toFixed(3)})`)
-  const hueDeg = Math.round((f.temperature < -0.01 ? f.temperature * 60 : 0) + (f.tint ?? 0) * 45)
+  const hueDeg = Math.round((f.temperature < -0.01 ? f.temperature * 60 : 0) + (f.tint ?? 0) * 45 + (hslAll?.hue ?? 0))
   if (Math.abs(hueDeg) > 1) parts.push(`hue-rotate(${hueDeg}deg)`)
   return parts.length ? parts.join(' ') : undefined
 }
@@ -309,12 +434,14 @@ function transitionPreview(clip: Clip, tick: number): {
   opacityFactor: number
   offsetXPercent: number
   scaleFactor: number
+  wipe?: string
   flashColor?: string
   flashOpacity?: number
 } {
   let opacityFactor = 1
   let offsetXPercent = 0
   let scaleFactor = 1
+  let wipe: string | undefined
   let flashColor: string | undefined
   let flashOpacity = 0
   const applyTr = (tr: NonNullable<Extract<Clip, { kind: 'video' }>['transitionIn']>, progress: number) => {
@@ -332,13 +459,14 @@ function transitionPreview(clip: Clip, tick: number): {
         flashOpacity = Math.max(flashOpacity, 1 - p)
         break
       case 'slide-left':
-      case 'wipe-left':
         offsetXPercent += (1 - p) * 100
-        opacityFactor *= Math.min(1, p * 1.4)
+        opacityFactor *= p
+        break
+      case 'wipe-left':
+        wipe = 'inset(0 0 0 ' + (1 - p) * 100 + '%)'
         break
       case 'wipe-right':
-        offsetXPercent -= (1 - p) * 100
-        opacityFactor *= Math.min(1, p * 1.4)
+        wipe = 'inset(0 ' + (1 - p) * 100 + '% 0 0)'
         break
       case 'zoom':
         scaleFactor *= 1 + (1 - p) * 0.35
@@ -351,12 +479,12 @@ function transitionPreview(clip: Clip, tick: number): {
     }
   }
   if ('transitionIn' in clip && clip.transitionIn && tick - clip.start < clip.transitionIn.durationTicks) {
-    applyTr(clip.transitionIn, (tick - clip.start) / clip.transitionIn.durationTicks)
+    applyTr(clip.transitionIn, (tick - clip.start) / Math.min((clip.end - clip.start) * 0.48, clip.transitionIn.durationTicks))
   }
   if ('transitionOut' in clip && clip.transitionOut && clip.end - tick < clip.transitionOut.durationTicks) {
-    applyTr(clip.transitionOut, (clip.end - tick) / clip.transitionOut.durationTicks)
+    applyTr(clip.transitionOut, (clip.end - tick) / Math.min((clip.end - clip.start) * 0.48, clip.transitionOut.durationTicks))
   }
-  return { opacityFactor, offsetXPercent, scaleFactor, flashColor, flashOpacity }
+  return { opacityFactor, offsetXPercent, scaleFactor, flashColor, flashOpacity, wipe }
 }
 
 function moveLayer(
@@ -516,7 +644,24 @@ const Layers = memo(function Layers({
         crop && (crop.top || crop.right || crop.bottom || crop.left)
           ? `inset(${crop.top * 100}% ${crop.right * 100}% ${crop.bottom * 100}% ${crop.left * 100}%)`
           : undefined
-      const maskStyle = 'mask' in clip ? cssMaskStyle(clip.mask) : {}
+      const maskStyle = 'mask' in clip ? cssMaskStyle(clip.mask, tick - clip.start) : {}
+      const isAdjustment = clip.kind === 'shape' && !!clip.adjustment
+      if (isAdjustment) {
+        return (
+          <div
+            key={clip.id}
+            className="plane"
+            style={{
+              pointerEvents: 'none',
+              backdropFilter: filterStr,
+              WebkitBackdropFilter: filterStr,
+              maskImage: maskStyle.maskImage,
+              maskSize: maskStyle.maskSize,
+            }}
+          />
+        )
+      }
+      const isLocalGrade = Boolean('localGrade' in clip && clip.localGrade && 'mask' in clip && clip.mask && clip.mask.shape !== 'none')
       const chromaKey = 'chromaKey' in clip && clip.chromaKey?.enabled ? clip.chromaKey : undefined
       const mixBlendMode =
         'blendMode' in clip && clip.blendMode && clip.blendMode !== 'normal'
@@ -528,7 +673,7 @@ const Layers = memo(function Layers({
       const inlineEditing = clip.kind === 'text' && editingTextId === clip.id && !playing
       const bg = p.settings.background
       const showBlurBg =
-        bg?.mode === 'blur' &&
+        (bg?.mode === 'blur' || bg?.mode === 'extend') &&
         lane.id === p.tracks.main.id &&
         (clip.kind === 'video' || clip.kind === 'image')
       return (
@@ -539,6 +684,7 @@ const Layers = memo(function Layers({
             translate: t.x * 100 + tr.offsetXPercent + '% ' + t.y * 100 + '%',
             transform: `rotate(${t.rotation}deg) scale(${t.scale * tr.scaleFactor})`,
             mixBlendMode,
+            clipPath: tr.wipe,
           }}
         >
           {showBlurBg && (
@@ -573,13 +719,29 @@ const Layers = memo(function Layers({
               width: '100%',
               height: '100%',
               transform: flipH === -1 || flipV === -1 ? `scale(${flipH}, ${flipV})` : undefined,
-              filter: filterStr,
-              clipPath: cropClipPath ?? maskStyle.clipPath,
-              maskImage: maskStyle.maskImage,
-              WebkitMaskImage: maskStyle.WebkitMaskImage,
+              filter: isLocalGrade ? undefined : filterStr,
+              clipPath: cropClipPath ?? (isLocalGrade ? undefined : maskStyle.clipPath),
+              maskImage: isLocalGrade ? undefined : maskStyle.maskImage,
+              maskSize: isLocalGrade ? undefined : maskStyle.maskSize,
+              WebkitMaskImage: isLocalGrade ? undefined : maskStyle.WebkitMaskImage,
               position: 'relative',
             }}
           >
+            {isLocalGrade && filterStr && (
+              <div
+                aria-hidden
+                style={{
+                  position: 'absolute',
+                  inset: 0,
+                  zIndex: 2,
+                  pointerEvents: 'none',
+                  backdropFilter: filterStr,
+                  WebkitBackdropFilter: filterStr,
+                  maskImage: maskStyle.maskImage,
+                  maskSize: maskStyle.maskSize,
+                }}
+              />
+            )}
             {clip.kind === 'text' && clip.effect ? (
               <Motion clip={clip} />
             ) : clip.kind === 'text' || clip.kind === 'shape' ? (
@@ -595,9 +757,20 @@ const Layers = memo(function Layers({
                 <img src={'lumia://preview/' + clip.assetId + '?v=' + version} alt="" draggable={false} />
               )
             ) : clip.kind === 'video' && chromaKey ? (
-              <ChromaVideo clip={clip} muted={lane.muted} playing={playing} chromaKey={chromaKey} />
+              <ChromaVideo
+                clip={clip}
+                muted={lane.muted || (lanes(p.tracks).some((l) => l.solo) && !lane.solo)}
+                playing={playing}
+                chromaKey={chromaKey}
+              />
             ) : (
-              <Playback clip={clip} muted={lane.muted} playing={playing} />
+              <Playback
+                clip={clip}
+                muted={lane.muted || (lanes(p.tracks).some((l) => l.solo) && !lane.solo)}
+                playing={playing}
+                trackGain={lane.gain ?? 1}
+                trackPan={lane.pan ?? 0}
+              />
             )}
             {vignette > 0 && clip.kind !== 'audio' && (
               <div
@@ -701,7 +874,13 @@ function ratioLabel(c: CanvasSize) {
 }
 export function Preview() {
   const selecting = useAI((s) => s.selecting)
-  const p = useEditor((s) => s.project)
+  const original = useEditor((s) => s.project)
+  const preview = useAI((store) =>
+    store.preview?.id === original.id && (!store.pending || store.pending.baseRevision === original.revision)
+      ? store.preview
+      : undefined,
+  )
+  const p = preview ?? original
   const playing = useEditor((s) => s.playing)
   const [zoom, setZoom] = useState(1)
   const [pan, setPan] = useState({ x: 0, y: 0 })
@@ -742,7 +921,8 @@ export function Preview() {
   return (
     <section className="panel preview" ref={panel} aria-label="播放器">
       <div className="panel-title">
-        <h2>预览</h2>
+        <h2>{preview ? '提案预览' : '预览'}</h2>
+        {preview && <button onClick={() => aiSet({ preview: undefined })}>返回原片</button>}
         <div className="grow" />
         <Tool
           icon={Scan}
@@ -758,13 +938,13 @@ export function Preview() {
         </Tool>
         <button className="format" onClick={() => set({ modal: 'settings' })} title="工程设置">
           <Monitor size={14} />
-          {ratioLabel(p.canvas)} · {p.canvas.width}×{p.canvas.height}
+          {ratioLabel(p.canvas)} / {p.canvas.width}×{p.canvas.height}
           <span className="divider" />
           {+(p.fps.num / p.fps.den).toFixed(2)} fps
         </button>
       </div>
       <div className={'viewport' + (zoom > 1 ? ' zoomed' : '')} onPointerDown={startPan}>
-        <div className={'screen' + (selecting ? ' selecting' : '')} style={screenStyle} onPointerDown={marquee}>
+        <div className={'screen' + (selecting ? ' selecting' : '')} style={{ ...screenStyle, pointerEvents: preview ? 'none' : undefined }} onPointerDown={marquee}>
           <Layers
             p={p}
             playing={playing}

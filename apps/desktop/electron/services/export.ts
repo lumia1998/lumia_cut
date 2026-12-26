@@ -2,6 +2,7 @@ import { mkdtemp, rename, rm, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import {
   duration,
+  elapsedFraction,
   frame,
   lanes,
   outputDimensions,
@@ -16,6 +17,7 @@ import {
   type ClipTransition,
   type ExportOptions,
   type Project,
+  type SpeedCurve,
   type Still,
 } from '@lumia/core-schema'
 import { inputFile, progressReader, seconds, type Progress } from './media'
@@ -78,6 +80,44 @@ function colorFilters(filter?: ClipFilter): string[] {
   if (filter.grain && filter.grain > 0.01) {
     const amt = Math.round(filter.grain * 28)
     list.push(`noise=alls=${amt}:allf=t+u`)
+  }
+  if (filter.curves) {
+    const mapCurve = (pts: readonly number[]) =>
+      pts.map((y, idx) => `${(idx / (pts.length - 1)).toFixed(2)}/${Math.max(0, Math.min(1, y)).toFixed(3)}`).join(' ')
+    const parts: string[] = []
+    if (filter.curves.master) parts.push(`master='${mapCurve(filter.curves.master)}'`)
+    if (filter.curves.red) parts.push(`r='${mapCurve(filter.curves.red)}'`)
+    if (filter.curves.green) parts.push(`g='${mapCurve(filter.curves.green)}'`)
+    if (filter.curves.blue) parts.push(`b='${mapCurve(filter.curves.blue)}'`)
+    if (parts.length) list.push('curves=' + parts.join(':'))
+  }
+  if (filter.hsl?.length) {
+    const channelMap: Record<string, string> = {
+      red: 'reds',
+      yellow: 'yellows',
+      green: 'greens',
+      cyan: 'cyans',
+      blue: 'blues',
+      magenta: 'magentas',
+    }
+    const selective: string[] = []
+    for (const band of filter.hsl) {
+      if (Math.abs(band.hue) < 0.5 && Math.abs(band.saturation) < 0.01 && Math.abs(band.lightness) < 0.01) continue
+      if (band.channel === 'all') {
+        if (Math.abs(band.hue) >= 0.5 || Math.abs(band.saturation) >= 0.01 || Math.abs(band.lightness) >= 0.01) {
+          list.push(`hue=h=${band.hue.toFixed(1)}:s=${Math.max(0, 1 + band.saturation).toFixed(3)}:b=${(band.lightness * 2).toFixed(3)}`)
+        }
+        continue
+      }
+      const key = channelMap[band.channel]
+      if (!key) continue
+      const c = Math.max(-1, Math.min(1, -band.hue / 180 - band.saturation * 0.35)).toFixed(3)
+      const m = Math.max(-1, Math.min(1, band.hue / 240 + band.saturation * 0.25)).toFixed(3)
+      const y = Math.max(-1, Math.min(1, band.saturation * 0.45)).toFixed(3)
+      const k = Math.max(-1, Math.min(1, -band.lightness * 0.65)).toFixed(3)
+      selective.push(`${key}=${c} ${m} ${y} ${k}`)
+    }
+    if (selective.length) list.push('selectivecolor=correction_method=relative:' + selective.join(':'))
   }
   if (filter.vignette > 0.001) {
     list.push('vignette=' + (0.9 * filter.vignette).toFixed(3))
@@ -143,10 +183,56 @@ function audioFxFilters(fx?: ClipAudioFx): string[] {
         break
     }
   }
+  if (fx.eq) {
+    const [low, mid, high] = fx.eq
+    if (Math.abs(low) > 0.1) list.push(`equalizer=f=120:t=q:w=1.0:g=${low.toFixed(2)}`)
+    if (Math.abs(mid) > 0.1) list.push(`equalizer=f=1000:t=q:w=1.2:g=${mid.toFixed(2)}`)
+    if (Math.abs(high) > 0.1) list.push(`equalizer=f=6000:t=q:w=1.0:g=${high.toFixed(2)}`)
+  }
+  if (fx.compression && fx.compression > 1.05) {
+    list.push(`acompressor=threshold=-20dB:ratio=${fx.compression.toFixed(2)}:attack=10:release=140`)
+  }
+  if (fx.limiter !== undefined && fx.limiter < -0.1) {
+    const linear = Math.max(0.0625, Math.min(1, 10 ** (fx.limiter / 20)))
+    list.push(`alimiter=limit=${linear.toFixed(4)}:attack=5:release=50`)
+  }
   if (fx.loudnorm) {
     list.push('loudnorm=I=-16:TP=-1.5:LRA=11')
   }
   return list
+}
+
+function speedCurveVideoExpr(curve: SpeedCurve, sourceSec: number, outputSec: number): string {
+  const steps = 16
+  const sVar = `clip((PTS-STARTPTS)*TB/${Math.max(0.001, sourceSec).toFixed(5)},0,1)`
+  let expr = outputSec.toFixed(5)
+  for (let i = steps - 1; i >= 0; i--) {
+    const s0 = i / steps
+    const s1 = (i + 1) / steps
+    const t0 = elapsedFraction(curve, s0) * outputSec
+    const t1 = elapsedFraction(curve, s1) * outputSec
+    const seg = `(${t0.toFixed(5)}+((${sVar}-${s0.toFixed(5)})/${(s1 - s0).toFixed(5)})*${(t1 - t0).toFixed(5)})`
+    expr = `if(lt(${sVar},${s1.toFixed(5)}),${seg},${expr})`
+  }
+  return `setpts='(${expr})/TB'`
+}
+
+function volumeKeysExpr(keys: { at: number; value: number }[], baseVolume: number, trackGain: number): string {
+  const mult = baseVolume * trackGain
+  if (!keys.length) return (mult).toFixed(4)
+  const sorted = [...keys].sort((a, b) => a.at - b.at)
+  const tTicks = 't*' + SECOND
+  let expr = (sorted[sorted.length - 1].value * mult).toFixed(4)
+  for (let i = sorted.length - 2; i >= 0; i--) {
+    const a = sorted[i]
+    const b = sorted[i + 1]
+    const span = Math.max(1, b.at - a.at)
+    const va = (a.value * mult).toFixed(4)
+    const dv = ((b.value - a.value) * mult).toFixed(4)
+    const seg = `(${va}+(${dv})*(${tTicks}-${a.at})/${span})`
+    expr = `if(lt(${tTicks},${b.at}),${seg},${expr})`
+  }
+  return `if(lt(${tTicks},${sorted[0].at}),${(sorted[0].value * mult).toFixed(4)},${expr})`
 }
 
 const ffmpegBlendMap: Record<Exclude<BlendMode, 'normal'>, string> = {
@@ -167,20 +253,64 @@ function chromaKeyFilter(ck?: ClipChromaKey): string[] {
   return [`colorkey=0x${hex}:${ck.similarity.toFixed(3)}:${ck.blend.toFixed(3)}`]
 }
 
+function maskKeyExpr(keys: NonNullable<ClipMask['keys']>, field: 'centerX' | 'centerY' | 'angle' | 'radius' | 'feather' | 'aspect'): string {
+  const sorted = [...keys].sort((a, b) => a.at - b.at)
+  const tTicks = 'T*' + SECOND
+  let expr = String(sorted[sorted.length - 1][field])
+  for (let i = sorted.length - 2; i >= 0; i--) {
+    const a = sorted[i]
+    const b = sorted[i + 1]
+    const span = Math.max(1, b.at - a.at)
+    const seg = `(${a[field]}+(${b[field] - a[field]})*(${tTicks}-${a.at})/${span})`
+    expr = `if(lt(${tTicks},${b.at}),${seg},${expr})`
+  }
+  return `if(lt(${tTicks},${sorted[0].at}),${sorted[0][field]},${expr})`
+}
+
 function maskFilter(mask?: ClipMask): string[] {
   if (!mask || mask.shape === 'none') return []
-  const r = Math.max(0.05, Math.min(1, mask.radius)).toFixed(3)
-  const f = Math.max(0.008, Math.min(0.5, mask.feather)).toFixed(3)
-  let expr = '1'
-  if (mask.shape === 'circle') {
-    expr = `clip((${r}-hypot((X-W/2)/(W/2),(Y-H/2)/(H/2)))/${f},0,1)`
-  } else if (mask.shape === 'rect') {
-    expr = `clip((${r}-max(abs((X-W/2)/(W/2)),abs((Y-H/2)/(H/2))))/${f},0,1)`
-  } else if (mask.shape === 'rounded') {
-    expr = `clip((${r}-pow(pow(abs((X-W/2)/(W/2)),4)+pow(abs((Y-H/2)/(H/2)),4),0.25))/${f},0,1)`
-  } else if (mask.shape === 'linear') {
-    expr = `clip((${r}-Y/H)/${f},0,1)`
+  if (mask.shape === 'pen') {
+    const pts = mask.points && mask.points.length >= 3
+      ? mask.points
+      : [[0.25, 0.25], [0.75, 0.25], [0.75, 0.75], [0.25, 0.75]]
+    // Ray-casting point-in-polygon test in normalized coordinates (X/W, Y/H)
+    const crossings: string[] = []
+    for (let i = 0; i < pts.length; i++) {
+      const [x1, y1] = pts[i]
+      const [x2, y2] = pts[(i + 1) % pts.length]
+      if (Math.abs(y2 - y1) < 1e-6) continue
+      const yMin = Math.min(y1, y2).toFixed(5)
+      const yMax = Math.max(y1, y2).toFixed(5)
+      const slope = ((x2 - x1) / (y2 - y1)).toFixed(6)
+      crossings.push(`(gte(Y/H,${yMin})*lt(Y/H,${yMax})*lt(X/W,${x1.toFixed(5)}+(Y/H-${y1.toFixed(5)})*(${slope})))`)
+    }
+    const inside = crossings.length ? `mod(${crossings.join('+')},2)` : '1'
+    const factor = mask.invert ? `(1-${inside})` : inside
+    return [`geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='alpha(X,Y)*${factor}'`]
   }
+  const animated = !!mask.keys?.length
+  const r = animated ? `clip(${maskKeyExpr(mask.keys!, 'radius')},0.05,1)` : Math.max(0.05, Math.min(1, mask.radius)).toFixed(3)
+  const feather = animated ? `max(0.001,${maskKeyExpr(mask.keys!, 'feather')})` : String(Math.max(0.001, mask.feather))
+  const angleExpr = animated ? `((${maskKeyExpr(mask.keys!, 'angle')})*PI/180)` : ''
+  const radians = (mask.angle ?? 0) * Math.PI / 180
+  const cosine = animated ? `cos(${angleExpr})` : Math.cos(radians).toFixed(6)
+  const sine = animated ? `sin(${angleExpr})` : Math.sin(radians).toFixed(6)
+  const cx = animated ? maskKeyExpr(mask.keys!, 'centerX') : String(mask.centerX ?? 0.5)
+  const cy = animated ? maskKeyExpr(mask.keys!, 'centerY') : String(mask.centerY ?? 0.5)
+  const aspect = animated ? `max(0.1,${maskKeyExpr(mask.keys!, 'aspect')})` : String(mask.aspect ?? 1)
+  const horizontal = `(X/W-${cx})`
+  const vertical = `(Y/H-${cy})`
+  const across = `(2*(${horizontal}*${cosine}+${vertical}*${sine})/${aspect})`
+  const down = `(2*(${vertical}*${cosine}-${horizontal}*${sine}))`
+  const distance = {
+    circle: `hypot(${across},${down})`,
+    rect: `max(abs(${across}),abs(${down}))`,
+    rounded: `pow(pow(abs(${across}),4)+pow(abs(${down}),4),0.25)`,
+    linear: `(0.5+${down}/2)`,
+    diamond: `(abs(${across})+abs(${down}))`,
+    mirror: `abs(${down})`,
+  }[mask.shape]
+  const expr = `clip((${r}-${distance})/${feather},0,1)`
   const factor = mask.invert ? `(1-${expr})` : expr
   return [`geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='alpha(X,Y)*${factor}'`]
 }
@@ -203,29 +333,33 @@ function transitionFilters(
       'fade=t=' + dir + ':st=' + st.toFixed(4) + ':d=' + d.toFixed(4) + ':alpha=1',
     ]
   }
-  // crossfade, wipe, slide, zoom all include smooth alpha ramp (slide/wipe also animate x in overlay)
+  if (tr.type === 'wipe-left' || tr.type === 'wipe-right') {
+    const progress = dir === 'in' ? 'T/' + d : '(' + clipSeconds + '-T)/' + d
+    const position = tr.type === 'wipe-left' ? '(W-X)/W' : 'X/W'
+    return [`geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='alpha(X,Y)*lte(${position},${progress})'`]
+  }
+  if (tr.type === 'zoom') {
+    const progress = dir === 'in' ? 't/' + d : '(' + clipSeconds + '-t)/' + d
+    const scale = `(1+0.35*(1-clip(${progress},0,1)))`
+    return [
+      `fade=t=${dir}:st=${st}:d=${d}:alpha=1`,
+      `scale=w='round(iw*${scale})':h='round(ih*${scale})':eval=frame`,
+    ]
+  }
   return ['fade=t=' + dir + ':st=' + st.toFixed(4) + ':d=' + d.toFixed(4) + ':alpha=1']
 }
 
 function transitionXExpr(clip: Clip, baseX: string, width: number): string {
-  const tr = 'transitionIn' in clip ? clip.transitionIn : undefined
-  if (!tr || (tr.type !== 'slide-left' && tr.type !== 'wipe-left' && tr.type !== 'wipe-right')) return baseX
-  const d = Math.max(0.02, tr.durationTicks / SECOND)
-  const startSec = clip.start / SECOND
-  const dir = tr.type === 'wipe-right' ? -1 : 1
-  const offset =
-    'if(lt(t-' +
-    startSec.toFixed(4) +
-    ',' +
-    d.toFixed(4) +
-    '),' +
-    dir * width +
-    '*(1-(t-' +
-    startSec.toFixed(4) +
-    ')/' +
-    d.toFixed(4) +
-    '),0)'
-  return '(' + baseX.replace(/^'|'$/g, '') + '+' + offset + ')'
+  if (clip.kind === 'audio') return baseX
+  const offsets: string[] = []
+  for (const edge of ['in', 'out'] as const) {
+    const transition = edge === 'in' ? clip.transitionIn : clip.transitionOut
+    if (transition?.type !== 'slide-left') continue
+    const seconds = Math.min(transition.durationTicks, (clip.end - clip.start) * 0.48) / SECOND
+    const elapsed = edge === 'in' ? '(t-' + clip.start / SECOND + ')' : '(' + clip.end / SECOND + '-t)'
+    offsets.push(`${width}*(1-clip(${elapsed}/${seconds},0,1))`)
+  }
+  return offsets.length ? '(' + baseX + '+' + offsets.join('+') + ')' : baseX
 }
 
 export function exportGraph(p: Project, options: ExportOptions, folder: string, alpha = false) {
@@ -262,22 +396,49 @@ export function exportGraph(p: Project, options: ExportOptions, folder: string, 
   let index = 0
   let audioCount = 0
   const sources = new Map(p.assets.map((a) => [a.id, a]))
-  for (const track of lanes(p.tracks)) {
+  const allLanes = lanes(p.tracks)
+  const anySolo = allLanes.some((lane) => lane.solo)
+  for (const track of allLanes) {
     if (track.hidden) continue
+    const trackMuted = track.muted || (anySolo && !track.solo)
+    const trackGain = track.gain ?? 1
+    const trackPan = track.pan ?? 0
     for (const clip of track.clips) {
+      // Adjustment layer grades the current composite picture directly without requiring a separate input
+      if (clip.kind === 'shape' && clip.adjustment && !alpha) {
+        const gradeFilters = colorFilters(clip.filter)
+        if (gradeFilters.length) {
+          const enable = "between(round(t*" + SECOND + '),' + clip.start + ',' + (clip.end - 1) + ')'
+          const adjBase = '[adjb' + index + ']'
+          const adjSrc = '[adjs' + index + ']'
+          const adjGraded = '[adjg' + index + ']'
+          const next = '[merged' + index + ']'
+          graph.push(picture + 'split' + adjBase + adjSrc)
+          const masked = clip.mask && clip.mask.shape !== 'none' ? ['format=rgba', ...maskFilter(clip.mask)] : []
+          graph.push(adjSrc + [...gradeFilters, ...masked].join(',') + adjGraded)
+          graph.push(adjBase + adjGraded + `overlay=0:0:eof_action=pass:enable='${enable}'` + next)
+          picture = next
+          index++
+        }
+        continue
+      }
       const source = 'assetId' in clip ? sources.get(clip.assetId) : undefined
       const t = clip.transform
-      const hasAudio = !!(options.audio && source?.hasAudio && !track.muted && t.volume > 0)
+      const hasAudio = !!(options.audio && source?.hasAudio && !trackMuted && trackGain > 0 && (t.volume > 0 || ('volumeKeys' in clip && clip.volumeKeys?.length)))
       if (clip.kind === 'audio' && !hasAudio) continue
       const animated = clip.kind === 'text' && clip.effect
       const file = source?.sourcePath ?? join(folder, clip.id + (animated ? '.mov' : '.png'))
       const still = !animated && clip.kind !== 'video' && clip.kind !== 'audio'
+      const speedCurveVal = 'speedCurve' in clip ? clip.speedCurve : undefined
       const speed = 'speed' in clip && clip.speed ? clip.speed : 1
       const reversed = 'reversed' in clip && !!clip.reversed
       const clipSeconds = (clip.end - clip.start) / SECOND
       const span = seconds(clip.end - clip.start)
       const sourceSpan = seconds(clip.out - clip.in)
-      if (still) {
+      const sourceSpanSec = (clip.out - clip.in) / SECOND
+      if (clip.kind === 'text' && !animated && clip.karaoke?.enabled && clip.karaoke.words.length) {
+        inputs.push('-f', 'concat', '-safe', '0', '-t', span, ...inputFile(join(folder, clip.id + '.ffconcat')))
+      } else if (still) {
         inputs.push('-framerate', rate, '-loop', '1', '-t', span, ...inputFile(file))
       } else {
         inputs.push('-ss', seconds(clip.in), '-t', sourceSpan, ...inputFile(file))
@@ -290,7 +451,11 @@ export function exportGraph(p: Project, options: ExportOptions, folder: string, 
         const start = Math.ceil(clip.start / step)
         const filters: string[] = []
         if (reversed && clip.kind === 'video') filters.push('reverse')
-        if (speed !== 1 && clip.kind === 'video') filters.push('setpts=(PTS-STARTPTS)/' + speed.toFixed(4))
+        if (speedCurveVal && clip.kind === 'video') {
+          filters.push(speedCurveVideoExpr(speedCurveVal, sourceSpanSec, clipSeconds))
+        } else if (speed !== 1 && clip.kind === 'video') {
+          filters.push('setpts=(PTS-STARTPTS)/' + speed.toFixed(4))
+        }
         if ('enhance' in clip && clip.enhance) filters.push(...enhanceFilters(clip.enhance, speed, rate))
         filters.push('fps=' + rate)
         if ('flipH' in clip && clip.flipH) filters.push('hflip')
@@ -303,12 +468,13 @@ export function exportGraph(p: Project, options: ExportOptions, folder: string, 
             filters.push('crop=iw*' + cw + ':ih*' + ch + ':iw*' + left.toFixed(4) + ':ih*' + top.toFixed(4))
           }
         }
-        if ('filter' in clip && clip.filter) filters.push(...colorFilters(clip.filter))
+        const isLocalGrade = Boolean('localGrade' in clip && clip.localGrade && 'mask' in clip && clip.mask && clip.mask.shape !== 'none' && 'filter' in clip && colorFilters(clip.filter).length)
+        if (!isLocalGrade && 'filter' in clip && clip.filter) filters.push(...colorFilters(clip.filter))
         const scaleIdx = filters.length
         filters.push('scale=' + w + ':' + h + ':force_original_aspect_ratio=decrease:reset_sar=1')
         filters.push('format=rgba')
         if ('chromaKey' in clip && clip.chromaKey?.enabled) filters.push(...chromaKeyFilter(clip.chromaKey))
-        if ('mask' in clip && clip.mask && clip.mask.shape !== 'none') filters.push(...maskFilter(clip.mask))
+        if (!isLocalGrade && 'mask' in clip && clip.mask && clip.mask.shape !== 'none') filters.push(...maskFilter(clip.mask))
 
         let dynamicOpacityExpr: string | undefined
         const postFilters: string[] = []
@@ -335,7 +501,22 @@ export function exportGraph(p: Project, options: ExportOptions, folder: string, 
         if ('transitionIn' in clip) postFilters.push(...transitionFilters(clip.transitionIn, 'in', clipSeconds))
         if ('transitionOut' in clip) postFilters.push(...transitionFilters(clip.transitionOut, 'out', clipSeconds))
 
-        if (dynamicOpacityExpr) {
+        if (isLocalGrade && 'filter' in clip && 'mask' in clip) {
+          const lgRaw = '[lgr' + index + ']'
+          const lgBase = '[lgb' + index + ']'
+          const lgCopy = '[lgc' + index + ']'
+          const lgGraded = '[lgg' + index + ']'
+          const lgComp = '[lgm' + index + ']'
+          graph.push('[' + index + ':V:0]' + filters.join(',') + lgRaw)
+          graph.push(lgRaw + 'split' + lgBase + lgCopy)
+          graph.push(lgCopy + [...colorFilters(clip.filter), 'format=rgba', ...maskFilter(clip.mask)].join(',') + lgGraded)
+          graph.push(lgBase + lgGraded + 'overlay=0:0:format=auto' + lgComp)
+          graph.push(
+            lgComp +
+              [...postFilters, 'tpad=stop_mode=clone:stop_duration=0.1', 'setpts=PTS-STARTPTS+' + start].join(',') +
+              label,
+          )
+        } else if (dynamicOpacityExpr) {
           // Apply 2x2 scalar opacity mask while frame size is constant (BEFORE rotate / dynamic eval=frame scale)
           const pre = '[vp' + index + ']'
           const rgb = '[vrgb' + index + ']'
@@ -387,9 +568,9 @@ export function exportGraph(p: Project, options: ExportOptions, folder: string, 
           ? "'" + height + '*(0.5+' + expression(clip, 'y', local) + ")'"
           : Math.round(height * (0.5 + t.y))
         const enable = "between(round(t*" + SECOND + '),' + clip.start + ',' + (clip.end - 1) + ')'
-        // Optional Gaussian blur canvas fill behind main-track visual clips (ideal for 16:9 -> 9:16 portrait!)
-        if (!alpha && bg?.mode === 'blur' && track.id === p.tracks.main.id && (clip.kind === 'video' || clip.kind === 'image')) {
-          const blurRadius = Math.max(5, Math.min(60, Math.round(bg.blur ?? 24)))
+        // Optional Gaussian blur or smart edge-extend canvas fill behind main-track visual clips
+        if (!alpha && (bg?.mode === 'blur' || bg?.mode === 'extend') && track.id === p.tracks.main.id && (clip.kind === 'video' || clip.kind === 'image')) {
+          const blurRadius = bg.mode === 'extend' ? 14 : Math.max(5, Math.min(60, Math.round(bg.blur ?? 24)))
           const blurSrc = '[vblur_src' + index + ']'
           const fgSplit = '[vfg_src' + index + ']'
           const blurLayer = '[vblur' + index + ']'
@@ -398,11 +579,11 @@ export function exportGraph(p: Project, options: ExportOptions, folder: string, 
           const renamed = lastFilterLine.slice(0, -label.length) + '[vsplit_in' + index + ']'
           graph.push(renamed)
           graph.push('[vsplit_in' + index + ']split' + blurSrc + fgSplit)
-          graph.push(
-            blurSrc +
-              `scale=${width}:${height}:force_original_aspect_ratio=increase,crop=${width}:${height},boxblur=${blurRadius}:2` +
-              blurLayer,
-          )
+          const bgFilter =
+            bg.mode === 'extend'
+              ? `scale=${width}:${height}:flags=bicubic,boxblur=${blurRadius}:2,eq=saturation=0.92:brightness=-0.04`
+              : `scale=${width}:${height}:force_original_aspect_ratio=increase,crop=${width}:${height},boxblur=${blurRadius}:2`
+          graph.push(blurSrc + bgFilter + blurLayer)
           graph.push(fgSplit + 'null' + label)
           graph.push(picture + blurLayer + `overlay=0:0:eof_action=pass:enable='${enable}'` + withBlur)
           picture = withBlur
@@ -414,16 +595,15 @@ export function exportGraph(p: Project, options: ExportOptions, folder: string, 
           const bgBlend = '[bgb' + index + ']'
           const fgPad = '[fgp' + index + ']'
           const blended = '[bld' + index + ']'
-          graph.push(picture + 'split' + bgCopy + bgBlend)
+          const pad = '[pad' + index + ']'
+          const alphaInput = '[inAlpha' + index + ']'
+          const opacity = '[alpha' + index + ']'
+          const combined = '[mix' + index + ']'
+          graph.push(picture + 'format=gbrp,split' + bgCopy + bgBlend)
+          graph.push('color=c=black@0:s=' + width + 'x' + height + ':r=' + rate + ':d=' +
+            seconds(length) + ',format=rgba' + pad)
           graph.push(
-            'color=c=black:s=' +
-              width +
-              'x' +
-              height +
-              ':r=' +
-              rate +
-              ':d=' +
-              seconds(length) +
+            pad +
               label +
               'overlay=x=' +
               x +
@@ -431,9 +611,9 @@ export function exportGraph(p: Project, options: ExportOptions, folder: string, 
               y +
               "-h/2:format=auto:eof_action=pass:enable='" +
               enable +
-              "'" +
-              fgPad,
+              "',format=rgba,split" + fgPad + alphaInput,
           )
+          graph.push(alphaInput + 'alphaextract' + opacity)
           graph.push(
             bgBlend +
               fgPad +
@@ -444,7 +624,8 @@ export function exportGraph(p: Project, options: ExportOptions, folder: string, 
               "'" +
               blended,
           )
-          graph.push(bgCopy + blended + "overlay=0:0:enable='" + enable + "'" + next)
+          graph.push(blended + opacity + 'alphamerge' + combined)
+          graph.push(bgCopy + combined + "overlay=0:0:format=auto:enable='" + enable + "'" + next)
         } else {
           graph.push(
             picture +
@@ -466,7 +647,10 @@ export function exportGraph(p: Project, options: ExportOptions, folder: string, 
         const label = '[a' + index + ']'
         const afilters = ['aresample=48000', 'aformat=channel_layouts=stereo']
         if (reversed) afilters.push('areverse')
-        if (speed !== 1) afilters.push(...atempoChain(speed))
+        if (speedCurveVal) {
+          const avgSpd = sourceSpanSec / Math.max(0.01, clipSeconds)
+          afilters.push(...atempoChain(Math.max(0.1, Math.min(8, avgSpd))))
+        } else if (speed !== 1) afilters.push(...atempoChain(speed))
         if ('audioFx' in clip && clip.audioFx) afilters.push(...audioFxFilters(clip.audioFx))
         afilters.push('atrim=duration=' + span, 'asetpts=PTS-STARTPTS')
         if ('audioFade' in clip && clip.audioFade) {
@@ -479,7 +663,19 @@ export function exportGraph(p: Project, options: ExportOptions, folder: string, 
             afilters.push('afade=t=out:st=' + Math.max(0, clipSeconds - d).toFixed(4) + ':d=' + d.toFixed(4))
           }
         }
-        afilters.push('volume=' + t.volume, 'adelay=' + delay + 'S:all=1')
+        const volKeys = 'volumeKeys' in clip && clip.volumeKeys?.length ? clip.volumeKeys : undefined
+        if (volKeys) {
+          afilters.push(`volume='${volumeKeysExpr(volKeys, t.volume, trackGain)}':eval=frame`)
+        } else {
+          const effVol = trackGain === 1 ? String(t.volume) : (t.volume * trackGain).toFixed(4)
+          afilters.push('volume=' + effVol)
+        }
+        if (Math.abs(trackPan) > 0.01) {
+          const leftG = Math.min(1, 1 - trackPan).toFixed(3)
+          const rightG = Math.min(1, 1 + trackPan).toFixed(3)
+          afilters.push(`pan=stereo|c0=${leftG}*c0|c1=${rightG}*c1`)
+        }
+        afilters.push('adelay=' + delay + 'S:all=1')
         graph.push('[' + index + ':a:0]' + afilters.join(',') + label)
         audio += label
         audioCount++
@@ -585,6 +781,22 @@ export async function exportVideo(
       if (!/^[a-zA-Z0-9_-]+$/.test(layer.id) || layer.png[0] !== 137 || layer.png[1] !== 80)
         throw Error('图层格式无效')
       await writeFile(join(work, layer.id + '.png'), layer.png)
+      if (layer.states) {
+        const range = p.tracks.overlay.flatMap((track) => track.clips).find((clip) => clip.id === layer.id)
+        if (!range) throw Error('找不到逐字字幕')
+        const lines = ['ffconcat version 1.0']
+        const states = [{ at: 0, png: layer.png }, ...layer.states]
+        for (const [index, state] of states.entries()) {
+          const until = states[index + 1]?.at ?? range.end - range.start
+          if (until <= state.at) throw Error('字幕高亮时间无效')
+          const name = layer.id + (index ? '-' + index : '') + '.png'
+          signal.throwIfAborted()
+          if (index) await writeFile(join(work, name), state.png)
+          lines.push('file ' + name, 'option framerate ' + SECOND, 'duration ' + seconds(until - state.at))
+          if (index === states.length - 1) lines.push('file ' + name, 'option framerate ' + SECOND)
+        }
+        await writeFile(join(work, layer.id + '.ffconcat'), lines.join('\n') + '\n')
+      }
     }
     await renderEffects(tools, p, options, work, paths, signal, report)
     const { inputs, graph, length, count, width, height } = exportGraph(p, options, work)

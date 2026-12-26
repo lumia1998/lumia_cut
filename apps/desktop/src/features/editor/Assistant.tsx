@@ -34,11 +34,15 @@ import {
 } from '@lumia/core-schema'
 import {
   assistantPatch,
+  apply,
+  autoSelectBestTakes,
   buildRoughCutProposal,
   captions,
+  generateCutdownVersions,
   importSubtitlesOps,
   parseSubtitleFile,
   proposalGroups,
+  proposeInsertBroll,
   removeSilenceGaps,
   replace,
   splitShortCaptions,
@@ -48,6 +52,7 @@ import { commit, notify, seek, set, state, useEditor } from './state'
 import { useStudio } from '../style-skills/client'
 import {
   aiSet,
+  applyStyle,
   analyze,
   ask,
   changes,
@@ -56,6 +61,7 @@ import {
   enqueue,
   propose,
   record,
+  recordStyleFeedback,
   refresh,
   revert,
   useAI,
@@ -124,6 +130,10 @@ export function Copilot({
   const project = useEditor((s) => s.project)
   const selected = useEditor((s) => s.selected)
   const mountedSkill = useStudio((s) => s.active)
+  const planning = useAI((store) => store.planning)
+  const preview = useAI((store) => store.preview)
+  const lastDecisions = useAI((store) => store.lastDecisions)
+  const [strength, setStrength] = useState(1)
   const streamingJob = jobs.find((j) => j.kind === 'chat' && j.partial)
   const conflict = scope === 'editor' && pending && pending.baseRevision !== project.revision
   useEffect(() => {
@@ -131,8 +141,8 @@ export function Copilot({
   }, [list, pending, streamingJob?.partial])
   const action = (index: number) => (
     <div className="review-actions">
-      <Button onClick={() => decide(index, false)}>{index === -1 ? '全部拒绝' : '拒绝'}</Button>
-      <Button disabled={!!conflict} className="primary small" onClick={() => decide(index, true)}>
+      <Button disabled={planning} onClick={() => decide(index, false)}>{index === -1 ? '全部拒绝' : '拒绝'}</Button>
+      <Button disabled={!!conflict || planning} className="primary small" onClick={() => decide(index, true)}>
         <Check size={14} />
         {confirmed === index ? '确认修改' : index === -1 ? '全部接受' : '接受'}
       </Button>
@@ -221,7 +231,7 @@ export function Copilot({
             <>
               <span className="ai-chip">
                 {providers[settings.provider]}
-                {settings.provider !== 'local' && settings.model ? ` · ${settings.model}` : ''}
+                {settings.provider !== 'local' && settings.model ? ` / ${settings.model}` : ''}
               </span>
               {effectiveProtoBadge && settings.provider !== 'local' && (
                 <span className="ai-chip proto">{effectiveProtoBadge}</span>
@@ -250,24 +260,33 @@ export function Copilot({
         </div>
       )}
       {scope === 'editor' && (
-        <div className="flex gap-1 shrink-0">
+        <div className="flex flex-wrap gap-1 shrink-0">
+          {mountedSkill && (
+            <select aria-label="风格强度" className="style-strength" value={strength} onChange={(event) => setStrength(Number(event.target.value))}>
+              <option value={0.7}>轻柔</option>
+              <option value={1}>原风格</option>
+              <option value={1.25}>强烈</option>
+            </select>
+          )}
           {mountedSkill && (
             <Button
               className="style-apply-cta grow"
-              disabled={!project.tracks.main.clips.length || !!pending || jobs.some((j) => j.kind === 'chat')}
-              onClick={() =>
-                ask(
-                  `请先读取已挂载的「${mountedSkill.name}」风格总纲与全部凭证配方，再结合当前时间线上的片段与逐字稿，自动为画面编排转场、滤镜调色、花字字幕和合适的内置 CC0 音效，生成一个完整待审核剪辑方案。`,
-                  `一键风格套用 · ${mountedSkill.name}`,
-                  'editor',
-                )
-              }
+              disabled={!project.tracks.main.clips.length || !!pending || !!planning || jobs.some((j) => j.kind === 'chat')}
+              onClick={() => void applyStyle(strength)}
               title={project.tracks.main.clips.length ? '调用 AI 按博主风格自动编排完整剪辑提案' : '先拖入视频素材到时间线即可使用'}
             >
               <Wand2 size={14} />
-              <span className="truncate">按「{mountedSkill.name}」一键剪辑</span>
+              <span className="truncate">{planning ? '正在编排…' : '按「' + mountedSkill.name + '」一键剪辑'}</span>
             </Button>
           )}
+          <Button
+            className="secondary small shrink-0"
+            disabled={!project.tracks.main.clips.length || !!planning}
+            title="同时生成方案 A（知识口播）/ B（高节奏解说）/ C（沉浸式叙事）对比预览，选好再剪全片"
+            onClick={() => set({ modal: 'styleCompare', playing: false })}
+          >
+            三方案对比
+          </Button>
           <Button
             className="secondary small shrink-0"
             title="输入主题或口播文案，AI 自动拆镜 + 配音 + 同步字幕一键生成成片"
@@ -276,6 +295,52 @@ export function Copilot({
             <Sparkles size={13} />
             AI 文案成片
           </Button>
+          <Button
+            className="secondary small shrink-0"
+            disabled={!project.tracks.main.clips.length || !!pending}
+            title="一份素材一键生成 15s / 30s / 60s 多个时长精剪版本场景"
+            onClick={() => {
+              try {
+                propose(generateCutdownVersions(state().project, [15, 30, 60]))
+              } catch (err) {
+                notify(err)
+              }
+            }}
+          >
+            多时长版本
+          </Button>
+          <Button
+            className="secondary small shrink-0"
+            disabled={!project.tracks.main.clips.length || !!pending}
+            title="在口播信息密集处自动插入素材库中的补充画面（B-Roll）"
+            onClick={() => {
+              try {
+                propose(proposeInsertBroll(state().project))
+              } catch (err) {
+                notify(err)
+              }
+            }}
+          >
+            智能补画面
+          </Button>
+          {project.transcripts.length > 0 && (
+            <Button
+              className="secondary small shrink-0"
+              disabled={!!pending}
+              title="自动筛选废片、识别重复口播并保留最佳拍摄版本"
+              onClick={() => {
+                try {
+                  const res = autoSelectBestTakes(state().project, state().project.transcripts[0])
+                  propose(res.proposal)
+                  notify(res.summary, 'ok')
+                } catch (err) {
+                  notify(err)
+                }
+              }}
+            >
+              选最佳版本
+            </Button>
+          )}
         </div>
       )}
       <div className="ai-scroll">
@@ -317,18 +382,72 @@ export function Copilot({
         {scope === 'editor' && pending && (
           <div className="review">
             <h3>{pending.summary}</h3>
+            {!!pending.citations?.length && <p>参考凭证 {pending.citations.slice(0, 8).join('、')}</p>}
+            {!!pending.decisions?.length && (
+              <details className="text-xs my-1 p-2 rounded bg-[var(--slate-2)] border border-[var(--slate-4)]">
+                <summary className="cursor-pointer font-medium">
+                  剪辑决策溯源（{pending.decisions.length} 项规则触发记录）
+                </summary>
+                <div className="flex flex-col gap-1.5 mt-1.5 max-h-44 overflow-auto">
+                  {pending.decisions.slice(0, 40).map((d) => (
+                    <div key={d.id} className="flex flex-col gap-0.5 pb-1 border-b border-[var(--slate-4)]">
+                      <div className="flex items-center justify-between gap-1">
+                        <button
+                          type="button"
+                          className="text-left font-medium text-[var(--mint-11)]"
+                          onClick={() => seek(d.at)}
+                        >
+                          {timecode(d.at, project.fps)} · {d.ruleName}
+                        </button>
+                        {mountedSkill && (
+                          <div className="flex gap-1">
+                            <button
+                              type="button"
+                              className="text-[10px] underline text-[var(--muted)]"
+                              onClick={() => void recordStyleFeedback(d, 'less')}
+                            >
+                              少用
+                            </button>
+                            <button
+                              type="button"
+                              className="text-[10px] underline text-[var(--muted)]"
+                              onClick={() => void recordStyleFeedback(d, 'disable')}
+                            >
+                              停用
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                      <span className="text-[var(--ink)]">{d.summary}</span>
+                      <span className="text-[var(--muted)]">
+                        原因：{d.reason}
+                        {d.evidenceIds.length ? `（来源凭证 ${d.evidenceIds.length} 条）` : ''}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </details>
+            )}
+            {!conflict && !pending.operations.some((op) => op.type === 'generateSticker') && (
+              <Button className="secondary small" onClick={() => {
+                try {
+                  aiSet({ preview: preview ? undefined : apply(project, pending) })
+                  set({ playing: false })
+                } catch (error) { notify(error) }
+              }}>{preview ? '查看原片' : '预览提案'}</Button>
+            )}
             {conflict && <p className="conflict">工程已更新，请拒绝后重新提交</p>}
             {proposalGroups(pending).map((ops, i) => (
               <div className="review-op" key={i}>
                 {ops.map((op, n) => {
-                  if (op.type === 'addTrack') return null
+                  if (op.type === 'addTrack' || op.type === 'addAsset') return null
                   if (op.type === 'generateSticker')
                     return (
                       <div key={n} className="review-line">
                         <span className="review-pill fx">AI 贴纸</span>
                         <span>
                           {op.provider}
-                          {op.model ? ' · ' + op.model : ''} / {op.prompt} / {timecode(op.at, project.fps)}
+                          {op.model ? ' / ' + op.model : ''} / {op.prompt} / {timecode(op.at, project.fps)}
                         </span>
                       </div>
                     )
@@ -373,6 +492,40 @@ export function Copilot({
           <Tool label="撤销本次修改" icon={RotateCcw} onClick={revert}>
             撤销本次修改
           </Tool>
+        )}
+        {scope === 'editor' && !pending && !!lastDecisions?.length && (
+          <details className="text-xs my-1 p-2 rounded bg-[var(--slate-2)] border border-[var(--slate-4)]">
+            <summary className="cursor-pointer font-medium">
+              最近风格剪辑溯源与偏好优化（{lastDecisions.length} 项）
+            </summary>
+            <div className="flex flex-col gap-1.5 mt-1.5 max-h-44 overflow-auto">
+              {lastDecisions.slice(0, 30).map((d) => (
+                <div key={d.id} className="flex items-center justify-between gap-1 pb-1 border-b border-[var(--slate-4)]">
+                  <button type="button" className="text-left truncate grow" onClick={() => seek(d.at)}>
+                    <strong>{timecode(d.at, project.fps)}</strong> {d.ruleName} — {d.summary}
+                  </button>
+                  {mountedSkill && (
+                    <div className="flex gap-1 shrink-0">
+                      <button
+                        type="button"
+                        className="text-[10px] underline text-[var(--muted)]"
+                        onClick={() => void recordStyleFeedback(d, 'less')}
+                      >
+                        少用
+                      </button>
+                      <button
+                        type="button"
+                        className="text-[10px] underline text-[var(--muted)]"
+                        onClick={() => void recordStyleFeedback(d, 'disable')}
+                      >
+                        停用
+                      </button>
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
+          </details>
         )}
         <div ref={bottom} />
       </div>
@@ -1171,7 +1324,7 @@ function Preferences({ initial }: { initial: AssistantSettings }) {
                 <div className="grow">
                   <strong>已检测到 Magpie 网关</strong>
                   <p>
-                    {status.magpie.endpoint} ·{' '}
+                    {status.magpie.endpoint} /{' '}
                     {status.magpie.magpieEmpty
                       ? '已连通但模型目录为空'
                       : `发现 ${status.magpie.models.length} 个对话模型` +
@@ -1272,7 +1425,7 @@ function Preferences({ initial }: { initial: AssistantSettings }) {
                     ? `已连接 Magpie（${probe.endpoint}），当前模型目录为空（已通过 /api/hello 校验）`
                     : `已连接 ${probe.isMagpie ? 'Magpie 原生网关' : (probe.name ?? provider)}（${probe.endpoint}），发现 ${probe.models.length} 个对话模型` +
                       (probe.imageModels?.length ? ` + ${probe.imageModels.length} 个画图模型` : '') +
-                      (probe.isMagpie ? ' · 已启用多渠道独立路由与 Session Affinity' : '')
+                      (probe.isMagpie ? ' / 已启用多渠道独立路由与 Session Affinity' : '')
                   : probe.message || '连接失败'}
               </p>
             )}
@@ -1343,7 +1496,7 @@ function Preferences({ initial }: { initial: AssistantSettings }) {
                           {(inPrice || outPrice) && (
                             <span className="model-meta">
                               {inPrice ? `in ${inPrice}` : ''}
-                              {inPrice && outPrice ? ' · ' : ''}
+                              {inPrice && outPrice ? ' / ' : ''}
                               {outPrice ? `out ${outPrice}` : ''}
                             </span>
                           )}
@@ -1410,7 +1563,6 @@ function Preferences({ initial }: { initial: AssistantSettings }) {
                 <KeyEditor name={provider} />
               </>
             )}
-            {provider !== 'ollama' && provider !== 'magpie' && (
               <>
                 <label>
                   允许发送逐字稿
@@ -1424,12 +1576,16 @@ function Preferences({ initial }: { initial: AssistantSettings }) {
                   允许发送技能总纲和命中凭证文字
                   <input
                     type="checkbox"
-                    checked={config.shareSkill ?? true}
+                    checked={config.shareSkill ?? false}
                     onChange={(e) => setValue({ shareSkill: e.target.checked })}
                   />
                 </label>
+                <label>
+                  允许发送圈选画面和风格分析关键帧
+                  <input type="checkbox" checked={config.shareFrames ?? false}
+                    onChange={(event) => setValue({ shareFrames: event.target.checked })} />
+                </label>
               </>
-            )}
           </>
         )}
           </div>
@@ -1439,7 +1595,7 @@ function Preferences({ initial }: { initial: AssistantSettings }) {
           <div className="ai-config-col" role="tabpanel" aria-label="生图与本地服务设置">
             {showImage && (
               <>
-                <h3>生图特效 API（透明背景 PNG · 支持 Magpie 画图模型）</h3>
+                <h3>生图特效 API（透明背景 PNG / 支持 Magpie 画图模型）</h3>
         <label>
           默认绘图接口
           <select
@@ -1543,7 +1699,7 @@ function Preferences({ initial }: { initial: AssistantSettings }) {
                       {(inPrice || outPrice) && (
                         <span className="model-meta">
                           {inPrice ? `in ${inPrice}` : ''}
-                          {inPrice && outPrice ? ' · ' : ''}
+                          {inPrice && outPrice ? ' / ' : ''}
                           {outPrice ? `out ${outPrice}` : ''}
                         </span>
                       )}

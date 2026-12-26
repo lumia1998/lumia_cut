@@ -26,12 +26,14 @@ import {
   serializeStyleRecipe,
   skillId,
   skillPath,
+  validateEvidence,
   type Evidence,
   type EvidenceIndex,
   type SkillManifest,
   type SkillView,
   SECOND,
 } from '@lumia/core-schema'
+import { distillStyle } from '@lumia/editor-core'
 import { checksum } from './tools'
 import { z } from 'zod'
 
@@ -110,6 +112,7 @@ export function buildIndex(items: Evidence[]) {
       tags: e.tags,
       source: e.source,
       previewClipPath: e.previewClipPath,
+      sourceGroup: e.sourceGroup,
       extractedAssets: e.extractedAssets,
       annotations: e.annotations ?? [],
       note: e.notes.userNote,
@@ -206,11 +209,13 @@ async function scaffold(dir: string) {
     await mkdir(join(dir, name), { recursive: true })
 }
 async function assemble(dir: string, manifest: SkillManifest, markdown: string, items: Evidence[]) {
+  items.forEach(validateEvidence)
   const index = buildIndex(items)
   const next = readManifest({
     ...manifest,
     revision: manifest.revision + 1,
     summary: summary(items),
+    profile: distillStyle(manifest, markdown.split(divider)[0], items),
     evidenceIds: items.map((e) => e.id),
   })
   const text = generate(next.name, markdown, items)
@@ -400,6 +405,10 @@ export class Skills {
       index.some((e, i) => e.id !== manifest.evidenceIds[i])
     )
       throw Error('凭证索引无效')
+    if (!manifest.profile) {
+      const items = await Promise.all(manifest.evidenceIds.map((key) => getItem(dir, key)))
+      manifest.profile = distillStyle(manifest, markdown, items)
+    }
     return { manifest, index, markdown }
   }
   async get(id: string, itemId: string) {
@@ -427,7 +436,8 @@ export class Skills {
     const matches = await this.search(id, query, limit, view)
     const citations = matches.map((e) => '[' + e.number + '] ' + e.title)
     const examples = matches.map(
-      (e, i) => citations[i] + ' ' + e.tags.join('、').slice(0, 70) + ' ' + e.analysis.slice(0, 420),
+      (e, i) => citations[i] + ' ' + e.tags.join('、').slice(0, 70) + ' ' +
+        [e.notes.userNote, e.visualSummary, ...e.annotations.map((ann) => ann.technique)].join(' ').slice(0, 420),
     )
     return {
       matches,
@@ -531,10 +541,12 @@ export class Skills {
       const items: Evidence[] = recipe.evidences.map((e) => {
         const eid = skillId.safeParse(e.id).success ? e.id : randomUUID()
         const startTicks = Math.round(e.sourceStartSeconds * SECOND)
-        const spanTicks = Math.min(15 * SECOND, Math.max(5 * SECOND, Math.round(e.durationSeconds * SECOND)))
+        const spanTicks = Math.round(e.durationSeconds * SECOND)
         return readEvidence({
           schemaVersion: 1,
           id: eid,
+          sourceGroup: e.sourceGroup,
+          sfxRefs: e.sfxRefs,
           title: e.title,
           tags: e.tags,
           source: {
@@ -571,6 +583,12 @@ export class Skills {
         name: recipe.name,
         version: recipe.version,
         summary: recipe.summary,
+        author: recipe.author,
+        license: recipe.license,
+        rules: recipe.rules,
+        importedRules: recipe.execution,
+        ...(recipe.tuning ? { tuning: recipe.tuning } : {}),
+        importedSummary: recipe.summary,
         evidenceIds: items.map((i) => i.id),
         defaults: {
           fontFamily: recipe.defaults.fontFamily ?? 'OPPO Sans',
@@ -594,6 +612,52 @@ export class Skills {
         return view
       } finally {
         await rm(temp, { recursive: true, force: true })
+      }
+    })
+  }
+  /**
+   * Public workshop share archive: strips all reference videos, original audio, separated stems,
+   * and full verbatim transcripts while preserving structured rules, tuning, author & license!
+   */
+  packShare(id: string, file: string, signal: AbortSignal) {
+    return this.serial(async () => {
+      const view = await this.load(id)
+      const dir = this.dir(id)
+      const items = await Promise.all(view.manifest.evidenceIds.map((eid) => getItem(dir, eid)))
+      const recipe = buildStyleRecipe(view.manifest, view.markdown, items)
+      const yaml = serializeStyleRecipe(recipe, 'yaml')
+      const sanitizedItems = items.map((e) => ({
+        ...e,
+        previewClipPath: undefined,
+        contentHash: undefined,
+        source: { platform: e.source.platform, startTicks: e.source.startTicks, endTicks: e.source.endTicks },
+        extractedAssets: { sfx: [], fx: [], stickers: [] },
+        speech: '',
+      }))
+      const sanitizedManifest = readManifest({ ...view.manifest })
+      const temp = file + '.' + randomUUID() + '.tmp'
+      const zip = new ZipFile()
+      try {
+        zip.addBuffer(Buffer.from(JSON.stringify(sanitizedManifest, null, 2), 'utf8'), 'skill.json', { compress: true })
+        zip.addBuffer(Buffer.from(view.markdown, 'utf8'), 'SKILL.md', { compress: true })
+        zip.addBuffer(Buffer.from(JSON.stringify(buildIndex(sanitizedItems), null, 2), 'utf8'), 'index.json', { compress: true })
+        zip.addBuffer(Buffer.from(yaml, 'utf8'), 'recipe.yaml', { compress: true })
+        for (const item of sanitizedItems) {
+          zip.addBuffer(Buffer.from(JSON.stringify(item, null, 2), 'utf8'), 'evidences/' + item.id + '.json', { compress: true })
+          zip.addBuffer(
+            Buffer.from(['# ' + item.title, item.notes.userNote, item.visualSummary].filter(Boolean).join('\n\n'), 'utf8'),
+            item.analysisPath,
+            { compress: true },
+          )
+        }
+        zip.on('error', (e) => (zip.outputStream as import('node:stream').Readable).destroy(e))
+        const done = pipeline(zip.outputStream, createWriteStream(temp, { flags: 'wx' }), { signal })
+        zip.end()
+        await done
+        signal.throwIfAborted()
+        await rename(temp, file)
+      } finally {
+        await rm(temp, { force: true })
       }
     })
   }

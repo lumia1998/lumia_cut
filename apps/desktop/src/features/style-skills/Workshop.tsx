@@ -28,15 +28,21 @@ import {
 } from 'lucide-react'
 import {
   SECOND,
+  defaultStyleTuning,
+  styleTrigger,
+  styleTriggerLabels,
   techniqueCategory,
   type Evidence,
   type EvidenceIndex,
   type SkillView,
+  type StyleRule,
+  type StyleTuning,
   type StudioCommand,
   type TechniqueAnnotation,
   type TechniqueCategory,
 } from '@lumia/core-schema'
 import { Button, Tool } from '../../components/ui'
+import { describeAction } from '@lumia/editor-core'
 import { notify, useEditor } from '../editor/state'
 import { Copilot } from '../editor/Assistant'
 import {
@@ -94,6 +100,7 @@ function SkillList({ back, select }: { back: () => void; select: (c: StudioComma
   const [creating, start] = useState(false)
   const [renaming, setRenaming] = useState(false)
   const [newName, setNewName] = useState('')
+  const [removing, setRemoving] = useState('')
   return (
     <aside className="panel skill-list">
       <div className="panel-title">
@@ -114,12 +121,22 @@ function SkillList({ back, select }: { back: () => void; select: (c: StudioComma
               label="删除技能"
               icon={Trash2}
               disabled={!!task}
-              onClick={() => select({ action: 'delete', skillId: view.manifest.id })}
+              onClick={() => setRemoving(view.manifest.id)}
             />
           </>
         )}
         <Tool label="新建风格技能" icon={Plus} onClick={() => start(true)} />
       </div>
+      {view && removing === view.manifest.id && (
+        <div className="problem">
+          <span>删除此风格及全部切片？</span>
+          <Button onClick={() => setRemoving('')}>取消</Button>
+          <Button onClick={() => {
+            setRemoving('')
+            select({ action: 'delete', skillId: view.manifest.id })
+          }}>确认删除</Button>
+        </div>
+      )}
       {renaming && view && (
         <form
           onSubmit={(e) => {
@@ -262,7 +279,7 @@ function EvidenceCard({
       <strong className="truncate">{item.title}</strong>
       <span className="truncate">
         {item.tags.join(' / ') || item.note || item.source.platform}
-        {techCount > 0 ? ` · ${techCount}技巧` : ''}
+        {techCount > 0 ? ` / ${techCount}技巧` : ''}
       </span>
     </button>
   )
@@ -403,6 +420,8 @@ function Details({
   const [techCat, setTechCat] = useState<TechniqueCategory>('transition')
   const [techName, setTechName] = useState('')
   const [techNote, setTechNote] = useState('')
+  const [editing, setEditing] = useState<TechniqueAnnotation>()
+  const durationSeconds = (item.source.endTicks - item.source.startTicks) / SECOND
 
   const useAsset = async (file: string) => {
     if (await useFile(view.manifest.id, item.id, file)) back()
@@ -435,14 +454,16 @@ function Details({
     try {
       await saveDraft()
       const nextAnn: TechniqueAnnotation = {
-        id: crypto.randomUUID(),
-        atTicks: Math.max(0, Math.round(techAt * SECOND)),
+        ...editing,
+        id: editing?.id ?? crypto.randomUUID(),
+        atTicks: Math.max(0, Math.round(Math.min(durationSeconds, techAt) * SECOND)),
         category: techCat,
         technique: techName.trim(),
         note: techNote.trim(),
         source: 'manual',
       }
-      const nextList = [...(item.annotations ?? []), nextAnn].sort((a, b) => a.atTicks - b.atTicks)
+      if (nextAnn.endTicks !== undefined && nextAnn.atTicks > nextAnn.endTicks) delete nextAnn.endTicks
+      const nextList = [...item.annotations.filter((entry) => entry.id !== nextAnn.id), nextAnn].sort((a, b) => a.atTicks - b.atTicks)
       const result = await invokeStudio({
         action: 'annotate',
         ...identity(studioState().view!),
@@ -452,6 +473,7 @@ function Details({
       if (result.item) refresh(result.item)
       setTechName('')
       setTechNote('')
+      setEditing(undefined)
     } catch (error) {
       failure(error)
     }
@@ -538,15 +560,15 @@ function Details({
         </Button>
       </div>
 
-      <h3>手动时间点打标（与 AI 学习平行）</h3>
+      <h3>技巧标注</h3>
       <div className="flex flex-col gap-1.5">
         <div className="flex items-center gap-1">
           <input
             type="number"
             aria-label="技巧时间点(秒)"
             min={0}
-            max={15}
-            step={0.1}
+            max={durationSeconds}
+            step={0.01}
             style={{ width: 68 }}
             value={techAt}
             onChange={(e) => setTechAt(+e.target.value)}
@@ -554,7 +576,7 @@ function Details({
           <Button
             className="small"
             title="取当前播放器时间"
-            onClick={() => setTechAt(Math.round((playerRef.current?.currentTime ?? 0) * 10) / 10)}
+            onClick={() => setTechAt(Math.round((playerRef.current?.currentTime ?? 0) * 100) / 100)}
           >
             取当前点
           </Button>
@@ -585,7 +607,7 @@ function Details({
             onClick={() => void addManualAnnotation()}
           >
             <Tag size={13} />
-            打标
+            {editing ? '确认标注' : '打标'}
           </Button>
         </div>
         <input
@@ -602,9 +624,16 @@ function Details({
                 if (playerRef.current) playerRef.current.currentTime = a.atTicks / SECOND
               }}
             >
-              <strong>{(a.atTicks / SECOND).toFixed(1)}s</strong> [{categoryLabels[a.category]}/{a.source}] {a.technique}
-              {a.note ? ' · ' + a.note : ''}
+              <strong>{(a.atTicks / SECOND).toFixed(2)}s</strong> [{categoryLabels[a.category]}/{a.source === 'manual' ? '人工' : 'AI'}] {a.technique}
+              {a.note ? ' / ' + a.note : ''}
             </button>
+            <Tool icon={Pencil} label="修正技巧" size={12} onClick={() => {
+              setEditing(a)
+              setTechAt(a.atTicks / SECOND)
+              setTechCat(a.category)
+              setTechName(a.technique)
+              setTechNote(a.note)
+            }} />
             <Tool icon={X} label="删除标注" size={12} onClick={() => void removeAnnotation(a.id)} />
           </div>
         ))}
@@ -681,13 +710,74 @@ function Details({
 function Outline({ view, select }: { view: SkillView; select: (id: string) => void }) {
   const { draft, active, task } = useStudio()
   const loaded = view.manifest
-  const operation = async (action: 'summarize' | 'export' | 'attach' | 'exportYaml' | 'exportJson') => {
+  const profile = loaded.profile
+  const quality = profile?.quality
+  const [tuning, setTuning] = useState<StyleTuning>(() => ({ ...defaultStyleTuning, ...(loaded.tuning ?? {}) }))
+  useEffect(() => {
+    setTuning({ ...defaultStyleTuning, ...(loaded.tuning ?? {}) })
+  }, [loaded.id, loaded.revision])
+
+  async function saveTuning(nextTuning = tuning, overrideRules?: StyleRule[]) {
+    try {
+      await saveDraft()
+      const current = studioState().view!
+      await invokeStudio({
+        action: 'updateStyle',
+        ...identity(current),
+        author: current.manifest.author ?? '',
+        license: current.manifest.license ?? 'All rights reserved',
+        rules: overrideRules ?? current.manifest.profile?.rules ?? [],
+        tuning: nextTuning,
+      })
+    } catch (error) {
+      failure(error)
+    }
+  }
+
+  async function saveRules(form: HTMLFormElement) {
+    const data = new FormData(form)
+    try {
+      await saveDraft()
+      const current = studioState().view!
+      const rules = (profile?.rules ?? []).map((rule, index) => {
+        const rawExclude = String(data.get('exclude-' + index) ?? '').trim()
+        const offsetMs = Number(data.get('offset-' + index) ?? rule.timing?.offsetMs ?? 0)
+        const durationMs = Number(data.get('dur-' + index) ?? rule.timing?.durationMs ?? 240)
+        return {
+          ...rule,
+          enabled: data.has('rule-' + index),
+          cooldownMs: Number(data.get('gap-' + index)) * 1000,
+          trigger: (data.get('trigger-' + index) as StyleRule['trigger']) ?? rule.trigger,
+          maxPerMinute: Number(data.get('limit-' + index) ?? rule.maxPerMinute),
+          timing: {
+            offsetMs: Number.isFinite(offsetMs) ? Math.max(-3000, Math.min(3000, offsetMs)) : 0,
+            durationMs: Number.isFinite(durationMs) ? Math.max(40, Math.min(10000, durationMs)) : 240,
+          },
+          exclude: rawExclude
+            ? rawExclude.split(/[,，\s]+/).map((s) => s.trim()).filter(Boolean).slice(0, 16)
+            : [],
+        }
+      })
+      await invokeStudio({
+        action: 'updateStyle',
+        ...identity(current),
+        author: String(data.get('author')),
+        license: String(data.get('license')),
+        rules,
+        tuning,
+      })
+    } catch (error) {
+      failure(error)
+    }
+  }
+  const operation = async (action: 'summarize' | 'export' | 'exportShare' | 'attach' | 'exportYaml' | 'exportJson') => {
     try {
       await saveDraft()
       const current = studioState().view!
       if (action === 'attach')
         await invokeStudio({ action, skillId: active?.id === loaded.id ? null : loaded.id })
       else if (action === 'export') await invokeStudio({ action, skillId: loaded.id })
+      else if (action === 'exportShare') await invokeStudio({ action: 'exportShare', skillId: loaded.id })
       else if (action === 'exportYaml')
         await invokeStudio({ action: 'exportRecipe', skillId: loaded.id, format: 'yaml' })
       else if (action === 'exportJson')
@@ -701,7 +791,7 @@ function Outline({ view, select }: { view: SkillView; select: (id: string) => vo
     <div className="outline-editor">
       <div className="panel-title">
         <FileText size={16} />
-        <h2>SKILL.md</h2>
+        <h2>风格总纲</h2>
         <div className="grow" />
         <Button
           className="small"
@@ -712,6 +802,174 @@ function Outline({ view, select }: { view: SkillView; select: (id: string) => vo
           保存
         </Button>
       </div>
+      {quality && (
+        <section className="p-2 rounded-md border border-[var(--slate-5)] bg-[var(--base)] flex flex-col gap-1.5 text-xs">
+          <div className="flex items-center justify-between">
+            <strong>学习质量评分</strong>
+            <span className="ai-chip">
+              稳定性 {Math.round(quality.stabilityScore * 100)}%
+              {quality.holdoutValidated ? ' · 留出已验证' : ' · 待多片验证'}
+            </span>
+          </div>
+          <div className="grid grid-cols-2 gap-1 text-[var(--muted)]">
+            <span>已分析视频：{quality.analyzedVideos} 条</span>
+            <span>有效时长：{quality.effectiveSeconds}s</span>
+            <span>已确认技巧：{quality.confirmedTechniques} 项</span>
+            <span>跨视频复用：{quality.crossVideoRecurring} 项</span>
+            <span>可执行规则：{Math.round(quality.executableRatio * 100)}%</span>
+            <span>平均镜长：{profile?.meanShot}s</span>
+          </div>
+          {quality.weakEvidenceRules.length > 0 && (
+            <p className="text-[11px] text-amber-400">
+              证据不足规则（{quality.weakEvidenceRules.length}）：{quality.weakEvidenceRules.slice(0, 4).join('、')}
+            </p>
+          )}
+          {quality.conflictingRules.length > 0 && (
+            <p className="text-[11px] text-red-400">
+              冲突提示：{quality.conflictingRules[0].ruleA} 与 {quality.conflictingRules[0].ruleB}（{quality.conflictingRules[0].reason}）
+            </p>
+          )}
+        </section>
+      )}
+      {profile && (
+        <details className="style-rules" open>
+          <summary>风格直观调节（无需编辑 YAML）</summary>
+          <div className="flex flex-col gap-2 mt-2 text-xs">
+            <label className="flex items-center justify-between gap-2">
+              <span>风格强度 ({tuning.intensity}%)</span>
+              <input
+                type="range"
+                aria-label="风格强度调节"
+                min={0}
+                max={100}
+                value={tuning.intensity}
+                onChange={(e) => setTuning((t) => ({ ...t, intensity: +e.target.value }))}
+              />
+            </label>
+            <div className="flex items-center justify-between gap-1">
+              <span>剪辑节奏</span>
+              <div className="flex gap-1">
+                {([
+                  ['relaxed', '舒缓'],
+                  ['balanced', '适中'],
+                  ['tight', '紧凑'],
+                ] as const).map(([val, label]) => (
+                  <Button
+                    key={val}
+                    className="small"
+                    aria-pressed={tuning.pacing === val}
+                    onClick={() => setTuning((t) => ({ ...t, pacing: val }))}
+                  >
+                    {label}
+                  </Button>
+                ))}
+              </div>
+            </div>
+            <label className="flex items-center justify-between gap-2">
+              <span>转场频率 ({tuning.transitionFreq}%)</span>
+              <input
+                type="range"
+                aria-label="转场频率"
+                min={0}
+                max={100}
+                value={tuning.transitionFreq}
+                onChange={(e) => setTuning((t) => ({ ...t, transitionFreq: +e.target.value }))}
+              />
+            </label>
+            <label className="flex items-center justify-between gap-2">
+              <span>音效密度 ({tuning.sfxDensity}%)</span>
+              <input
+                type="range"
+                aria-label="音效密度"
+                min={0}
+                max={100}
+                value={tuning.sfxDensity}
+                onChange={(e) => setTuning((t) => ({ ...t, sfxDensity: +e.target.value }))}
+              />
+            </label>
+            <label className="flex items-center justify-between gap-2">
+              <span className="flex items-center gap-1">
+                <input
+                  type="checkbox"
+                  checked={tuning.subtitleEmphasis}
+                  onChange={(e) => setTuning((t) => ({ ...t, subtitleEmphasis: e.target.checked }))}
+                />
+                字幕强调 ({tuning.subtitleIntensity}%)
+              </span>
+              <input
+                type="range"
+                aria-label="字幕强调强度"
+                min={0}
+                max={100}
+                disabled={!tuning.subtitleEmphasis}
+                value={tuning.subtitleIntensity}
+                onChange={(e) => setTuning((t) => ({ ...t, subtitleIntensity: +e.target.value }))}
+              />
+            </label>
+            <label className="flex items-center justify-between gap-2">
+              <span className="flex items-center gap-1">
+                <input
+                  type="checkbox"
+                  checked={tuning.cameraZoom}
+                  onChange={(e) => setTuning((t) => ({ ...t, cameraZoom: e.target.checked }))}
+                />
+                镜头缩放 ({Math.round(tuning.zoomAmplitude * 100)}%)
+              </span>
+              <input
+                type="range"
+                aria-label="镜头缩放幅度"
+                min={100}
+                max={140}
+                disabled={!tuning.cameraZoom}
+                value={Math.round(tuning.zoomAmplitude * 100)}
+                onChange={(e) => setTuning((t) => ({ ...t, zoomAmplitude: +e.target.value / 100 }))}
+              />
+            </label>
+            <div className="flex flex-wrap gap-3">
+              <label className="flex items-center gap-1">
+                <input
+                  type="checkbox"
+                  checked={tuning.preserveNaturalPauses}
+                  onChange={(e) => setTuning((t) => ({ ...t, preserveNaturalPauses: e.target.checked }))}
+                />
+                保留自然停顿
+              </label>
+              <label className="flex items-center gap-1">
+                <input
+                  type="checkbox"
+                  checked={tuning.preserveOriginalColor}
+                  onChange={(e) => setTuning((t) => ({ ...t, preserveOriginalColor: e.target.checked }))}
+                />
+                保留原始色彩
+              </label>
+            </div>
+            {profile.rules.length > 0 && (
+              <div className="flex flex-wrap gap-1 pt-1 border-t border-[var(--slate-4)]">
+                {profile.rules.map((rule, idx) => (
+                  <button
+                    key={rule.id ?? idx}
+                    type="button"
+                    className="ai-chip"
+                    style={{ opacity: rule.enabled ? 1 : 0.45 }}
+                    title={`${rule.triggerContext ?? styleTriggerLabels[rule.trigger]} · 置信度 ${Math.round(rule.confidence * 100)}%`}
+                    onClick={() => {
+                      const nextRules = profile.rules.map((r, i) => (i === idx ? { ...r, enabled: !r.enabled } : r))
+                      void saveTuning(tuning, nextRules)
+                    }}
+                  >
+                    {rule.enabled ? '✓ ' : '○ '}
+                    {rule.name ?? describeAction(rule.action)}
+                    {rule.stability === 'weak' ? ' (弱)' : ''}
+                  </button>
+                ))}
+              </div>
+            )}
+            <Button className="primary small" disabled={!!task} onClick={() => void saveTuning()}>
+              保存风格调节
+            </Button>
+          </div>
+        </details>
+      )}
       <textarea
         aria-label="技能总纲"
         value={draft ?? view.markdown}
@@ -726,7 +984,63 @@ function Outline({ view, select }: { view: SkillView; select: (id: string) => vo
           }
         }}
       />
-      {loaded.summary && <p>{loaded.summary}</p>}
+      {profile && (
+        <details className="style-rules">
+          <summary>高级规则编辑器 {profile.rules.length} 项 / {profile.sources} 个来源</summary>
+          <p>{profile.samples} 条凭证，平均镜长 {profile.meanShot} 秒，人工标注 {profile.manualCount} 条</p>
+          <form key={loaded.id + loaded.revision} onSubmit={(event) => {
+            event.preventDefault()
+            void saveRules(event.currentTarget)
+          }}>
+            {profile.rules.map((rule, index) => (
+              <div key={rule.id ?? index} className="style-rule">
+                <label>
+                  <input type="checkbox" name={'rule-' + index} defaultChecked={rule.enabled} />
+                  <strong>{rule.name ?? describeAction(rule.action)}</strong>
+                  <span> · {describeAction(rule.action)}</span>
+                </label>
+                <label>触发场景
+                  <select name={'trigger-' + index} defaultValue={rule.trigger}>
+                    {styleTrigger.options.map((tr) => (
+                      <option key={tr} value={tr}>
+                        {styleTriggerLabels[tr]}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label>偏移(ms)
+                  <input type="number" name={'offset-' + index} min={-3000} max={3000} step={10} defaultValue={rule.timing?.offsetMs ?? 0} />
+                </label>
+                <label>时长(ms)
+                  <input type="number" name={'dur-' + index} min={40} max={10000} step={20} defaultValue={rule.timing?.durationMs ?? 240} />
+                </label>
+                <label>每分钟上限
+                  <input type="number" name={'limit-' + index} min={1} max={150} required defaultValue={rule.maxPerMinute} />次
+                </label>
+                <label>最小间隔
+                  <input type="number" name={'gap-' + index} min={0} max={120} step="any"
+                    defaultValue={rule.cooldownMs / 1000} />秒
+                </label>
+                <label>排除条件
+                  <input name={'exclude-' + index} maxLength={200} defaultValue={(rule.exclude ?? []).join(', ')} placeholder="如 short_shot, already_zoomed" />
+                </label>
+                <div>
+                  {rule.evidenceIds.length
+                    ? `统计置信度 ${Math.round(rule.confidence * 100)}% · ${rule.sourceCount ?? 1}片 · ${rule.stability === 'stable' ? '稳定规律' : rule.stability === 'emerging' ? '新兴技巧' : '弱证据'}`
+                    : '总纲指定'}
+                  {rule.evidenceIds.slice(0, 4).map((id) =>
+                    loaded.evidenceIds.includes(id) && <button type="button" key={id} onClick={() => select(id)}>
+                      [{loaded.evidenceIds.indexOf(id) + 1}]
+                    </button>)}
+                </div>
+              </div>
+            ))}
+            <label>作者<input name="author" maxLength={120} defaultValue={loaded.author ?? ''} /></label>
+            <label>配方许可<input name="license" maxLength={80} defaultValue={loaded.license ?? 'All rights reserved'} /></label>
+            <Button type="submit" disabled={!!task}>保存规则与署名</Button>
+          </form>
+        </details>
+      )}
       <h3>凭证索引</h3>
       <div className="evidence-index">
         {view.index.map((e, i) => (
@@ -755,7 +1069,11 @@ function Outline({ view, select }: { view: SkillView; select: (id: string) => vo
         </Button>
       </div>
       <div className="outline-actions">
-        <Button className="secondary" disabled={!!task} onClick={() => operation('export')}>
+        <Button className="secondary" title="工坊公开分享包（不含参考视频、原声、音轨与逐字稿）" disabled={!!task} onClick={() => operation('exportShare')}>
+          <FileArchive size={15} />
+          公开分享包
+        </Button>
+        <Button className="secondary" title="本地完整备份（包含参考切片、音轨与逐字稿，仅用于个人备份或已授权场景）" disabled={!!task} onClick={() => operation('export')}>
           <Download size={15} />
           导出技能包
         </Button>
@@ -782,10 +1100,13 @@ function Source({
   const [span, length] = useState(10 * SECOND)
   const [title, rename] = useState('')
   const [autoAnalyze, setAutoAnalyze] = useState(false)
+  const batchFiles = useRef<HTMLInputElement>(null)
+  const [batch, setBatch] = useState('')
+  const stopBatch = useRef(false)
   const [playTick, setPlayTick] = useState(0)
   const video = useRef<HTMLVideoElement>(null)
   const scrubberRef = useRef<HTMLDivElement>(null)
-  const busy = !!task
+  const busy = !!task || !!batch
   const limit = source?.duration ?? 0
   const end = Math.min(limit, start + span)
   useEffect(() => {
@@ -874,13 +1195,37 @@ function Source({
       notify('未找到明显的高光，可手动选择区间')
   }
   const load = (file?: File) => studio({ action: 'reference' }, file)
+  const learn = async (entries: (File | string | undefined)[]) => {
+    if (!view || busy) return
+    stopBatch.current = false
+    let completed = 0
+    try {
+      await saveDraft()
+      for (const [index, entry] of entries.entries()) {
+        if (stopBatch.current) break
+        setBatch('学习中 ' + (index + 1) + ' / ' + entries.length)
+        const reference = typeof entry === 'string'
+          ? (await invokeStudio({ action: 'link', url: entry, cookies, at: 0 })).reference
+          : entry ? (await invokeStudio({ action: 'reference' }, entry)).reference : source
+        if (!reference || stopBatch.current) break
+        const current = studioState().view!
+        await invokeStudio({ action: 'learn', ...identity(current), referenceId: reference.id, count: 4 })
+        completed++
+      }
+      if (completed > 1) notify('已学习 ' + completed + ' 条参考视频', 'ok')
+    } catch (error) {
+      await invokeStudio({ action: 'load', skillId: view.manifest.id }, undefined, true).catch(failure)
+      failure(error)
+    } finally { setBatch('') }
+  }
   return (
     <section
       className="reference"
       onDragOver={(e) => e.preventDefault()}
       onDrop={(e) => {
         e.preventDefault()
-        if (e.dataTransfer.files.length) void load(e.dataTransfer.files[0])
+        if (e.dataTransfer.files.length > 1) void learn(Array.from(e.dataTransfer.files))
+        else if (e.dataTransfer.files.length) void load(e.dataTransfer.files[0])
       }}
     >
       <form
@@ -894,6 +1239,16 @@ function Source({
           <FolderOpen size={16} />
           本地视频
         </Button>
+        <input type="file" hidden multiple accept="video/*" ref={batchFiles} onChange={(event) => {
+          const files = Array.from(event.target.files ?? [])
+          event.target.value = ''
+          if (files.length) void learn(files)
+        }} />
+        {batch ? <Button type="button" onClick={() => {
+          stopBatch.current = true
+          if (task) void window.lumia.stopStudio(task.id)
+        }}>停止 {batch}</Button> :
+          <Button type="button" disabled={!view || busy} onClick={() => batchFiles.current?.click()}>批量学习</Button>}
         {!!assets.length && (
           <select
             value=""
@@ -938,6 +1293,7 @@ function Source({
       {cookies && <p>载入时选择 cookies.txt</p>}
       {playlist.length > 0 && (
         <div className="candidate-row">
+          <Button disabled={busy || !view} onClick={() => void learn(playlist.map((entry) => entry.url))}>学习合集</Button>
           {playlist.map((entry) => (
             <Button
               key={entry.url}
@@ -968,7 +1324,7 @@ function Source({
           <button className="empty" onClick={() => load()} disabled={busy}>
             <Film size={34} />
             <h2>拖入参考视频</h2>
-            <span>选取 5 至 15 秒保存为凭证（可手动打标、AI 蒸馏或在右侧用自然语言学习）</span>
+            <span>拖入多条视频可批量提炼风格</span>
           </button>
         )}
       </div>
@@ -991,7 +1347,7 @@ function Source({
               type="button"
               className="range-pin"
               style={{ left: `${Math.min(100, (c.at / limit) * 100)}%` }}
-              title={`高光候选 ${fmt(c.at)} · ${c.reason}`}
+              title={`高光候选 ${fmt(c.at)} / ${c.reason}`}
               onClick={(e) => {
                 e.stopPropagation()
                 jump(c.at)
@@ -1107,9 +1463,12 @@ function Source({
           />
           自动 AI 分析
         </label>
+        <Button disabled={busy || !source || !view} onClick={() => void learn([undefined])}>
+          自动提炼
+        </Button>
         <Button disabled={busy || !source} onClick={highlight}>
           <Sparkles size={15} />
-          AI 推荐高光候选
+          推荐高光
         </Button>
         <Button
           className="primary"
@@ -1167,13 +1526,13 @@ export function Workshop({ back }: { back: () => void }) {
       <SkillList back={back} select={switchTo} />
       <div className="panel studio-center">
         <div className="studio-guide" aria-label="风格学习三步指南">
-          <span className={source ? 'done' : 'cur'}>① 导入博主视频或链接</span>
+          <span className={source ? 'done' : 'cur'}>导入参考视频</span>
           <span aria-hidden>→</span>
           <span className={view && view.index.length ? 'done' : source ? 'cur' : ''}>
-            ② 拖动区间手动打标 / 右侧 AI 对话学技巧
+            自动提炼或手动标注
           </span>
           <span aria-hidden>→</span>
-          <span>③ 导出 YAML 分享或挂载到剪辑台一键套用</span>
+          <span>应用风格或分享配方</span>
         </div>
         <Source select={(e) => { detail(e); setSideTab('outline') }} refresh={refresh} />
         <TaskLine />

@@ -41,11 +41,20 @@ export async function fixtures(folder: string, length = 4, height = 1080) {
 export async function launch(folder: string, flags: string[] = []) {
   await mkdir(folder, { recursive: true })
   const packaged = process.env.LUMIA_PACKAGED === '1'
-  const args = [...flags, '--user-data-dir=' + folder]
+  const headless = process.env.LUMIA_VISIBLE !== '1'
+  const args = [
+    ...flags,
+    ...(headless ? ['--disable-backgrounding-occluded-windows', '--disable-renderer-backgrounding'] : []),
+    '--user-data-dir=' + folder,
+  ]
   if (!packaged) args.push(resolve('apps/desktop'))
   const app = await electron.launch({
     args,
     timeout: 20000,
+    env: {
+      ...process.env,
+      LUMIA_HEADLESS: headless ? '1' : '0',
+    },
     executablePath: packaged ? resolve('release/LumiaCut/LumiaCut.exe') : undefined,
   })
   app.process().stderr?.on('data', (d) => {

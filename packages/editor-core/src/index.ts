@@ -1,6 +1,11 @@
 import { produce } from 'immer'
 export * from './assistant'
 export * from './motion'
+export * from './distill'
+export * from './stylePlan'
+export * from './retime'
+import { followMedia } from './retime'
+import { sourceBoundary } from './motion'
 import {
   SECOND,
   allClips,
@@ -74,6 +79,8 @@ function editable(lane: Track) {
 function execute(p: Project, op: Op) {
   const list = lanes(p.tracks)
   switch (op.type) {
+    case 'builtinSound':
+      throw Error('请先加载内置音效')
     case 'generateSticker':
       throw Error('请先生成贴纸素材')
     case 'addTrack':
@@ -92,6 +99,11 @@ function execute(p: Project, op: Op) {
     case 'track': {
       const lane = required(list.find((t) => t.id === op.id))
       lane[op.field] = op.value
+      break
+    }
+    case 'mix': {
+      const track = required(list.find((lane) => lane.id === op.id))
+      Object.assign(track, { gain: op.gain, pan: op.pan, solo: op.solo })
       break
     }
     case 'remove':
@@ -116,6 +128,43 @@ function execute(p: Project, op: Op) {
     case 'addAsset':
       p.assets.push(op.asset)
       break
+    case 'addScene':
+      p.otherScenes.push(op.scene)
+      break
+    case 'refreshCompound': {
+      if (op.asset.compoundSceneId !== p.sceneId) throw Error('请在复合片段子场景内更新')
+      const previous = p.assets.filter((asset) => asset.compoundSceneId === p.sceneId)
+      const ids = new Set(previous.map((asset) => asset.id))
+      for (const scene of p.otherScenes) {
+        for (const lane of lanes(scene.tracks)) {
+          for (const clip of lane.clips) {
+            if (clip.kind !== 'video' || !ids.has(clip.assetId)) continue
+            editable(lane)
+            const source = required(previous.find((asset) => asset.id === clip.assetId))
+            if (Math.abs(source.durationTicks - clip.out) < frame(p.fps)) {
+              clip.out = op.asset.durationTicks
+              clip.end = clip.start + Math.round((clip.out - clip.in) / (clip.speed ?? 1))
+            }
+            clip.assetId = op.asset.id
+          }
+        }
+      }
+      p.assets.push(op.asset)
+      break
+    }
+    case 'relink': {
+      const old = required(p.assets.find((asset) => asset.id === op.id))
+      if (old.hash !== op.asset.hash || old.kind !== op.asset.kind) throw Error('文件与原素材不符')
+      p.assets = p.assets.map((item) => item.id === op.id ? op.asset : item)
+      for (const record of p.transcripts) if (record.assetId === op.id) record.assetId = op.asset.id
+      for (const scene of [p, ...p.otherScenes]) {
+        for (const clip of allClips(scene.tracks)) {
+          if ('assetId' in clip && clip.assetId === op.id) clip.assetId = op.asset.id
+          if (clip.kind === 'text' && clip.caption?.assetId === op.id) clip.caption.assetId = op.asset.id
+        }
+      }
+      break
+    }
     case 'removeAsset': {
       required(p.assets.find((a) => a.id === op.id))
       p.assets = p.assets.filter((a) => a.id !== op.id)
@@ -158,6 +207,8 @@ function execute(p: Project, op: Op) {
       break
     }
     case 'deleteScene': {
+      if (p.assets.some((asset) => asset.compoundSceneId === op.id))
+        throw Error('此场景仍关联复合片段，请先移除对应素材')
       if (!p.otherScenes.length) throw new Error('至少保留一个场景')
       if (p.sceneId === op.id) {
         const next = p.otherScenes.shift()!
@@ -192,6 +243,7 @@ function execute(p: Project, op: Op) {
 
 export function apply(p: Project, input: PatchProposal): Project {
   const change = proposal.parse(input)
+  if (change.projectId && change.projectId !== p.id) throw Error('工程已切换')
   if (change.baseRevision !== p.revision) throw new Error('版本冲突，请重新生成修改')
   const updated = produce(p, (draft) => {
     change.operations.forEach((op) => execute(draft, op))
@@ -392,14 +444,15 @@ export function setClipSpeed(p: Project, c: Clip, speed: number, reversed?: bool
   if (c.kind !== 'video' && c.kind !== 'audio') throw Error('仅视频或音频支持变速')
   const clamped = Math.max(0.1, Math.min(8, Math.round(speed * 100) / 100))
   const step = frame(p.fps)
-  const span = Math.max(step, snapFrame(Math.round((c.out - c.in) / clamped), p.fps))
+  const span = clamped === 1 ? c.out - c.in : Math.max(step, snapFrame(Math.round((c.out - c.in) / clamped), p.fps))
   const updated: Clip = {
     ...c,
     end: c.start + span,
     speed: clamped === 1 ? undefined : clamped,
+    speedCurve: undefined,
     reversed: reversed ?? c.reversed,
   }
-  return dropClip(p, updated, { trackId: c.trackId })
+  return [...dropClip(p, updated, { trackId: c.trackId }), ...followMedia(p, c, [updated])]
 }
 
 export type SubtitleStylePatch = Partial<
@@ -428,24 +481,31 @@ export function batchSubtitleStyle(p: Project, style: SubtitleStylePatch, captio
 
 export function cut(c: Clip, at: number, side: 'left' | 'right' | 'split'): Op[] {
   if (at <= c.start || at >= c.end) return []
-  const spd = 'speed' in c && c.speed ? c.speed : 1
-  const point =
-    spd === 1
-      ? c.in + at - c.start
-      : Math.max(c.in + 1, Math.min(c.out - 1, c.in + Math.round((at - c.start) * spd)))
-  const left = { ...c, out: point, end: at }
+  const point = Math.max(c.in + 1, Math.min(c.out - 1, sourceBoundary(c, at)))
+  const reversed = 'reversed' in c && c.reversed
+  const left = { ...c, ...(reversed ? { in: point } : { out: point }), end: at }
   if (left.kind === 'text' && left.effect) {
     left.effect = { ...left.effect, sourceDuration: Math.max(left.effect.sourceDuration ?? 0, c.out) }
   }
-  const right = { ...c, in: point, start: at }
+  const right = { ...c, ...(reversed ? { out: point } : { in: point }), start: at }
+  if ('speedCurve' in c && c.speedCurve && left.kind !== 'text' && right.kind !== 'text') {
+    const { from, to } = c.speedCurve
+    const boundary = from + (to - from) * (at - c.start) / (c.end - c.start)
+    Object.assign(left, { speedCurve: { ...c.speedCurve, to: boundary } })
+    Object.assign(right, { speedCurve: { ...c.speedCurve, from: boundary } })
+  }
+  if (side === 'split' && left.kind !== 'audio' && right.kind !== 'audio') {
+    delete left.transitionOut
+    delete right.transitionIn
+  }
   if (side === 'left') return [replace(right)]
   if (side === 'right') return [replace(left)]
   return [replace(left), { type: 'insert', clip: { ...right, id: uid() } }]
 }
 
-export function remove(p: Project, selected: string[]): Op[] {
+export function remove(p: Project, selected: string[], forceRipple?: boolean): Op[] {
   const ops: Op[] = selected.map((id) => ({ type: 'remove', id }))
-  if (p.settings.ripple) {
+  if (forceRipple ?? p.settings.ripple) {
     for (const lane of lanes(p.tracks)) {
       let offset = 0
       for (const c of lane.clips) {
@@ -453,6 +513,96 @@ export function remove(p: Project, selected: string[]): Op[] {
         else if (offset) ops.push(replace({ ...c, start: c.start - offset, end: c.end - offset }))
       }
     }
+  }
+  return ops
+}
+
+export function rippleRemove(p: Project, selected: string[]): Op[] {
+  return remove(p, selected, true)
+}
+
+export function linkClips(p: Project, selected: string[]): Op[] {
+  const clips = allClips(p.tracks).filter((c) => selected.includes(c.id))
+  if (clips.length < 2) throw Error('请先选中至少两个片段以建立联动')
+  const shared = uid()
+  return clips.map((c) => replace({ ...c, linkId: shared }))
+}
+
+export function unlinkClips(p: Project, selected: string[]): Op[] {
+  const clips = allClips(p.tracks).filter((c) => selected.includes(c.id) && c.linkId)
+  if (!clips.length) return []
+  const groupIds = new Set(clips.map((c) => c.linkId!))
+  return allClips(p.tracks)
+    .filter((c) => c.linkId && groupIds.has(c.linkId))
+    .map((c) => {
+      const next = { ...c }
+      delete next.linkId
+      return replace(next)
+    })
+}
+
+/**
+ * Slip edit: shifts source in/out window while keeping timeline start/end fixed.
+ */
+export function slipEdit(p: Project, clip: Clip, deltaTicks: number): Op[] {
+  if (clip.kind !== 'video' && clip.kind !== 'audio') throw Error('仅视频或音频支持滑移编辑')
+  if ('speedCurve' in clip && clip.speedCurve) throw Error('曲线变速片段暂不支持滑移编辑')
+  const asset = required(p.assets.find((a) => a.id === clip.assetId))
+  const step = frame(p.fps)
+  const snapped = Math.round(deltaTicks / step) * step
+  if (!snapped) return []
+  const span = clip.out - clip.in
+  const nextIn = Math.max(0, Math.min(asset.durationTicks - span, clip.in + snapped))
+  if (nextIn === clip.in) return []
+  return [replace({ ...clip, in: nextIn, out: nextIn + span })]
+}
+
+/**
+ * Roll edit: moves the shared edit boundary between two adjacent clips on the same track,
+ * keeping overall timeline length unchanged.
+ */
+export function rollEdit(p: Project, left: Clip, right: Clip, deltaTicks: number): Op[] {
+  if (left.trackId !== right.trackId || left.end !== right.start) throw Error('请选择同一轨道上紧密相邻的两个片段')
+  const step = frame(p.fps)
+  let shift = Math.round(deltaTicks / step) * step
+  if (!shift) return []
+  const leftSpd = 'speed' in left && left.speed ? left.speed : 1
+  const rightSpd = 'speed' in right && right.speed ? right.speed : 1
+  const minShift = Math.max(
+    left.start + step - left.end,
+    right.kind === 'video' || right.kind === 'audio' ? -Math.floor(right.in / rightSpd) : -Infinity,
+  )
+  const leftAsset = 'assetId' in left ? p.assets.find((a) => a.id === left.assetId) : undefined
+  const maxByLeftSource =
+    (left.kind === 'video' || left.kind === 'audio') && leftAsset
+      ? Math.floor((leftAsset.durationTicks - left.out) / leftSpd)
+      : Infinity
+  const maxShift = Math.min(right.end - step - right.start, maxByLeftSource)
+  shift = Math.max(minShift, Math.min(maxShift, shift))
+  shift = Math.round(shift / step) * step
+  if (!shift) return []
+  const nextLeft: Clip = {
+    ...left,
+    end: left.end + shift,
+    out: left.out + (leftSpd === 1 ? shift : Math.round(shift * leftSpd)),
+  }
+  const nextRight: Clip = {
+    ...right,
+    start: right.start + shift,
+    in: Math.max(0, right.in + (rightSpd === 1 ? shift : Math.round(shift * rightSpd))),
+  }
+  return [replace(nextLeft), replace(nextRight)]
+}
+
+/**
+ * Adds a full-frame adjustment layer (shape clip with adjustment: true) above main track.
+ */
+export function addAdjustmentLayer(p: Project, at: number, lengthTicks = 5 * SECOND): Op[] {
+  const ops = insert(p, 'shape', at, { boundary: 0 }, lengthTicks)
+  const last = ops.at(-1)
+  if (last?.type === 'insert' && last.clip.kind === 'shape') {
+    last.clip.adjustment = true
+    last.clip.filter = { preset: 'none', brightness: 0, contrast: 1.05, saturation: 1.05, temperature: 0, vignette: 0 }
   }
   return ops
 }
@@ -492,7 +642,12 @@ export function drag(
   target?: string,
 ): Clip[] {
   const items = allClips(p.tracks)
-  const group = edge === 'move' ? items.filter((c) => ids.includes(c.id)) : [primary]
+  const initialGroup = edge === 'move' ? items.filter((c) => ids.includes(c.id)) : [primary]
+  const linkIds = new Set(initialGroup.map((c) => c.linkId).filter((v): v is string => !!v))
+  const group =
+    edge === 'move' && linkIds.size
+      ? items.filter((c) => ids.includes(c.id) || (c.linkId && linkIds.has(c.linkId)))
+      : initialGroup
   const anchors = [
     0,
     cursor,
@@ -524,7 +679,21 @@ export function drag(
     }))
   }
   const c = primary
+  if ('speedCurve' in c && c.speedCurve) {
+    const at = edge === 'start' ? Math.min(c.end - step, c.start + shift) : Math.max(c.start + step, c.end + shift)
+    const [trimmed] = cut(c, at, edge === 'start' ? 'left' : 'right')
+    return trimmed?.type === 'replace' ? [trimmed.clip] : [c]
+  }
   const spd = 'speed' in c && c.speed ? c.speed : 1
+  if ((c.kind === 'video' || c.kind === 'audio') && c.reversed) {
+    const total = required(p.assets.find((asset) => asset.id === c.assetId)).durationTicks
+    if (edge === 'start') {
+      shift = Math.max(-c.start, -Math.floor((total - c.out) / spd), Math.min(shift, c.end - c.start - step))
+      return [{ ...c, start: c.start + shift, out: c.out - Math.round(shift * spd) }]
+    }
+    shift = Math.min(Math.floor(c.in / spd), Math.max(shift, c.start + step - c.end))
+    return [{ ...c, end: c.end + shift, in: c.in - Math.round(shift * spd) }]
+  }
   if (edge === 'start') {
     const minBySource = -Math.floor(c.in / spd)
     shift = Math.max(-c.start, minBySource, Math.min(shift, c.end - c.start - step))

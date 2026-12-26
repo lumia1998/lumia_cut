@@ -1257,34 +1257,35 @@ export class ProposalAccumulator {
   working: Project
   operations: TimelineOperation[] = []
   intents: string[] = []
-  stickerProposal?: PatchProposal
+  deferred: TimelineOperation[] = []
 
   constructor(private readonly baseProject: Project) {
     this.working = baseProject
   }
 
   addProposal(p: PatchProposal) {
-    if (p.operations.length === 1 && p.operations[0].type === 'generateSticker') {
-      this.stickerProposal = p
-      return
+    const changes = p.operations.filter((op) => op.type !== 'generateSticker' && op.type !== 'builtinSound')
+    if (changes.length) {
+      this.working = apply(this.working, { ...p, operations: changes, baseRevision: this.working.revision })
+      this.operations.push(...changes)
     }
-    const next = apply(this.working, { ...p, baseRevision: this.working.revision })
-    this.working = next
-    this.operations.push(...p.operations)
+    this.deferred.push(...p.operations.filter((op) => op.type === 'generateSticker' || op.type === 'builtinSound'))
     if (!this.intents.includes(p.summary)) this.intents.push(p.summary)
   }
 
   build(): PatchProposal | null {
-    if (this.operations.length) {
+    if (this.operations.length || this.deferred.length) {
       const summary = this.intents.slice(0, 4).join(' + ') || 'AI 批量剪辑提案'
       const combined: PatchProposal = {
-        ...patch(this.baseProject, summary, this.operations),
+        ...patch(this.baseProject, summary, [...this.operations, ...this.deferred]),
+        projectId: this.baseProject.id,
+        atomic: true,
         actor: 'agent',
       }
-      apply(this.baseProject, combined)
+      if (this.operations.length) apply(this.baseProject, { ...combined, operations: this.operations })
       return combined
     }
-    return this.stickerProposal ?? null
+    return null
   }
 }
 

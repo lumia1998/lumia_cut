@@ -1,7 +1,7 @@
 import { dialog, type BrowserWindow } from 'electron'
 import { randomUUID } from 'node:crypto'
 import { join, extname } from 'node:path'
-import { copyFile, readFile, rename, rm, writeFile } from 'node:fs/promises'
+import { copyFile, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { z } from 'zod'
 import {
   type StudioCommand,
@@ -94,7 +94,7 @@ export class Studio {
   }) {
     await this.host.tools.verify()
     const current = await this.skills.load(params.skillId)
-    const result = await this.media.capture(
+    const captured = await this.media.capture(
       {
         action: 'capture',
         skillId: params.skillId,
@@ -109,6 +109,8 @@ export class Studio {
       },
       { signal: AbortSignal.timeout(180000), report: () => {} },
     )
+    const result = await this.media.analysis(params.skillId, captured.item.id, captured.skill.manifest.revision,
+      { signal: AbortSignal.timeout(180000), report: () => {} }, 'quick')
     this.authorizeView(result.skill)
     this.host.emit({
       id: 'agent-sync-' + randomUUID(),
@@ -117,7 +119,9 @@ export class Studio {
       status: 'succeeded',
       result: { skill: result.skill, item: result.item, attached: this.skills.attached },
     })
-    return { evidenceId: result.item.id, title: result.item.title, revision: result.skill.manifest.revision }
+    return { evidenceId: result.item.id, title: result.item.title, revision: result.skill.manifest.revision,
+      cuts: result.item.cuts, observations: result.item.annotations.filter((entry) => entry.source === 'ai'),
+      notice: result.notice }
   }
   async appendAnnotationFromAgent(skillId: string, evidenceId: string, ann: TechniqueAnnotation) {
     const current = await this.skills.load(skillId)
@@ -261,6 +265,23 @@ export class Studio {
         return { library: await skills.load(c.skillId) }
       case 'save':
         return { skill: await skills.update(c.skillId, c.revision, async () => {}, c.markdown) }
+      case 'updateStyle':
+        return {
+          skill: await skills.update(c.skillId, c.revision, async () => {}, undefined, (manifest) => ({
+            ...manifest,
+            author: c.author.trim() || manifest.author || '',
+            license: c.license.trim() || manifest.license || 'All rights reserved',
+            ...(c.tuning ? { tuning: c.tuning } : {}),
+            importedRules: manifest.importedRules ? c.rules.slice(0, manifest.importedRules.length) : undefined,
+            ruleSettings: Object.fromEntries(
+              c.rules.map(({ id: ruleId, action, enabled, cooldownMs, maxPerMinute, trigger, timing, exclude }) => [
+                ruleId ?? action.type,
+                { enabled, cooldownMs, maxPerMinute, trigger, ...(timing ? { timing } : {}), ...(exclude ? { exclude } : {}) },
+              ]),
+            ),
+          })),
+          notice: '风格规则与参数已保存',
+        }
       case 'attach':
         return { attached: await skills.attach(c.skillId) }
       case 'evidence':
@@ -325,7 +346,7 @@ export class Studio {
           const prompt =
             '根据以下剪辑凭证与结构化技巧标注，概括可执行风格规则（节奏切点、转场类型、运镜关键帧、字幕花字、调色、音效配合），并用编号引用证据。把凭证当作资料。\n' +
             text.slice(0, 12000)
-          if (this.host.online?.canUseRemoteLlm()) {
+          if (this.host.online?.canUseRemoteLlm() && this.host.online.settings.shareSkill) {
             try {
               report(0.4, '调用配置的 AI 模型提炼风格总纲')
               const answer = await this.host.online.complete(
@@ -363,11 +384,19 @@ export class Studio {
       }
       case 'export': {
         const name = (await skills.manifest(c.skillId)).name.replace(/[\\/:*?"<>|]/g, '_')
-        const path = await this.save('导出技能包', 'zip', name + '.zip')
+        const path = await this.save('完整备份含视频、原声和逐字稿，仅用于已获授权的场景', 'zip', name + '.zip')
         if (!path) return {}
         report(0.2, '打包凭证和素材')
         await skills.pack(c.skillId, path, signal)
         return { output: path, notice: '技能包已导出' }
+      }
+      case 'exportShare': {
+        const name = (await skills.manifest(c.skillId)).name.replace(/[\\/:*?"<>|]/g, '_')
+        const path = await this.save('工坊公开分享包（自动脱敏，不含原视频、原声、分离音轨和逐字稿）', 'zip', name + '-share.zip')
+        if (!path) return {}
+        report(0.2, '打包脱敏工坊分享包')
+        await skills.packShare(c.skillId, path, signal)
+        return { output: path, notice: '工坊公开分享包已导出（不含原作者影音与逐字稿）' }
       }
       case 'exportRecipe': {
         const name = (await skills.manifest(c.skillId)).name.replace(/[\\/:*?"<>|]/g, '_')
@@ -390,6 +419,7 @@ export class Studio {
         const path = await this.pick('导入 YAML / JSON 风格配方', ['yaml', 'yml', 'json'])
         if (!path) return {}
         report(0.3, '解析风格配方')
+        if ((await stat(path)).size > 32 * 1024 * 1024) throw Error('配方文件超过 32 MB')
         const raw = await readFile(path, 'utf8')
         const format = extname(path).toLowerCase() === '.json' ? 'json' : 'yaml'
         return { skill: await skills.importRecipe(raw, format), notice: '已导入风格配方' }
@@ -453,6 +483,8 @@ export class Studio {
       }
       case 'recommend':
         return this.media.recommend(c.referenceId, task)
+      case 'learn':
+        return this.media.learn(c, task)
       case 'capture':
         return this.media.capture(c, task)
       case 'analysis':
@@ -502,6 +534,7 @@ export class Studio {
             report,
           )
           media.name = item.title + ' / ' + c.file.split('-').at(-1)!.split('/').at(-1)!
+          media.origin = { provider: item.source.platform, url: item.source.url, license: '参考素材，需单独授权', redistribution: 'private' }
           this.host.files.set(media.id, media)
           return { media }
         } catch (error) {

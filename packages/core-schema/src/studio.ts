@@ -1,5 +1,6 @@
 import { z } from 'zod'
 import { SECOND, ticks } from './time'
+import { profile, projectFont, styleRule, styleTuning } from './style'
 
 export const skillId = z
   .string()
@@ -85,6 +86,8 @@ export const evidence = z.strictObject({
   }),
   embeddingModel: title.optional(),
   contentHash: hash.optional(),
+  sourceGroup: skillId.optional(),
+  sfxRefs: z.array(z.string().max(120)).max(32).optional(),
   cuts: z.array(ticks).max(1000).default([]),
   transitions: z.array(ticks).max(1000).default([]),
   speech: z.string().max(8000).default(''),
@@ -99,12 +102,22 @@ export const manifest = z.strictObject({
   name: title,
   version: title,
   summary: z.string().max(8000),
+  author: z.string().max(120).optional(),
+  license: z.string().max(80).optional(),
+  rules: z.array(z.string().trim().min(1).max(600)).max(60).optional(),
+  importedRules: z.array(styleRule).max(64).optional(),
+  ruleSettings: z.record(z.string(), styleRule.pick({
+    enabled: true, cooldownMs: true, maxPerMinute: true, trigger: true, timing: true, exclude: true,
+  })).optional(),
+  tuning: styleTuning.optional(),
+  importedSummary: z.string().max(8000).optional(),
+  profile: profile.optional(),
   evidenceIds: z
     .array(skillId)
     .max(500)
     .refine((ids) => new Set(ids.map((s) => s.toLowerCase())).size === ids.length, '重复凭证编号'),
   defaults: z.strictObject({
-    fontFamily: title.optional(),
+    fontFamily: projectFont.optional(),
     aspectRatio: z.enum(['16:9', '9:16', '1:1', '4:3']).optional(),
     motionStyle: title.optional(),
     pacing: title.optional(),
@@ -130,14 +143,20 @@ export function readManifest(raw: unknown) {
 }
 export function readEvidence(raw: unknown) {
   if (raw && typeof raw === 'object' && 'schemaVersion' in raw && raw.schemaVersion === 0) {
-    return evidence.parse({
+    return readEvidence({
       tags: [],
       extractedAssets: { sfx: [], fx: [], stickers: [] },
       ...raw,
       schemaVersion: 1,
     })
   }
-  return evidence.parse(raw)
+  return validateEvidence(evidence.parse(raw))
+}
+export function validateEvidence(item: Evidence) {
+  const length = item.source.endTicks - item.source.startTicks
+  if (item.annotations.some((ann) => (ann.endTicks ?? ann.atTicks) > length) ||
+    [...item.cuts, ...item.transitions].some((tick) => tick > length)) throw Error('标注或切点超出凭证时长')
+  return item
 }
 export const evidenceIndex = evidence
   .pick({
@@ -145,6 +164,7 @@ export const evidenceIndex = evidence
     title: true,
     tags: true,
     previewClipPath: true,
+    sourceGroup: true,
     source: true,
     extractedAssets: true,
     annotations: true,
@@ -192,6 +212,15 @@ export const studioCommand = z
     z.strictObject({ action: z.literal('assets'), ...skill }),
     z.strictObject({ action: z.literal('save'), ...revision, markdown: z.string().max(150000) }),
     z.strictObject({ action: z.literal('summarize'), ...revision }),
+    z.strictObject({
+      action: z.literal('updateStyle'),
+      ...revision,
+      author: z.string().max(120),
+      license: z.string().max(80),
+      rules: z.array(styleRule).max(64),
+      tuning: styleTuning.optional(),
+    }),
+    z.strictObject({ action: z.literal('learn'), ...revision, referenceId: skillId, count: z.int().min(1).max(12) }),
     z.strictObject({ action: z.literal('note'), ...entry, ...revision, title, tags, note }),
     z.strictObject({
       action: z.literal('annotate'),
@@ -206,6 +235,7 @@ export const studioCommand = z
     z.strictObject({ action: z.literal('attach'), skillId: skillId.nullable() }),
     z.strictObject({ action: z.literal('import') }),
     z.strictObject({ action: z.literal('export'), ...skill }),
+    z.strictObject({ action: z.literal('exportShare'), ...skill }),
     z.strictObject({ action: z.literal('exportRecipe'), ...skill, format: z.enum(['yaml', 'json']) }),
     z.strictObject({ action: z.literal('importRecipe') }),
     z.strictObject({ action: z.literal('reference'), assetId: skillId.optional() }),

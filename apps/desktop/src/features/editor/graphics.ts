@@ -236,8 +236,9 @@ export async function renderGraphic(
   clip: Graphic,
   size: CanvasSize = { width: 1920, height: 1080 },
   canvas = document.createElement('canvas'),
+  localTick?: number,
 ): Promise<Still> {
-  paint(canvas, clip, size)
+  paint(canvas, clip, size, localTick)
   const blob = await new Promise<Blob>((resolve, reject) =>
     canvas.toBlob((b) => (b ? resolve(b) : reject(Error('渲染失败'))), 'image/png'),
   )
@@ -249,7 +250,17 @@ export async function renderLayers(p: Project): Promise<Still[]> {
   const canvas = document.createElement('canvas')
   for (const clip of allClips(p.tracks)) {
     if (clip.kind !== 'text' && clip.kind !== 'shape') continue
-    layers.push(await renderGraphic(clip, p.canvas, canvas))
+    if (clip.kind === 'text' && clip.karaoke?.enabled && clip.karaoke.words.length && !clip.effect) {
+      const times = [...new Set(clip.karaoke.words.flatMap((word) => [word.start, word.end]))]
+        .filter((tick) => tick > 0 && tick < clip.end - clip.start).sort((left, right) => left - right)
+      const layer = await renderGraphic(clip, p.canvas, canvas, 0)
+      layer.states = []
+      for (const at of times) {
+        const { png } = await renderGraphic(clip, p.canvas, canvas, at)
+        layer.states.push({ at, png })
+      }
+      layers.push(layer)
+    } else layers.push(await renderGraphic(clip, p.canvas, canvas))
   }
   return layers
 }

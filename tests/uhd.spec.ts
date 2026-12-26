@@ -34,7 +34,7 @@ for (const rate of [30, 60])
     const { app, page } = await launch(join(dir, 'profile'))
     try {
       await button(page, '项目设置').click()
-      await page.getByLabel('画布').selectOption('2160')
+      await page.getByLabel('画布比例与分辨率').selectOption('16:9-4k')
       await page.getByLabel('帧率').selectOption(String(rate))
       await page.getByLabel('新导入素材的代理').selectOption('1080')
       await button(page, '保存设置').click()

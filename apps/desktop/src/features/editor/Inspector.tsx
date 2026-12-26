@@ -22,6 +22,7 @@ import {
   blendMode,
   channelFill,
   filterCatalog,
+  presetFilter,
   filterPreset,
   initialTransform,
   maskShape,
@@ -39,11 +40,18 @@ import {
   type VoicePreset,
 } from '@lumia/core-schema'
 import {
+  autoCutToBeats,
+  autoDuckBgm,
+  autoMatchSfx,
   batchSubtitleStyle,
   buildProportionalKaraokeWords,
   detectBeatBookmarks,
+  followMedia,
   insert,
+  replace,
   setClipSpeed,
+  slipEdit,
+  speedRamp,
   sourceTick,
   splitClipAtSourceTicks,
   uid,
@@ -51,6 +59,7 @@ import {
   updateTransform,
 } from '@lumia/editor-core'
 import { Keyframes } from './Keyframes'
+import { CurveGraph } from './CurveGraph'
 import { Button, Tool } from '../../components/ui'
 import {
   commit,
@@ -66,7 +75,7 @@ import {
 } from './state'
 import { fontCatalog, fontFamily, swatches, renderGraphic } from './graphics'
 import { presets } from './Effects'
-import { useAI } from './assistantState'
+import { applyProposalWithMedia, useAI } from './assistantState'
 import { addMedia, studio } from '../style-skills/client'
 
 export const titles = { text: '文字', video: '视频', image: '图片', audio: '音频', shape: '图形' }
@@ -76,6 +85,9 @@ const maskLabels: Record<MaskShape, string> = {
   rect: '矩形画框',
   rounded: '圆角矩形',
   linear: '线性渐变遮罩',
+  diamond: '菱形',
+  mirror: '镜面条带',
+  pen: '钢笔自由蒙版',
 }
 const blendLabels: Record<BlendMode, string> = {
   normal: '正常',
@@ -242,6 +254,10 @@ function Properties({ item }: { item: Clip }) {
   const [splitting, setSplitting] = useState(false)
   const [visionBusy, setVisionBusy] = useState(false)
   const [stabLevel, setStabLevel] = useState<'low' | 'medium' | 'high'>('medium')
+  const [hslChannel, setHslChannel] = useState<'all' | 'red' | 'yellow' | 'green' | 'cyan' | 'blue' | 'magenta'>('all')
+  const [curveChannel, setCurveChannel] = useState<'master' | 'red' | 'green' | 'blue'>('master')
+  const [trackTargetId, setTrackTargetId] = useState<string>('')
+  const [curve, setCurve] = useState(() => 'speedCurve' in item && item.speedCurve ? item.speedCurve.speeds : [1, 2, 0.5, 1])
   async function alpha(format: 'mov' | 'png') {
     if (item.kind !== 'text' || !item.effect) return
     const tick = state().tick
@@ -794,8 +810,7 @@ function Properties({ item }: { item: Clip }) {
                   value={filterVal.preset}
                   onChange={(e) => {
                     const preset = e.target.value as FilterPreset
-                    const base = filterCatalog[preset]
-                    update({ ...item, filter: preset === 'none' ? undefined : { preset, ...base } })
+                    update({ ...item, filter: presetFilter(preset) })
                   }}
                 >
                   {filterPreset.options.map((k) => (
@@ -918,6 +933,102 @@ function Properties({ item }: { item: Clip }) {
                     </Button>
                   )}
                 </div>
+                <details className="pt-1 border-t border-[var(--slate-5)]">
+                  <summary className="cursor-pointer text-xs font-medium">HSL 7色分色调色 & RGB 曲线</summary>
+                  <div className="flex flex-col gap-2 mt-2">
+                    <div className="flex flex-wrap gap-1">
+                      {([
+                        ['all', '全图'],
+                        ['red', '红'],
+                        ['yellow', '黄'],
+                        ['green', '绿'],
+                        ['cyan', '青'],
+                        ['blue', '蓝'],
+                        ['magenta', '品红'],
+                      ] as const).map(([ch, label]) => (
+                        <Button
+                          key={ch}
+                          className="small"
+                          aria-pressed={hslChannel === ch}
+                          onClick={() => setHslChannel(ch)}
+                        >
+                          {label}
+                        </Button>
+                      ))}
+                    </div>
+                    {(() => {
+                      const band = filterVal.hsl?.find((h) => h.channel === hslChannel) ?? {
+                        channel: hslChannel,
+                        hue: 0,
+                        saturation: 0,
+                        lightness: 0,
+                      }
+                      const setBand = (patchBand: Partial<typeof band>, g?: string) => {
+                        const nextBand = { ...band, ...patchBand }
+                        const rest = (filterVal.hsl ?? []).filter((h) => h.channel !== hslChannel)
+                        const isNeutral =
+                          Math.abs(nextBand.hue) < 0.5 &&
+                          Math.abs(nextBand.saturation) < 0.01 &&
+                          Math.abs(nextBand.lightness) < 0.01
+                        updateFilter({ hsl: isNeutral ? (rest.length ? rest : undefined) : [...rest, nextBand] }, g)
+                      }
+                      return (
+                        <>
+                          <Control label="色相" min={-180} max={180} unit="°" value={band.hue} onChange={(n, g) => setBand({ hue: n }, g)} />
+                          <Control label="饱和" min={-100} max={100} unit="%" value={band.saturation * 100} onChange={(n, g) => setBand({ saturation: n / 100 }, g)} />
+                          <Control label="明度" min={-100} max={100} unit="%" value={band.lightness * 100} onChange={(n, g) => setBand({ lightness: n / 100 }, g)} />
+                        </>
+                      )
+                    })()}
+                    <div className="flex items-center justify-between gap-1 pt-1 border-t border-[var(--slate-4)]">
+                      <div className="flex gap-1">
+                        {([
+                          ['master', '主曲线', 'var(--ink)'],
+                          ['red', '红', '#ef4444'],
+                          ['green', '绿', '#22c55e'],
+                          ['blue', '蓝', '#3b82f6'],
+                        ] as const).map(([ch, label]) => (
+                          <Button
+                            key={ch}
+                            className="small"
+                            aria-pressed={curveChannel === ch}
+                            onClick={() => setCurveChannel(ch)}
+                          >
+                            {label}
+                          </Button>
+                        ))}
+                      </div>
+                      <Button
+                        className="small"
+                        onClick={() => {
+                          const next = { ...(filterVal.curves ?? {}) }
+                          delete next[curveChannel]
+                          updateFilter({ curves: Object.keys(next).length ? next : undefined })
+                        }}
+                      >
+                        重置
+                      </Button>
+                    </div>
+                    <CurveGraph
+                      values={[...(filterVal.curves?.[curveChannel] ?? [0, 0.25, 0.5, 0.75, 1])]}
+                      minimum={0}
+                      maximum={1}
+                      color={
+                        curveChannel === 'red'
+                          ? '#ef4444'
+                          : curveChannel === 'green'
+                            ? '#22c55e'
+                            : curveChannel === 'blue'
+                              ? '#3b82f6'
+                              : 'var(--mint-9)'
+                      }
+                      onChange={(vals) => {
+                        const tuple = vals.slice(0, 5) as [number, number, number, number, number]
+                        updateFilter({ curves: { ...(filterVal.curves ?? {}), [curveChannel]: tuple } })
+                      }}
+                    />
+                  </div>
+                </details>
               </div>
             </details>
             <details open={Boolean(item.blendMode && item.blendMode !== 'normal')}>
@@ -983,6 +1094,7 @@ function Properties({ item }: { item: Clip }) {
                           shape === 'none'
                             ? undefined
                             : {
+                                ...item.mask,
                                 shape,
                                 radius: item.mask?.radius ?? 0.85,
                                 feather: item.mask?.feather ?? 0.06,
@@ -999,6 +1111,16 @@ function Properties({ item }: { item: Clip }) {
                   </select>
                   {item.mask && item.mask.shape !== 'none' && (
                     <>
+                      {(['centerX', 'centerY', 'aspect', 'angle'] as const).map((field) => {
+                        const rotation = field === 'angle'
+                        const label = { centerX: '横向位置', centerY: '纵向位置', aspect: '蒙版宽度', angle: '蒙版角度' }[field]
+                        const value = item.mask?.[field] ?? (rotation ? 0 : field === 'aspect' ? 1 : 0.5)
+                        return <Control key={field} label={label} value={rotation ? value : value * 100}
+                          min={rotation ? -180 : field === 'aspect' ? 10 : 0} max={rotation ? 180 : field === 'aspect' ? 300 : 100}
+                          unit={rotation ? '°' : '%'} onChange={(number, group) => update({
+                            ...item, mask: { ...item.mask!, [field]: rotation ? number : number / 100 },
+                          }, group ? item.id + group : undefined)} />
+                      })}
                       <Control
                         label="范围"
                         min={10}
@@ -1033,6 +1155,119 @@ function Properties({ item }: { item: Clip }) {
                         />
                         反转蒙版区域
                       </label>
+                      <label className="flex items-center gap-2">
+                        <input
+                          type="checkbox"
+                          checked={!!item.localGrade}
+                          onChange={(e) => update({ ...item, localGrade: e.target.checked || undefined })}
+                        />
+                        仅在蒙版区域局部调色 (Local Grade)
+                      </label>
+                      {item.mask.shape === 'pen' && (
+                        <div className="flex flex-col gap-1.5 p-2 rounded border border-[var(--slate-5)] bg-[var(--base)]">
+                          <span className="text-xs text-[var(--muted)]">钢笔多边形顶点（点击画板加点 / 右键删点）</span>
+                          <svg
+                            viewBox="0 0 160 100"
+                            style={{ width: '100%', height: 100, background: 'var(--slate-2)', borderRadius: 4, cursor: 'crosshair' }}
+                            onClick={(e) => {
+                              const rect = e.currentTarget.getBoundingClientRect()
+                              const x = Math.max(0.02, Math.min(0.98, Number(((e.clientX - rect.left) / rect.width).toFixed(3))))
+                              const y = Math.max(0.02, Math.min(0.98, Number(((e.clientY - rect.top) / rect.height).toFixed(3))))
+                              const cur = item.mask?.points ?? [[0.2, 0.2], [0.8, 0.2], [0.8, 0.8], [0.2, 0.8]]
+                              if (cur.length >= 64) return
+                              update({ ...item, mask: { ...item.mask!, points: [...cur, [x, y]] } })
+                            }}
+                          >
+                            {(() => {
+                              const pts = item.mask?.points ?? [[0.2, 0.2], [0.8, 0.2], [0.8, 0.8], [0.2, 0.8]]
+                              return (
+                                <>
+                                  <polygon
+                                    points={pts.map(([x, y]) => `${x * 160},${y * 100}`).join(' ')}
+                                    fill="rgba(45,212,191,0.22)"
+                                    stroke="var(--mint-9)"
+                                    strokeWidth={1.5}
+                                  />
+                                  {pts.map(([x, y], idx) => (
+                                    <circle
+                                      key={idx}
+                                      cx={x * 160}
+                                      cy={y * 100}
+                                      r={4}
+                                      fill="#fff"
+                                      stroke="var(--mint-9)"
+                                      strokeWidth={1.5}
+                                      onContextMenu={(ev) => {
+                                        ev.preventDefault()
+                                        ev.stopPropagation()
+                                        if (pts.length <= 3) return
+                                        update({ ...item, mask: { ...item.mask!, points: pts.filter((_, i) => i !== idx) } })
+                                      }}
+                                    />
+                                  ))}
+                                </>
+                              )
+                            })()}
+                          </svg>
+                          <div className="flex gap-1">
+                            <Button
+                              className="small grow"
+                              onClick={() => update({ ...item, mask: { ...item.mask!, points: [[0.5, 0.12], [0.88, 0.85], [0.12, 0.85]] } })}
+                            >
+                              三角形
+                            </Button>
+                            <Button
+                              className="small grow"
+                              onClick={() => update({ ...item, mask: { ...item.mask!, points: [[0.25, 0.15], [0.75, 0.15], [0.9, 0.85], [0.1, 0.85]] } })}
+                            >
+                              梯形
+                            </Button>
+                            <Button
+                              className="small grow"
+                              onClick={() => update({ ...item, mask: { ...item.mask!, points: [[0.3, 0.1], [0.7, 0.1], [0.9, 0.5], [0.7, 0.9], [0.3, 0.9], [0.1, 0.5]] } })}
+                            >
+                              六边形
+                            </Button>
+                          </div>
+                        </div>
+                      )}
+                      {item.mask.shape !== 'pen' && (
+                        <div className="flex items-center justify-between gap-1 pt-1 border-t border-[var(--slate-4)] text-xs">
+                          <span>蒙版关键帧 ({item.mask.keys?.length ?? 0})</span>
+                          <div className="flex gap-1">
+                            <Button
+                              className="small"
+                              disabled={state().tick < item.start || state().tick >= item.end}
+                              onClick={() => {
+                                const localAt = Math.max(0, state().tick - item.start)
+                                const cur = item.mask!
+                                const nextKey = {
+                                  at: localAt,
+                                  centerX: cur.centerX ?? 0.5,
+                                  centerY: cur.centerY ?? 0.5,
+                                  angle: cur.angle ?? 0,
+                                  radius: cur.radius,
+                                  feather: cur.feather,
+                                  aspect: cur.aspect ?? 1,
+                                }
+                                const nextKeys = [...(cur.keys ?? []).filter((k) => k.at !== localAt), nextKey].sort((a, b) => a.at - b.at)
+                                update({ ...item, mask: { ...cur, keys: nextKeys } })
+                                notify(`已记录蒙版关键帧（共 ${nextKeys.length} 帧）`, 'ok')
+                              }}
+                            >
+                              + 打点
+                            </Button>
+                            {!!item.mask.keys?.length && (
+                              <Button
+                                className="small"
+                                onClick={() => update({ ...item, mask: { ...item.mask!, keys: undefined } })}
+                              >
+                                清空
+                              </Button>
+                            )}
+                          </div>
+                        </div>
+                      )}
                     </>
                   )}
                   <label className="flex items-center gap-2 pt-1 border-t border-[var(--slate-5)]">
@@ -1272,42 +1507,76 @@ function Properties({ item }: { item: Clip }) {
                     <Sparkles size={13} />
                     {visionBusy ? '分析中…' : '智能转比例 (Auto Reframe)'}
                   </Button>
-                  <Button
-                    className="secondary small"
-                    disabled={busy || visionBusy}
-                    title="追踪预览区「圈选给 AI」框选的目标（未圈选则追踪画面中心），自动生成跟随文字图层"
-                    onClick={async () => {
-                      setVisionBusy(true)
-                      try {
-                        const region = useAI.getState().region
-                        const box = region
-                          ? { x: region.x, y: region.y, w: region.width, h: region.height }
-                          : { x: 0.4, y: 0.35, w: 0.2, h: 0.2 }
-                        const res = await window.lumia.trackObject(item.assetId, item.in, item.out, box)
-                        if (!res.keyframes.length) throw Error('未追踪到有效运动轨迹')
-                        const ops = insert(state().project, 'text', item.start)
-                        const last = ops.at(-1)
-                        if (last?.type === 'insert' && last.clip.kind === 'text') {
-                          last.clip.end = item.end
-                          last.clip.out = item.end - item.start
-                          last.clip.text = '追踪标签'
-                          last.clip.hexColor = '#FFE600'
-                          last.clip.strokeColor = '#000000'
-                          last.clip.strokeWidth = 3
-                          last.clip.keyframes = res.keyframes
-                          if (commit('目标运动追踪', ops, [last.clip.id])) {
-                            notify(`目标追踪完成，已生成跟随标签（${res.keyframes.length} 关键帧）`, 'ok')
-                          }
-                        }
-                      } catch (err) {
-                        notify(err)
-                      } finally {
-                        setVisionBusy(false)
-                      }
-                    }}
-                  >
-                    目标运动追踪（生成跟随标签）
-                  </Button>
+                  {(() => {
+                    const trackables = allClips(p.tracks).filter(
+                      (c) => c.id !== item.id && (c.kind === 'text' || c.kind === 'image' || c.kind === 'shape'),
+                    )
+                    return (
+                      <>
+                        {trackables.length > 0 && (
+                          <select
+                            aria-label="跟踪绑定图层"
+                            value={trackTargetId}
+                            onChange={(e) => setTrackTargetId(e.target.value)}
+                          >
+                            <option value="">自动新建追踪文字标签</option>
+                            {trackables.map((c) => (
+                              <option key={c.id} value={c.id}>
+                                绑定已有图层：{c.kind === 'text' ? c.text.slice(0, 18) : p.assets.find((a) => 'assetId' in c && a.id === c.assetId)?.name ?? titles[c.kind]}
+                              </option>
+                            ))}
+                          </select>
+                        )}
+                        <Button
+                          className="secondary small"
+                          disabled={busy || visionBusy}
+                          title="追踪预览区「圈选给 AI」框选的目标（未圈选则追踪画面中心），自动绑定到文字/贴纸图层"
+                          onClick={async () => {
+                            setVisionBusy(true)
+                            try {
+                              const region = useAI.getState().region
+                              const box = region
+                                ? { x: region.x, y: region.y, w: region.width, h: region.height }
+                                : { x: 0.4, y: 0.35, w: 0.2, h: 0.2 }
+                              const res = await window.lumia.trackObject(item.assetId, item.in, item.out, box)
+                              if (!res.keyframes.length) throw Error('未追踪到有效运动轨迹')
+                              const target = trackTargetId
+                                ? allClips(state().project.tracks).find((c) => c.id === trackTargetId)
+                                : undefined
+                              if (target && target.kind !== 'audio') {
+                                const remapped = res.keyframes.map((k) => ({ ...k, at: Math.min(target.out - 1, target.in + k.at) }))
+                                  .filter((k, i, arr) => i === 0 || k.at > arr[i - 1].at)
+                                if (commit('绑定文字/贴纸跟踪轨迹', [replace({ ...target, keyframes: remapped })], [target.id])) {
+                                  notify(`已将 ${remapped.length} 个跟踪关键帧绑定到选中图层`, 'ok')
+                                }
+                              } else {
+                                const ops = insert(state().project, 'text', item.start)
+                                const last = ops.at(-1)
+                                if (last?.type === 'insert' && last.clip.kind === 'text') {
+                                  last.clip.end = item.end
+                                  last.clip.out = item.end - item.start
+                                  last.clip.text = '追踪标签'
+                                  last.clip.hexColor = '#FFE600'
+                                  last.clip.strokeColor = '#000000'
+                                  last.clip.strokeWidth = 3
+                                  last.clip.keyframes = res.keyframes
+                                  if (commit('目标运动追踪', ops, [last.clip.id])) {
+                                    notify(`目标追踪完成，已生成跟随标签（${res.keyframes.length} 关键帧）`, 'ok')
+                                  }
+                                }
+                              }
+                            } catch (err) {
+                              notify(err)
+                            } finally {
+                              setVisionBusy(false)
+                            }
+                          }}
+                        >
+                          {trackTargetId ? '应用运动跟踪到选中文字/贴纸' : '目标运动追踪（生成跟随标签）'}
+                        </Button>
+                      </>
+                    )
+                  })()}
                   <Button
                     className="secondary small"
                     disabled={busy || visionBusy}
@@ -1346,7 +1615,7 @@ function Properties({ item }: { item: Clip }) {
       )}
       {(item.kind === 'video' || item.kind === 'audio') && (
         <section>
-          <details open={Boolean((item.speed && item.speed !== 1) || item.reversed)}>
+          <details open={Boolean((item.speed && item.speed !== 1) || item.reversed || item.speedCurve)}>
             <summary className="cursor-pointer font-medium">变速与倒放</summary>
             <div className="flex flex-col gap-2 mt-2">
               <Control
@@ -1388,11 +1657,71 @@ function Properties({ item }: { item: Clip }) {
                   <input
                     type="checkbox"
                     checked={!!item.reversed}
-                    onChange={(e) => update({ ...item, reversed: e.target.checked })}
+                    onChange={(event) => {
+                      try {
+                        const reversed = event.target.checked
+                        const next = { ...item, reversed }
+                        commit('倒放', [replace(next), ...followMedia(p, item, [next])])
+                      }
+                      catch (error) { notify(error) }
+                    }}
                   />
                   倒放
                 </label>
               </div>
+              <div className="flex items-center justify-between gap-1 text-xs pt-1 border-t border-[var(--slate-4)]">
+                <span>滑移入出点 (Alt+拖)</span>
+                <div className="flex gap-1">
+                  <Button
+                    className="small"
+                    onClick={() => {
+                      try {
+                        const ops = slipEdit(p, item, -Math.round(0.2 * SECOND))
+                        if (ops.length) commit('滑移 -0.2s', ops)
+                      } catch (e) { notify(e) }
+                    }}
+                  >
+                    −0.2s
+                  </Button>
+                  <Button
+                    className="small"
+                    onClick={() => {
+                      try {
+                        const ops = slipEdit(p, item, Math.round(0.2 * SECOND))
+                        if (ops.length) commit('滑移 +0.2s', ops)
+                      } catch (e) { notify(e) }
+                    }}
+                  >
+                    +0.2s
+                  </Button>
+                </div>
+              </div>
+              <details open={!!item.speedCurve}>
+                <summary>曲线变速</summary>
+                <div className="flex gap-1 mt-2">
+                  <Button onClick={() => setCurve([1, 2, 0.5, 1])}>快慢交替</Button>
+                  <Button onClick={() => setCurve([0.5, 1, 2, 3])}>渐快</Button>
+                  <Button onClick={() => setCurve([2, 1, 0.5, 0.25])}>渐慢</Button>
+                </div>
+                <CurveGraph values={curve} minimum={0.1} maximum={8} onChange={setCurve} />
+                {curve.map((speed, index) => <Control key={index} label={'速度点 ' + (index + 1)}
+                  value={speed} min={0.1} max={8} unit="x" step={0.05}
+                  onChange={(value) => setCurve((values) => values.map((old, key) => key === index ? value : old))} />)}
+                <div className="flex gap-1">
+                  <Button disabled={curve.length >= 12} onClick={() => setCurve([...curve, 1])}>加点</Button>
+                  <Button disabled={curve.length <= 2} onClick={() => setCurve(curve.slice(0, -1))}>减点</Button>
+                  <Button className="primary" onClick={() => {
+                    try { commit('连续曲线变速', speedRamp(p, item, curve), [item.id]) }
+                    catch (error) { notify(error) }
+                  }}>应用连续曲线</Button>
+                </div>
+                <Button className="secondary" onClick={() => {
+                  try {
+                    const changes = speedRamp(p, item, curve, true)
+                    commit('曲线变速', changes, [item.id, ...changes.flatMap((op) => op.type === 'insert' ? [op.clip.id] : [])])
+                  } catch (error) { notify(error) }
+                }}>应用为可编辑分段</Button>
+              </details>
             </div>
           </details>
         </section>
@@ -1505,6 +1834,124 @@ function Properties({ item }: { item: Clip }) {
               </option>
             ))}
           </select>
+          <details className="pt-1 border-t border-[var(--slate-5)]">
+            <summary className="cursor-pointer text-xs font-medium">3段均衡器 (EQ) / 压缩器 / 限制器 / 音量关键帧</summary>
+            <div className="flex flex-col gap-2 mt-2">
+              {(() => {
+                const eq = item.audioFx?.eq ?? [0, 0, 0]
+                const setBand = (idx: 0 | 1 | 2, val: number, g?: string) => {
+                  const next: [number, number, number] = [eq[0], eq[1], eq[2]]
+                  next[idx] = val
+                  const isZero = next.every((v) => Math.abs(v) < 0.1)
+                  update({ ...item, audioFx: { ...item.audioFx, eq: isZero ? undefined : next } }, g ? item.id + ':eq' + idx + g : undefined)
+                }
+                return (
+                  <>
+                    <Control label="低频 120Hz" min={-15} max={15} step={0.5} unit="dB" value={eq[0]} onChange={(n, g) => setBand(0, n, g)} />
+                    <Control label="中频 1kHz" min={-15} max={15} step={0.5} unit="dB" value={eq[1]} onChange={(n, g) => setBand(1, n, g)} />
+                    <Control label="高频 6kHz" min={-15} max={15} step={0.5} unit="dB" value={eq[2]} onChange={(n, g) => setBand(2, n, g)} />
+                  </>
+                )
+              })()}
+              <Control
+                label="压缩比"
+                min={1}
+                max={12}
+                step={0.5}
+                unit=":1"
+                value={item.audioFx?.compression ?? 1}
+                onChange={(n, g) =>
+                  update(
+                    { ...item, audioFx: { ...item.audioFx, compression: n <= 1.05 ? undefined : n } },
+                    g ? item.id + ':comp' + g : undefined,
+                  )
+                }
+              />
+              <Control
+                label="限制阈值"
+                min={-18}
+                max={0}
+                step={0.5}
+                unit="dB"
+                value={item.audioFx?.limiter ?? 0}
+                onChange={(n, g) =>
+                  update(
+                    { ...item, audioFx: { ...item.audioFx, limiter: n >= -0.1 ? undefined : n } },
+                    g ? item.id + ':lim' + g : undefined,
+                  )
+                }
+              />
+              <div className="flex items-center justify-between gap-1 text-xs pt-1 border-t border-[var(--slate-4)]">
+                <span>音量关键帧 ({item.volumeKeys?.length ?? 0})</span>
+                <div className="flex gap-1">
+                  <Button
+                    className="small"
+                    disabled={state().tick < item.start || state().tick >= item.end}
+                    onClick={() => {
+                      const localAt = Math.max(0, state().tick - item.start)
+                      const nextKeys = [
+                        ...(item.volumeKeys ?? []).filter((k) => k.at !== localAt),
+                        { at: localAt, value: Math.max(0, Math.min(2, item.transform.volume)) },
+                      ].sort((a, b) => a.at - b.at)
+                      update({ ...item, volumeKeys: nextKeys })
+                      notify(`已添加音量关键帧（共 ${nextKeys.length} 个）`, 'ok')
+                    }}
+                  >
+                    + 记录当前音量
+                  </Button>
+                  {!!item.volumeKeys?.length && (
+                    <Button className="small" onClick={() => update({ ...item, volumeKeys: undefined })}>
+                      清空
+                    </Button>
+                  )}
+                </div>
+              </div>
+            </div>
+          </details>
+          <div className="flex flex-wrap gap-1 pt-1">
+            <Button
+              className="secondary small grow"
+              title="根据人声逐字稿或主轨波形自动在 BGM 音轨上添加平滑音量闪避关键帧"
+              onClick={() => {
+                try {
+                  const prop = autoDuckBgm(state().project)
+                  if (commit(prop.summary, prop.operations)) notify(prop.summary, 'ok')
+                } catch (err) {
+                  notify(err)
+                }
+              }}
+            >
+              自动压低背景音
+            </Button>
+            <Button
+              className="secondary small grow"
+              title="根据音乐节拍自动切分主轨画面"
+              onClick={() => {
+                try {
+                  const prop = autoCutToBeats(state().project)
+                  if (commit(prop.summary, prop.operations)) notify(prop.summary, 'ok')
+                } catch (err) {
+                  notify(err)
+                }
+              }}
+            >
+              自动踩点切镜
+            </Button>
+            <Button
+              className="secondary small grow"
+              title="根据转场、推近关键帧与花字自动匹配内置 CC0 音效"
+              onClick={() => {
+                try {
+                  const prop = autoMatchSfx(state().project)
+                  void applyProposalWithMedia(prop).catch(notify)
+                } catch (err) {
+                  notify(err)
+                }
+              }}
+            >
+              自动匹配音效
+            </Button>
+          </div>
           {asset?.waveform && (
             <Button
               className="secondary small"

@@ -1,10 +1,12 @@
 import { create } from 'zustand'
+import { renderLayers } from './graphics'
 import {
   History,
   cut,
   dropAssets,
   duplicate,
   insert,
+  apply,
   patch,
   remove,
   replace,
@@ -15,6 +17,7 @@ import {
   allClips,
   duration,
   frame,
+  lanes,
   snapFrame,
   type BlendMode,
   type Desktop,
@@ -22,6 +25,7 @@ import {
   type Job,
   type MediaAsset,
   type Project,
+  type Scene,
   type PatchProposal,
   type TimelineOperation as Op,
 } from '@lumia/core-schema'
@@ -46,6 +50,7 @@ export type Popup =
   | 'licenses'
   | 'shortcuts'
   | 'script2video'
+  | 'styleCompare'
   | null
 interface State {
   project: Project
@@ -298,6 +303,7 @@ const pendingStickers = new Map<
     id?: string
     blendMode?: BlendMode
     done?: (result: StickerOutcome) => void
+    collect?: (job: Job) => void
   }
 >()
 export async function placeSticker() {
@@ -325,6 +331,66 @@ export async function requestSticker(change: PatchProposal, done?: (result: Stic
     done,
   })
 }
+export async function prepareSticker(op: Extract<Op, { type: 'generateSticker' }>, project: Project) {
+  const id = await window.lumia.generateImage(op.provider, op.prompt, project.settings.proxy, {
+    transparent: op.transparent, model: op.model,
+  })
+  return collectMedia(id, project)
+}
+function collectMedia(id: string, project: Project) {
+  return new Promise<MediaAsset>((resolve, reject) => {
+    pendingStickers.set(id, {
+      revision: project.revision,
+      at: 0,
+      collect: (job) => {
+        if (job.status === 'succeeded' && job.assets?.length) resolve(job.assets[0])
+        else reject(Error(job.message ?? '素材生成已取消'))
+      },
+    })
+  })
+}
+export async function compound(refresh = false) {
+  const { project, selected, job } = state()
+  if (isBusy(job)) return notify('请等待当前任务完成')
+  try {
+    const clips = allClips(project.tracks).filter((clip) => selected.includes(clip.id))
+    if (!refresh && clips.length < 2) throw Error('请先选中至少两个片段')
+    const start = refresh ? 0 : Math.min(...clips.map((clip) => clip.start))
+    const child: Scene = {
+      id: refresh ? project.sceneId : uid(),
+      name: refresh ? project.sceneName : '复合片段 ' + (project.otherScenes.length + 1),
+      tracks: structuredClone(project.tracks), bookmarks: [],
+    }
+    if (!refresh) {
+      for (const lane of lanes(child.tracks)) {
+        lane.clips = lane.clips.filter((clip) => selected.includes(clip.id))
+        if (lane.clips.length && (lane.locked || lane.hidden)) throw Error('请先解锁并显示所选轨道')
+        lane.id = uid()
+        lane.clips = lane.clips.map((clip) => ({
+          ...clip, id: uid(), trackId: lane.id, start: clip.start - start, end: clip.end - start,
+        }))
+      }
+      child.tracks.overlay = child.tracks.overlay.filter((lane) => lane.clips.length)
+      child.tracks.audio = child.tracks.audio.filter((lane) => lane.clips.length)
+    }
+    const subproject = { ...project, sceneId: child.id, sceneName: child.name, tracks: child.tracks, otherScenes: [] }
+    const layers = await renderLayers(subproject)
+    if (state().project !== project) throw Error('工程已更新，请重试')
+    const media = await collectMedia(await window.lumia.compound(subproject, layers), project)
+    if (state().project !== project) throw Error('工程已更新，请重试')
+    if (refresh) {
+      if (commit('更新复合片段', [{ type: 'refreshCompound', asset: media }])) notify('已更新父场景', 'ok')
+      return
+    }
+    const ops: Op[] = [
+      { type: 'addScene', scene: child }, { type: 'addAsset', asset: media },
+      ...clips.map((clip): Op => ({ type: 'remove', id: clip.id })),
+    ]
+    const interim = apply(project, patch(project, '创建子场景', ops))
+    const additions = insert(interim, media, start)
+    commit('创建复合片段', [...ops, ...additions], additions.flatMap((op) => op.type === 'insert' ? [op.clip.id] : []))
+  } catch (error) { notify(error) }
+}
 export async function importMedia(files: File[] = [], drop?: TimelineDrop) {
   const { project, job } = state()
   if (isBusy(job)) return notify('请等待当前任务完成')
@@ -335,6 +401,18 @@ export async function importMedia(files: File[] = [], drop?: TimelineDrop) {
   } catch (error) {
     notify(error)
   }
+}
+export async function relink(asset: MediaAsset) {
+  const { project } = state()
+  try {
+    const replacement = await window.lumia.relink(asset.id, project.settings.proxy)
+    if (!replacement) return
+    if (project !== state().project) throw Error('工程已更新，请重新链接')
+    if (commit('重新链接素材', [{ type: 'relink', id: asset.id, asset: replacement }])) {
+      set({ missing: state().missing.filter((id) => id !== asset.id), mediaVersion: state().mediaVersion + 1 })
+      notify('已重新链接 ' + replacement.name, 'ok')
+    }
+  } catch (error) { notify(error) }
 }
 export function isBusy(job?: Job) {
   return job?.status === 'running' || job?.status === 'queued'
@@ -395,6 +473,11 @@ export async function initialize(flushWorkspace?: () => Promise<unknown>) {
     const sticker = pendingStickers.get(job.id)
     if (!isBusy(job)) pendingStickers.delete(job.id)
     if (!isBusy(job)) pendingDrops.delete(job.id)
+    if (sticker?.collect && !isBusy(job)) {
+      sticker.collect(job)
+      if (job.status === 'succeeded') set({ job: undefined })
+      return
+    }
     if (job.status === 'succeeded' && job.kind === 'import' && !job.assets) {
       set({ missing: [], mediaVersion: state().mediaVersion + 1 })
     }

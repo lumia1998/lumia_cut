@@ -1,6 +1,7 @@
 import { parse as parseYaml, stringify as stringifyYaml } from 'yaml'
 import { z } from 'zod'
 import { SECOND } from './time'
+import { projectFont, styleRule, styleTuning } from './style'
 import {
   techniqueCategory,
   techniqueSource,
@@ -24,7 +25,8 @@ export type RecipeTechnique = z.infer<typeof recipeTechnique>
 export const recipeEvidence = z.strictObject({
   id: z.string().min(1).max(80),
   title: z.string().trim().min(1).max(180),
-  durationSeconds: z.number().min(1).max(60),
+  durationSeconds: z.number().min(5).max(15),
+  sourceGroup: z.string().regex(/^[a-zA-Z0-9_-]{1,80}$/).optional(),
   tags: z.array(z.string().trim().min(1).max(80)).max(50).default([]),
   platform: z.string().max(180).default('配方'),
   sourceStartSeconds: z.number().min(0).max(86400).default(0),
@@ -36,20 +38,27 @@ export const recipeEvidence = z.strictObject({
   transitionsSeconds: z.array(z.number().min(0).max(600)).max(1000).default([]),
   techniques: z.array(recipeTechnique).max(200).default([]),
   sfxRefs: z.array(z.string().max(120)).max(32).default([]),
+}).superRefine((entry, ctx) => {
+  const invalid = [...entry.cutsSeconds, ...entry.transitionsSeconds].some((time) => time > entry.durationSeconds)
+  if (invalid || entry.techniques.some((tech) =>
+    (tech.endSeconds ?? tech.atSeconds) > entry.durationSeconds || (tech.endSeconds ?? tech.atSeconds) < tech.atSeconds,
+  )) ctx.addIssue({ code: 'custom', message: '技巧标注或切点超出凭证时长' })
 })
 export type RecipeEvidence = z.infer<typeof recipeEvidence>
 
 export const styleRecipe = z.strictObject({
-  schemaVersion: z.literal(1),
+  schemaVersion: z.union([z.literal(1), z.literal(2)]),
   kind: z.literal('lumia-style-recipe'),
   name: z.string().trim().min(1).max(180),
   version: z.string().trim().min(1).max(40).default('1.0.0'),
   author: z.string().max(120).default(''),
-  license: z.string().max(80).default('CC-BY-4.0'),
+  license: z.string().max(80).default('All rights reserved'),
+  execution: z.array(styleRule).max(64).optional(),
+  tuning: styleTuning.optional(),
   summary: z.string().max(8000).default(''),
   defaults: z
     .strictObject({
-      fontFamily: z.string().max(120).optional(),
+      fontFamily: projectFont.optional(),
       aspectRatio: z.enum(['16:9', '9:16', '1:1', '4:3']).optional(),
       motionStyle: z.string().max(120).optional(),
       pacing: z.string().max(120).optional(),
@@ -74,15 +83,18 @@ export function buildStyleRecipe(
     .split(/\r?\n/)
     .map((line) => line.replace(/^\s*[-*•\d.)]+\s*/, '').trim())
     .filter((line) => line.length >= 6 && !line.startsWith('#') && !line.startsWith('<!--'))
+    .map((line) => line.slice(0, 600))
     .slice(0, 24)
   return styleRecipe.parse({
-    schemaVersion: 1,
+    schemaVersion: 2,
     kind: 'lumia-style-recipe',
     name: manifest.name,
     version: manifest.version,
-    author: '',
-    license: 'CC-BY-4.0',
-    summary: manifest.summary,
+    author: manifest.author ?? '',
+    license: manifest.license || 'All rights reserved',
+    summary: manifest.importedSummary ?? manifest.summary,
+    execution: manifest.profile?.rules ?? manifest.importedRules,
+    ...(manifest.tuning ? { tuning: manifest.tuning } : {}),
     defaults: {
       fontFamily: manifest.defaults.fontFamily ?? 'OPPO Sans',
       ...(manifest.defaults.aspectRatio ? { aspectRatio: manifest.defaults.aspectRatio } : {}),
@@ -91,10 +103,11 @@ export function buildStyleRecipe(
       ...(manifest.defaults.filterPreset ? { filterPreset: manifest.defaults.filterPreset } : {}),
       ...(manifest.defaults.transitionType ? { transitionType: manifest.defaults.transitionType } : {}),
     },
-    rules,
+    rules: manifest.rules ?? rules,
     guide: markdown.trim(),
     evidences: items.map((e) => ({
       id: e.id,
+      sourceGroup: e.sourceGroup,
       title: e.title,
       durationSeconds: round3((e.source.endTicks - e.source.startTicks) / SECOND),
       tags: e.tags,
@@ -103,7 +116,6 @@ export function buildStyleRecipe(
       userNote: e.notes.userNote,
       aiObservation: e.notes.aiObservation,
       visualSummary: e.visualSummary ?? '',
-      speech: e.speech,
       cutsSeconds: e.cuts.map((t) => round3(t / SECOND)),
       transitionsSeconds: e.transitions.map((t) => round3(t / SECOND)),
       techniques: (e.annotations ?? []).map((a) => ({
@@ -116,15 +128,16 @@ export function buildStyleRecipe(
         note: a.note,
         source: a.source,
       })),
-      sfxRefs: e.extractedAssets.sfx.map((p) => p.split('-').at(-1)?.split('.')[0] ?? p),
+      sfxRefs: e.sfxRefs ?? [],
     })),
   })
 }
 
 export function serializeStyleRecipe(recipe: StyleRecipe, format: 'yaml' | 'json'): string {
   const checked = styleRecipe.parse(recipe)
-  if (format === 'json') return JSON.stringify(checked, null, 2) + '\n'
-  return stringifyYaml(checked, { lineWidth: 100 })
+  const portable = { ...checked, evidences: checked.evidences.map((entry) => ({ ...entry, speech: undefined })) }
+  if (format === 'json') return JSON.stringify(portable, null, 2) + '\n'
+  return stringifyYaml(portable, { lineWidth: 100 })
 }
 
 export function parseStyleRecipe(raw: string, format?: 'yaml' | 'json'): StyleRecipe {

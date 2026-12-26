@@ -5,9 +5,13 @@ import { join } from 'node:path'
 import { z } from 'zod'
 import {
   allClips,
+  approvedFont,
   blendMode,
   buildStyleRecipe,
+  clipAudioFx,
   clipCrop,
+  clipMask,
+  colorGrade,
   duration,
   filterCatalog,
   filterPreset,
@@ -29,13 +33,24 @@ import {
   type WorkshopChatContext,
 } from '@lumia/core-schema'
 import {
+  addAdjustmentLayer,
   assistantPatch,
+  autoCutToBeats,
+  autoDuckBgm,
+  autoMatchSfx,
+  autoSelectBestTakes,
   batchSubtitleStyle,
   cut,
+  generateCutdownVersions,
   insert,
   patch,
+  proposeInsertBroll,
   replace,
+  rollEdit,
   setClipSpeed,
+  slipEdit,
+  speedRamp,
+  sourceTick,
 } from '@lumia/editor-core'
 import type { Studio } from './studio'
 import { listBuiltinSfx } from './sfx'
@@ -137,7 +152,7 @@ const tools = {
     blendMode: blendMode.optional(),
   }),
   propose_batch_subtitle_style: z.strictObject({
-    fontFamily: z.string().trim().min(1).max(120).optional(),
+    fontFamily: approvedFont.optional(),
     fontSize: z.int().min(12).max(240).optional(),
     bold: z.boolean().optional(),
     hexColor: hexColor.optional(),
@@ -149,17 +164,44 @@ const tools = {
   read_transcript: z.strictObject({ assetId: id }),
   get_timeline_selection: z.strictObject({}),
   propose_cut: z.strictObject({ clipId: id, at: ticks }),
+  propose_speed_ramp: z.strictObject({ clipId: id, speeds: z.array(z.number().min(0.1).max(8)).min(2).max(12) }),
+  propose_delete: z.strictObject({ clipId: id }),
   propose_trim: z.strictObject({ clipId: id, at: ticks, side: z.enum(['left', 'right']) }),
   propose_add_text: z.strictObject({
     text: z.string().min(1).max(500),
     at: ticks,
     color: palette.optional(),
     hexColor: hexColor.optional(),
-    fontFamily: z.string().trim().min(1).max(120).optional(),
+    fontFamily: approvedFont.optional(),
     strokeWidth: z.number().min(0).max(24).optional(),
   }),
   propose_transcript_edit: z.strictObject({ clipId: id, text: z.string().min(1).max(500) }),
   propose_attach_sfx: z.strictObject({ assetId: id, at: ticks }),
+  propose_auto_duck: z.strictObject({ duckGain: z.number().min(0.05).max(0.8).default(0.25) }),
+  propose_beat_sync: z.strictObject({ clipId: id.optional() }),
+  propose_auto_sfx: z.strictObject({}),
+  propose_audio_fx: z.strictObject({ clipId: id, audioFx: clipAudioFx }),
+  propose_hsl_curves: z.strictObject({
+    clipId: id,
+    hsl: z.array(colorGrade).max(7).optional(),
+    curves: z
+      .partialRecord(
+        z.enum(['master', 'red', 'green', 'blue']),
+        z.tuple([z.number().min(0).max(1), z.number().min(0).max(1), z.number().min(0).max(1), z.number().min(0).max(1), z.number().min(0).max(1)]),
+      )
+      .optional(),
+  }),
+  propose_adjustment_layer: z.strictObject({ at: ticks, durationTicks: ticks.positive().optional(), preset: filterPreset.optional() }),
+  propose_mask: z.strictObject({ clipId: id, mask: clipMask, localGrade: z.boolean().optional() }),
+  propose_multi_duration_versions: z.strictObject({ durations: z.array(z.int().min(5).max(300)).min(1).max(5).default([15, 30, 60]) }),
+  propose_insert_broll: z.strictObject({ brollAssetId: id.optional() }),
+  propose_best_take_rough_cut: z.strictObject({ assetId: id.optional() }),
+  propose_slip_roll: z.strictObject({
+    mode: z.enum(['slip', 'roll']),
+    clipId: id,
+    rightClipId: id.optional(),
+    deltaTicks: z.int(),
+  }),
 }
 
 const descriptions: Record<keyof typeof tools, string> = {
@@ -185,10 +227,23 @@ const descriptions: Record<keyof typeof tools, string> = {
   read_transcript: '读取指定素材的逐字稿',
   get_timeline_selection: '读取当前选中的片段 ID 与播放头时间刻度(1秒=120000)',
   propose_cut: '在时间刻度 at 处分割指定片段',
+  propose_speed_ramp: '对音视频按时间顺序设置 2 到 12 个曲线速度点，并同步关联字幕',
+  propose_delete: '删除指定时间线片段',
   propose_trim: '裁掉片段在 at 左侧(left)或右侧(right)的部分',
   propose_add_text: '在指定时间刻度 at 添加文字/字幕片段（默认使用 OPPO Sans）',
   propose_transcript_edit: '修改字幕片段的文字内容',
-  propose_attach_sfx: '在指定时间刻度 at 插入音频/音效素材',
+  propose_attach_sfx: '在 at 插入音频，assetId 可传 list_builtin_sfx 返回的内置音效 ID 或工程音频 ID',
+  propose_auto_duck: '根据人声逐字稿或主轨能量自动压低所有独立音轨 BGM 音量（生成音量闪避关键帧）',
+  propose_beat_sync: '自动检测音乐节拍并将主轨视频按节拍踩点分割',
+  propose_auto_sfx: '自动扫描转场、推近关键帧与花字，智能匹配内置 CC0 音效',
+  propose_audio_fx: '为音视频片段设置 3 段 EQ、压缩器、限制器、降噪、响度统一或变声',
+  propose_hsl_curves: '为画面片段设置 7 通道 HSL 分色调色或 RGB 5 点曲线',
+  propose_adjustment_layer: '在时间线顶部添加全局调节图层并可选预设滤镜',
+  propose_mask: '为画面片段设置几何或钢笔自由蒙版，并可选局部调色(localGrade)',
+  propose_multi_duration_versions: '从当前素材一键生成多个时长精剪版本（如 15s / 30s / 60s 独立场景）',
+  propose_insert_broll: '在口播信息密集或专业概念段落自动插入匹配补充画面（B-Roll）',
+  propose_best_take_rough_cut: '自动筛选废片、识别重复口播并选择最佳拍摄版本进行智能粗剪',
+  propose_slip_roll: '执行专业滑移编辑(slip)或滚动编辑(roll)',
 }
 
 const workshopToolNames = new Set<keyof typeof tools>([
@@ -210,6 +265,8 @@ const editorOnlyToolNames = new Set<keyof typeof tools>([
   'list_builtin_sfx',
   'search_fx_templates',
   'propose_cut',
+  'propose_speed_ramp',
+  'propose_delete',
   'propose_trim',
   'propose_add_text',
   'propose_hyperframe_fx',
@@ -223,6 +280,17 @@ const editorOnlyToolNames = new Set<keyof typeof tools>([
   'propose_batch_subtitle_style',
   'propose_transcript_edit',
   'propose_attach_sfx',
+  'propose_auto_duck',
+  'propose_beat_sync',
+  'propose_auto_sfx',
+  'propose_audio_fx',
+  'propose_hsl_curves',
+  'propose_adjustment_layer',
+  'propose_mask',
+  'propose_multi_duration_versions',
+  'propose_insert_broll',
+  'propose_best_take_rough_cut',
+  'propose_slip_roll',
 ])
 
 function safeToken(header: string | undefined, secret: string) {
@@ -234,6 +302,7 @@ function safeToken(header: string | undefined, secret: string) {
 
 export class Mcp {
   studio?: Studio
+  privacy?: () => { shareTranscript: boolean; shareSkill?: boolean; shareFrames?: boolean }
   private server?: Server
   private secret = ''
   port?: number
@@ -273,7 +342,7 @@ export class Mcp {
       }))
   }
 
-  summary(includeSkill = true, workshop?: WorkshopChatContext) {
+  summary(includeSkill = true, workshop?: WorkshopChatContext, includeTranscript = true) {
     const p = this.project
     const ref = workshop?.referenceId ? this.studio?.media.getReference(workshop.referenceId) : undefined
     const skillInfo = includeSkill
@@ -301,7 +370,7 @@ export class Mcp {
               trackId: c.trackId,
               start: c.start,
               end: c.end,
-              ...('text' in c ? { text: c.text } : {}),
+              ...('text' in c && includeTranscript ? { text: c.text } : {}),
               ...('assetId' in c ? { assetId: c.assetId } : {}),
               ...('speed' in c && c.speed ? { speed: c.speed } : {}),
               ...('transitionIn' in c && c.transitionIn ? { transitionIn: c.transitionIn.type } : {}),
@@ -456,8 +525,9 @@ export class Mcp {
         const args = tools.propose_transform_keyframes.parse(input)
         const clip = clips.find((c) => c.id === args.clipId)
         if (!clip || clip.kind === 'audio') throw Error('需要画面片段')
-        const points = args.keyframes.map((k) => ({ ...k, at: k.at + clip.in }))
-        if (points.some((k) => k.at >= clip.out)) throw Error('关键帧超出片段范围')
+        if (args.keyframes.some((key) => key.at >= clip.end - clip.start)) throw Error('关键帧超出片段范围')
+        const points = args.keyframes.map((key) => ({ ...key, at: sourceTick(clip, clip.start + key.at) }))
+          .sort((left, right) => left.at - right.at)
         return assistantPatch(p, '修改关键帧', [replace({ ...clip, keyframes: points })])
       }
       case 'propose_transition': {
@@ -553,6 +623,16 @@ export class Mcp {
         if (!clip) throw Error('片段不存在')
         return assistantPatch(p, '分割片段', cut(clip, args.at, 'split'))
       }
+      case 'propose_speed_ramp': {
+        const args = tools.propose_speed_ramp.parse(input)
+        const clip = clips.find((item) => item.id === args.clipId)
+        if (clip?.kind !== 'video' && clip?.kind !== 'audio') throw Error('请选择音视频片段')
+        return { ...assistantPatch(p, '曲线变速', speedRamp(p, clip, args.speeds)), atomic: true }
+      }
+      case 'propose_delete': {
+        const args = tools.propose_delete.parse(input)
+        return assistantPatch(p, '删除片段', [{ type: 'remove', id: args.clipId }])
+      }
       case 'propose_trim': {
         const args = tools.propose_trim.parse(input)
         const clip = clips.find((c) => c.id === args.clipId)
@@ -580,9 +660,80 @@ export class Mcp {
       }
       case 'propose_attach_sfx': {
         const args = tools.propose_attach_sfx.parse(input)
+        if (listBuiltinSfx().some((sound) => sound.id === args.assetId)) {
+          return { ...patch(p, '添加内置音效', [{ type: 'builtinSound', soundId: args.assetId, at: args.at, gainDb: -12 }]), actor: 'agent' as const }
+        }
         const asset = p.assets.find((a) => a.id === args.assetId)
         if (asset?.kind !== 'audio') throw Error('音频不存在')
         return assistantPatch(p, '添加音效', insert(p, asset, args.at))
+      }
+      case 'propose_auto_duck': {
+        const args = tools.propose_auto_duck.parse(input)
+        return autoDuckBgm(p, args.duckGain)
+      }
+      case 'propose_beat_sync': {
+        const args = tools.propose_beat_sync.parse(input)
+        return autoCutToBeats(p, args.clipId)
+      }
+      case 'propose_auto_sfx':
+        return autoMatchSfx(p)
+      case 'propose_audio_fx': {
+        const args = tools.propose_audio_fx.parse(input)
+        const clip = clips.find((c) => c.id === args.clipId)
+        if (!clip || (clip.kind !== 'video' && clip.kind !== 'audio')) throw Error('需要音视频片段')
+        return assistantPatch(p, '调整专业音频效果', [replace({ ...clip, audioFx: { ...clip.audioFx, ...args.audioFx } })])
+      }
+      case 'propose_hsl_curves': {
+        const args = tools.propose_hsl_curves.parse(input)
+        const clip = clips.find((c) => c.id === args.clipId)
+        if (!clip || clip.kind === 'audio') throw Error('需要画面片段')
+        const base = clip.filter ?? { preset: 'none' as const, brightness: 0, contrast: 1, saturation: 1, temperature: 0, vignette: 0 }
+        return assistantPatch(p, '调整 HSL 与 RGB 曲线', [
+          replace({ ...clip, filter: { ...base, ...(args.hsl ? { hsl: args.hsl } : {}), ...(args.curves ? { curves: args.curves } : {}) } }),
+        ])
+      }
+      case 'propose_adjustment_layer': {
+        const args = tools.propose_adjustment_layer.parse(input)
+        const ops = addAdjustmentLayer(p, args.at, args.durationTicks ?? 5 * SECOND)
+        const last = ops.at(-1)
+        if (args.preset && last?.type === 'insert' && last.clip.kind === 'shape') {
+          const cat = filterCatalog[args.preset]
+          last.clip.filter = { preset: args.preset, ...cat }
+        }
+        return assistantPatch(p, '添加全局调节图层', ops)
+      }
+      case 'propose_mask': {
+        const args = tools.propose_mask.parse(input)
+        const clip = clips.find((c) => c.id === args.clipId)
+        if (!clip || clip.kind === 'audio') throw Error('需要画面片段')
+        return assistantPatch(p, '设置画面蒙版', [
+          replace({ ...clip, mask: args.mask, ...(args.localGrade !== undefined ? { localGrade: args.localGrade } : {}) }),
+        ])
+      }
+      case 'propose_multi_duration_versions': {
+        const args = tools.propose_multi_duration_versions.parse(input)
+        return generateCutdownVersions(p, args.durations)
+      }
+      case 'propose_insert_broll': {
+        const args = tools.propose_insert_broll.parse(input)
+        return proposeInsertBroll(p, args.brollAssetId)
+      }
+      case 'propose_best_take_rough_cut': {
+        const args = tools.propose_best_take_rough_cut.parse(input)
+        const tr = args.assetId
+          ? p.transcripts.find((t) => t.assetId === args.assetId)
+          : p.transcripts[0]
+        if (!tr) throw Error('请先为口播视频生成逐字稿')
+        return autoSelectBestTakes(p, tr).proposal
+      }
+      case 'propose_slip_roll': {
+        const args = tools.propose_slip_roll.parse(input)
+        const clip = clips.find((c) => c.id === args.clipId)
+        if (!clip) throw Error('片段不存在')
+        if (args.mode === 'slip') return assistantPatch(p, '滑移编辑', slipEdit(p, clip, args.deltaTicks))
+        const right = clips.find((c) => c.id === args.rightClipId)
+        if (!right) throw Error('滚动编辑需要指定相邻右侧片段 ID')
+        return assistantPatch(p, '滚动编辑', rollEdit(p, clip, right, args.deltaTicks))
       }
       default:
         throw Error('未知工具')
@@ -637,10 +788,33 @@ export class Mcp {
           res.writeHead(202).end()
           return
         } else if (message.method === 'ping') result = {}
-        else if (message.method === 'tools/list') result = { tools: this.toolSpecs() }
-        else if (message.method === 'tools/call') {
+        else if (message.method === 'tools/list') {
+          const prefs = this.privacy?.()
+          const filtered = this.toolSpecs().filter((spec) => {
+            if (prefs && !prefs.shareTranscript && spec.name === 'read_transcript') return false
+            if (prefs && !prefs.shareSkill && ['get_skill_recipe', 'load_skill_evidences', 'search_sfx_semantic', 'learn_reference_segment', 'annotate_evidence_technique', 'update_skill_guide'].includes(spec.name)) return false
+            return true
+          })
+          result = { tools: filtered }
+        } else if (message.method === 'tools/call') {
           const { name, arguments: args } = message.params
-          const value = await this.call(name, args)
+          const prefs = this.privacy?.()
+          if (prefs && !prefs.shareTranscript && name === 'read_transcript') {
+            throw Error('已在 AI 隐私设置中关闭逐字稿共享，MCP 禁止访问逐字稿')
+          }
+          if (prefs && !prefs.shareSkill && ['get_skill_recipe', 'load_skill_evidences', 'search_sfx_semantic', 'learn_reference_segment', 'annotate_evidence_technique', 'update_skill_guide'].includes(name)) {
+            throw Error('已在 AI 隐私设置中关闭风格资料共享，MCP 禁止访问风格配方或凭证')
+          }
+          let value: unknown = await this.call(name, args)
+          if (prefs && !prefs.shareTranscript && name === 'get_project_summary' && value && typeof value === 'object' && 'clips' in value) {
+            const summaryObj = value as { clips: Record<string, unknown>[] }
+            value = {
+              ...summaryObj,
+              clips: summaryObj.clips.map((c) =>
+                c.kind === 'text' && c.caption ? { ...c, text: '[已隐藏逐字稿]' } : c,
+              ),
+            }
+          }
           if (name.startsWith('propose_')) this.publish(value as PatchProposal)
           result = { content: [{ type: 'text', text: JSON.stringify(value) }] }
         } else throw Error('未知方法')

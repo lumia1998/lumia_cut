@@ -1,4 +1,8 @@
 import { z } from 'zod'
+import { speedCurve, averageSpeed } from './warp'
+export * from './warp'
+import { transitionType, filterPreset, projectFont, soundId, styleDecision, styleTuning, type StyleTuning } from './style'
+export * from './style'
 import { frame, projectRate, rate, SECOND, ticks } from './time'
 export * from './time'
 import { studioCommand, type StudioCommand, type StudioEvent } from './studio'
@@ -66,6 +70,15 @@ export const asset = z.strictObject({
   proxyPath: path.optional(),
   thumbnail: path.optional(),
   waveform: z.array(z.number().min(0).max(1)).max(2048).optional(),
+  compoundSceneId: id.optional(),
+  origin: z.strictObject({
+    provider: z.string().max(80),
+    author: z.string().max(512).optional(),
+    license: z.string().max(512),
+    url: z.string().max(2048).optional(),
+    model: z.string().max(512).optional(),
+    redistribution: z.enum(['allowed', 'private', 'review']),
+  }).optional(),
 })
 export type MediaAsset = z.infer<typeof asset>
 
@@ -177,6 +190,7 @@ export const assistantSettings = z.strictObject({
   routeProtocols: z.record(z.string(), apiProtocol).optional(),
   shareTranscript: z.boolean(),
   shareSkill: z.boolean().optional(),
+  shareFrames: z.boolean().optional(),
   mcp: z.boolean(),
   hotkey: z.enum(['F8', 'F9', 'F10']),
   maxSeconds: z.int().min(3).max(60),
@@ -246,25 +260,16 @@ export const transform = z.strictObject({
 export const initialTransform = { x: 0, y: 0, scale: 1, rotation: 0, opacity: 1, volume: 1 }
 export const palette = z.enum(['white', 'blue', 'amber', 'green', 'red', 'violet', 'black'])
 export const hexColor = z.string().regex(/^#[0-9a-fA-F]{6}([0-9a-fA-F]{2})?$/)
-export const easing = z.enum(['linear', 'ease-in', 'ease-out', 'ease-in-out', 'hold'])
+export const easing = z.enum(['linear', 'ease-in', 'ease-out', 'ease-in-out', 'hold', 'bezier'])
 export const pose = transform.omit({ volume: true })
-export const keyframe = z.strictObject({ at: ticks, pose, easing })
+const unit = z.number().min(0).max(1)
+export const keyframe = z.strictObject({ at: ticks, pose, easing, handles: z.tuple([unit, unit]).optional() })
 export const keyframes = z
   .array(keyframe)
   .max(128)
   .refine((a) => a.every((key, i) => !i || key.at > a[i - 1].at), '关键帧必须按时间递增')
 export type Keyframe = z.infer<typeof keyframe>
 
-export const transitionType = z.enum([
-  'crossfade',
-  'fade-black',
-  'fade-white',
-  'wipe-left',
-  'wipe-right',
-  'slide-left',
-  'zoom',
-  'glitch',
-])
 export type TransitionType = z.infer<typeof transitionType>
 export const transitionCatalog: Record<TransitionType, { label: string; defaultDuration: number }> = {
   crossfade: { label: '叠化', defaultDuration: Math.round(0.4 * SECOND) },
@@ -282,7 +287,6 @@ export const clipTransition = z.strictObject({
 })
 export type ClipTransition = z.infer<typeof clipTransition>
 
-export const filterPreset = z.enum(['none', 'cinematic', 'vivid', 'warm', 'cool', 'bw', 'vintage', 'cyber'])
 export type FilterPreset = z.infer<typeof filterPreset>
 export const filterCatalog: Record<
   FilterPreset,
@@ -297,7 +301,17 @@ export const filterCatalog: Record<
   vintage: { label: '复古胶片', brightness: 0.02, contrast: 0.94, saturation: 0.78, temperature: 0.18, vignette: 0.35 },
   cyber: { label: '赛博霓虹', brightness: -0.03, contrast: 1.22, saturation: 1.4, temperature: -0.14, vignette: 0.28 },
 }
+const colorCurve = z.tuple([unit, unit, unit, unit, unit])
+export const colorGrade = z.strictObject({
+  channel: z.enum(['all', 'red', 'yellow', 'green', 'cyan', 'blue', 'magenta']),
+  hue: z.number().min(-180).max(180),
+  saturation: z.number().min(-1).max(1),
+  lightness: z.number().min(-1).max(1),
+})
+export type ColorGrade = z.infer<typeof colorGrade>
 export const clipFilter = z.strictObject({
+  hsl: z.array(colorGrade).max(7).optional(),
+  curves: z.partialRecord(z.enum(['master', 'red', 'green', 'blue']), colorCurve).optional(),
   preset: filterPreset.default('none'),
   brightness: z.number().min(-0.5).max(0.5).default(0),
   contrast: z.number().min(0.2).max(2.5).default(1),
@@ -314,6 +328,11 @@ export const clipFilter = z.strictObject({
   lutName: z.string().max(120).optional(),
 })
 export type ClipFilter = z.infer<typeof clipFilter>
+export function presetFilter(preset: FilterPreset): ClipFilter | undefined {
+  if (preset === 'none') return undefined
+  const { brightness, contrast, saturation, temperature, vignette } = filterCatalog[preset]
+  return { preset, brightness, contrast, saturation, temperature, vignette }
+}
 
 export const clipCrop = z
   .strictObject({
@@ -355,6 +374,9 @@ export const channelFill = z.enum(['stereo', 'left', 'right', 'mono'])
 export type ChannelFill = z.infer<typeof channelFill>
 
 export const clipAudioFx = z.strictObject({
+  eq: z.tuple([z.number(), z.number(), z.number()]).refine((bands) => bands.every((gain) => Math.abs(gain) <= 18)).optional(),
+  compression: z.number().min(1).max(16).optional(),
+  limiter: z.number().min(-18).max(0).optional(),
   denoise: z.boolean().optional(),
   denoiseStrength: z.number().min(0.1).max(1).optional(),
   loudnorm: z.boolean().optional(),
@@ -380,19 +402,30 @@ export const clipEnhance = z.strictObject({
 export type ClipEnhance = z.infer<typeof clipEnhance>
 
 export const canvasBg = z.strictObject({
-  mode: z.enum(['black', 'color', 'blur']),
+  mode: z.enum(['black', 'color', 'blur', 'extend']),
   color: hexColor.optional(),
   blur: z.number().min(5).max(60).optional(),
 })
 export type CanvasBg = z.infer<typeof canvasBg>
 
-export const maskShape = z.enum(['none', 'circle', 'rect', 'rounded', 'linear'])
+export const maskShape = z.enum(['none', 'circle', 'rect', 'rounded', 'linear', 'diamond', 'mirror', 'pen'])
+const maskKey = z.strictObject({
+  at: ticks, centerX: unit, centerY: unit, angle: z.number().min(-180).max(180),
+  radius: z.number().min(0.05).max(1), feather: z.number().min(0).max(0.5), aspect: z.number().min(0.1).max(3),
+})
+export type MaskKey = z.infer<typeof maskKey>
 export type MaskShape = z.infer<typeof maskShape>
 export const clipMask = z.strictObject({
+  points: z.array(z.tuple([unit, unit])).min(3).max(64).optional(),
+  keys: z.array(maskKey).max(64).refine((keys) => keys.every((key, index) => !index || key.at > keys[index - 1].at)).optional(),
   shape: maskShape,
   radius: z.number().min(0.05).max(1).default(0.85),
   feather: z.number().min(0).max(0.5).default(0.05),
   invert: z.boolean().optional(),
+  centerX: z.number().min(0).max(1).optional(),
+  centerY: z.number().min(0).max(1).optional(),
+  angle: z.number().min(-180).max(180).optional(),
+  aspect: z.number().min(0.1).max(3).optional(),
 })
 export type ClipMask = z.infer<typeof clipMask>
 
@@ -441,6 +474,7 @@ export const selectionRegion = z.strictObject({
 export type SelectionRegion = z.infer<typeof selectionRegion>
 
 const base = z.strictObject({
+  linkId: id.optional(),
   id,
   trackId: id,
   start: ticks,
@@ -451,6 +485,7 @@ const base = z.strictObject({
   keyframes: keyframes.optional(),
 })
 const visualExtra = {
+  localGrade: z.boolean().optional(),
   transitionIn: clipTransition.optional(),
   transitionOut: clipTransition.optional(),
   filter: clipFilter.optional(),
@@ -463,6 +498,9 @@ const visualExtra = {
   enhance: clipEnhance.optional(),
 }
 const playbackExtra = {
+  speedCurve: speedCurve.optional(),
+  volumeKeys: z.array(z.strictObject({ at: ticks, value: z.number().min(0).max(2) })).max(512)
+    .refine((keys) => keys.every((key, index) => !index || key.at > keys[index - 1].at)).optional(),
   speed: z.number().min(0.1).max(8).optional(),
   reversed: z.boolean().optional(),
   audioFade: audioFade.optional(),
@@ -492,7 +530,7 @@ export const clip = z.discriminatedUnion('kind', [
     karaoke: clipKaraoke.optional(),
     version: z.literal(1),
     text: z.string().max(500),
-    fontFamily: z.string().trim().min(1).max(120).optional(),
+    fontFamily: projectFont.optional(),
     fontSize: z.int().min(12).max(240),
     bold: z.boolean(),
     color: palette,
@@ -509,6 +547,7 @@ export const clip = z.discriminatedUnion('kind', [
   }),
   base.extend({
     kind: z.literal('shape'),
+    adjustment: z.boolean().optional(),
     version: z.literal(1),
     shape: z.enum(['rectangle', 'ellipse']),
     color: palette,
@@ -523,6 +562,9 @@ export function trackKind(kind: Kind) {
   return kind === 'image' ? 'video' : kind
 }
 export const track = z.strictObject({
+  gain: z.number().min(0).max(2).optional(),
+  pan: z.number().min(-1).max(1).optional(),
+  solo: z.boolean().optional(),
   id,
   kind,
   hidden: z.boolean(),
@@ -649,9 +691,10 @@ function validateProject(p: Project, ctx: z.RefinementCtx) {
         if (c.kind === 'audio' && c.keyframes?.length) fail('音轨无法使用画面关键帧')
         if (c.kind === 'text' && c.effect && c.out > 7200000) fail('单个动效最长 60 秒')
         if (lane.id !== c.trackId || lane.kind !== trackKind(c.kind)) fail('片段与轨道不匹配')
-        const spd = 'speed' in c && c.speed ? c.speed : 1
+        const ramp = 'speedCurve' in c ? c.speedCurve : undefined
+        const spd = ramp ? averageSpeed(ramp) : 'speed' in c && c.speed ? c.speed : 1
         const expectedSpan = spd === 1 ? c.out - c.in : Math.round((c.out - c.in) / spd)
-        const tolerance = spd === 1 ? 0 : frame(p.fps)
+        const tolerance = ramp ? frame(p.fps) + 12 : spd === 1 ? 0 : frame(p.fps)
         if (
           c.start < end ||
           c.end - c.start < frame(p.fps) ||
@@ -707,6 +750,7 @@ export function migrateProject(value: unknown): Project {
 }
 
 export const operation = z.discriminatedUnion('type', [
+  z.strictObject({ type: z.literal('builtinSound'), soundId, at: ticks, gainDb: z.number().min(-48).max(0) }),
   z.strictObject({
     type: z.literal('generateSticker'),
     prompt: z.string().trim().min(1).max(2000),
@@ -721,8 +765,10 @@ export const operation = z.discriminatedUnion('type', [
   z.strictObject({ type: z.literal('remove'), id }),
   z.strictObject({ type: z.literal('addAsset'), asset }),
   z.strictObject({ type: z.literal('removeAsset'), id }),
+  z.strictObject({ type: z.literal('relink'), id, asset }),
   z.strictObject({ type: z.literal('transcript'), record: transcript }),
   z.strictObject({ type: z.literal('addTrack'), track, index: z.int().nonnegative().optional() }),
+  z.strictObject({ type: z.literal('mix'), id, gain: z.number().min(0).max(2), pan: z.number().min(-1).max(1), solo: z.boolean() }),
   z.strictObject({
     type: z.literal('track'),
     id,
@@ -738,6 +784,8 @@ export const operation = z.discriminatedUnion('type', [
   z.strictObject({ type: z.literal('renameScene'), id, name: title }),
   z.strictObject({ type: z.literal('deleteScene'), id }),
   z.strictObject({ type: z.literal('importScene'), scene }),
+  z.strictObject({ type: z.literal('addScene'), scene }),
+  z.strictObject({ type: z.literal('refreshCompound'), asset }),
   z.strictObject({ type: z.literal('switchScene'), id }),
 ])
 export type TimelineOperation = z.infer<typeof operation>
@@ -749,6 +797,10 @@ export const proposal = z.strictObject({
   summary: title,
   createdAt: z.iso.datetime(),
   operations: z.array(operation).min(1),
+  atomic: z.boolean().optional(),
+  projectId: id.optional(),
+  citations: z.array(z.string().max(256)).max(500).optional(),
+  decisions: z.array(styleDecision).max(500).optional(),
 })
 export type PatchProposal = z.infer<typeof proposal>
 export const exportOptions = z.strictObject({
@@ -763,6 +815,10 @@ export type ExportOptions = z.infer<typeof exportOptions>
 export const still = z.strictObject({
   id,
   png: z.instanceof(Uint8Array).refine((a) => a.byteLength <= 16_777_216),
+  states: z.array(z.strictObject({
+    at: ticks,
+    png: z.instanceof(Uint8Array).refine((data) => data.byteLength <= 16_777_216),
+  })).max(320).optional(),
 })
 export type Still = z.infer<typeof still>
 export const job = z.strictObject({
@@ -783,6 +839,8 @@ const serviceName = z.enum(['openai', 'anthropic', 'gemini', 'magpie', 'freesoun
 export type ServiceName = z.infer<typeof serviceName>
 
 export const request = {
+  compound: z.tuple([project, z.array(still)]),
+  planStyle: z.tuple([project, id, z.array(id), z.number().min(0.5).max(1.5), styleTuning.optional()]),
   exportTimeline: z.tuple([id, project, exchangeFormat]),
   studio: z.tuple([id, studioCommand]),
   studioFile: z.tuple([id, path, z.enum(['reference', 'cover'])]),
@@ -869,6 +927,7 @@ export const request = {
   save: z.tuple([project, z.boolean()]),
   importMedia: z.tuple([z.array(path).max(100), proxySize]),
   restoreMedia: z.tuple([z.array(id).min(1)]),
+  relink: z.tuple([id, proxySize]),
   exportVideo: z.tuple([project, exportOptions, z.array(still)]),
   cancel: z.tuple([id]),
   closeReady: z.tuple([z.boolean()]),
@@ -876,6 +935,8 @@ export const request = {
 }
 
 export interface Desktop {
+  compound(project: Project, layers: Still[]): Promise<string>
+  planStyle(project: Project, skill: string, selected: string[], strength: number, tuning?: StyleTuning): Promise<PatchProposal>
   exportTimeline(id: string, project: Project, format: ExchangeFormat): Promise<void>
   studio(id: string, command: StudioCommand): Promise<void>
   studioFile(id: string, file: File, kind: 'reference' | 'cover'): Promise<void>
@@ -951,6 +1012,7 @@ export interface Desktop {
   save(p: Project, important: boolean): Promise<void>
   importMedia(files: File[], height: ProxySize): Promise<string | null>
   restoreMedia(ids: string[]): Promise<string>
+  relink(id: string, height: ProxySize): Promise<MediaAsset | null>
   exportVideo(p: Project, settings: ExportOptions, layers: Still[]): Promise<string | null>
   cancel(id: string): Promise<void>
   errors(): Promise<string[]>

@@ -33,15 +33,21 @@ import {
   ZoomOut,
 } from 'lucide-react'
 import {
+  addAdjustmentLayer,
   detectBeatBookmarks,
   drag,
   dropClip,
   insert,
+  linkClips,
   replace,
+  rippleRemove,
+  rollEdit,
   setClipSpeed,
+  slipEdit,
   sourceTick,
   splitClipAtSourceTicks,
   timelineRows,
+  unlinkClips,
   type DropSpot,
 } from '@lumia/editor-core'
 import { clearGuide, dropOnTimeline, gutter, showGuide, spotAt } from './drop'
@@ -69,6 +75,7 @@ import {
   choose,
   commit,
   copyClipAttributes,
+  compound,
   edit,
   pasteClipAttributes,
   scene,
@@ -80,10 +87,26 @@ import {
 } from './state'
 
 const trackIcons = { video: Film, audio: AudioLines, text: Type, image: Image, shape: Shapes }
-function Toolbar({ p, zoom, onFit }: { p: Project; zoom: number; onFit: () => void }) {
+function Toolbar({
+  p,
+  zoom,
+  onFit,
+  showMixer,
+  onToggleMixer,
+}: {
+  p: Project
+  zoom: number
+  onFit: () => void
+  showMixer: boolean
+  onToggleMixer: () => void
+}) {
   const undo = useEditor((s) => s.undo)
   const redo = useEditor((s) => s.redo)
   const disabled = useEditor((s) => !s.selected.length)
+  const selection = useEditor((store) => store.selected)
+  const video = p.tracks.main.clips.concat(p.tracks.overlay.flatMap((lane) => lane.clips))
+    .find((clip) => selection.length === 1 && clip.id === selection[0])
+  const nested = video?.kind === 'video' && p.assets.find((asset) => asset.id === video.assetId)?.compoundSceneId
   const toggle = (key: 'snapping' | 'ripple') =>
     commit('编辑模式', [{ type: 'settings', settings: { ...p.settings, [key]: !p.settings[key] } }])
   return (
@@ -96,9 +119,40 @@ function Toolbar({ p, zoom, onFit }: { p: Project; zoom: number; onFit: () => vo
       <Tool icon={StepForward} label="裁掉右侧" disabled={disabled} onClick={() => edit('right')} />
       <Tool icon={Copy} label="复制 Ctrl+D" disabled={disabled} onClick={() => edit('copy')} />
       <Tool icon={Trash2} label="删除 Delete" disabled={disabled} onClick={() => edit('delete')} />
+      <Tool
+        icon={SquareSplitHorizontal}
+        label="波纹删除（自动前移补空）"
+        disabled={disabled}
+        onClick={() => {
+          const ops = rippleRemove(state().project, state().selected)
+          if (ops.length) commit('波纹删除', ops, [])
+        }}
+      />
+      {selection.length > 1 && <Tool icon={Layers2} label="创建复合片段" onClick={() => void compound()} />}
+      {nested && <Tool icon={Layers2} label="编辑复合片段" onClick={() => scene(nested)} />}
+      {p.assets.some((asset) => asset.compoundSceneId === p.sceneId) && (
+        <>
+          <Tool icon={Layers2} label="更新复合片段" onClick={() => void compound(true)}>更新复合片段</Tool>
+          {p.otherScenes.length > 0 && (
+            <Tool icon={StepBack} label="返回父场景" onClick={() => scene(p.otherScenes[0].id)}>
+              返回父场景
+            </Tool>
+          )}
+        </>
+      )}
       <span className="divider" />
       <Tool icon={Type} label="添加文字" onClick={() => add('text')} />
       <Tool icon={Shapes} label="添加图形" onClick={() => add('shape')} />
+      <Tool
+        icon={Sparkles}
+        label="添加调节图层（全局调色）"
+        onClick={() => {
+          const ops = addAdjustmentLayer(state().project, state().tick)
+          const inserted = ops.at(-1)
+          commit('添加调节图层', ops, inserted?.type === 'insert' ? [inserted.clip.id] : undefined)
+          notify('已添加调节图层，可在右侧属性中统一调色/应用 LUT', 'ok')
+        }}
+      />
       <Tool icon={BookmarkPlus} label="添加书签 M" onClick={() => bookmark()} />
       <div className="grow" />
       <div className="scene">
@@ -133,6 +187,12 @@ function Toolbar({ p, zoom, onFit }: { p: Project; zoom: number; onFit: () => vo
         label="涟漪编辑"
         aria-pressed={p.settings.ripple}
         onClick={() => toggle('ripple')}
+      />
+      <Tool
+        icon={AudioLines}
+        label="多轨音频混音台"
+        aria-pressed={showMixer}
+        onClick={onToggleMixer}
       />
       <span className="divider" />
       <Tool icon={Maximize2} label="适配全片视野" onClick={onFit} />
@@ -272,6 +332,11 @@ function beginDrag(event: PointerEvent<HTMLButtonElement>, item: Clip, lane: Tra
   set({ playing: false })
   if (lane.locked || !ids.includes(item.id)) return
   const edge = ((event.target as HTMLElement).dataset.edge ?? 'move') as 'start' | 'end' | 'move'
+  const isSlip = edge === 'move' && event.altKey && (item.kind === 'video' || item.kind === 'audio')
+  const adjacentForRoll =
+    edge !== 'move' && event.shiftKey
+      ? lane.clips.find((c) => (edge === 'end' ? c.start === item.end : c.end === item.start))
+      : undefined
   const origin = event.clientX
   const content = event.currentTarget.closest<HTMLElement>('.track-inner')!
   const source = event.currentTarget
@@ -279,6 +344,7 @@ function beginDrag(event: PointerEvent<HTMLButtonElement>, item: Clip, lane: Tra
     [...document.querySelectorAll<HTMLElement>('[data-clip]')].map((el) => [el.dataset.clip, el]),
   )
   let changes: Clip[] = []
+  let slipDelta = 0
   let spot: DropSpot | undefined
   let invalid = false
   const reset = () => {
@@ -291,8 +357,32 @@ function beginDrag(event: PointerEvent<HTMLButtonElement>, item: Clip, lane: Tra
     }
   }
   const move = (e: globalThis.PointerEvent) => {
-    if (!changes.length && Math.hypot(e.clientX - origin, e.clientY - event.clientY) < 3) return
+    if (!changes.length && !slipDelta && Math.hypot(e.clientX - origin, e.clientY - event.clientY) < 3) return
     const delta = ((e.clientX - origin) / zoom) * SECOND
+    if (isSlip) {
+      slipDelta = delta
+      source.style.opacity = '0.75'
+      return
+    }
+    if (adjacentForRoll) {
+      const left = edge === 'end' ? item : adjacentForRoll
+      const right = edge === 'end' ? adjacentForRoll : item
+      try {
+        const ops = rollEdit(p, left, right, delta)
+        changes = ops.flatMap((op) => (op.type === 'replace' ? [op.clip] : []))
+      } catch {
+        changes = []
+      }
+      for (const c of changes) {
+        const el = targets.get(c.id)
+        if (!el) continue
+        el.style.pointerEvents = 'none'
+        const dx = (c.start / SECOND) * zoom - parseFloat(el.style.left)
+        el.style.translate = dx + 'px'
+        el.style.setProperty('--proposed', ((c.end - c.start) / SECOND) * zoom + 'px')
+      }
+      return
+    }
     changes = drag(p, ids, item, edge, delta, (7 / zoom) * SECOND, tick)
     if (edge === 'move' && changes.length === 1) {
       const box = content.parentElement!.getBoundingClientRect()
@@ -324,6 +414,18 @@ function beginDrag(event: PointerEvent<HTMLButtonElement>, item: Clip, lane: Tra
     window.removeEventListener('pointercancel', finish)
     reset()
     if (invalid || e.type === 'pointercancel') return
+    if (isSlip && slipDelta) {
+      try {
+        const ops = slipEdit(p, item, slipDelta)
+        if (ops.length) {
+          commit('滑移编辑', ops)
+          notify('滑移编辑已更新素材入出点（总时长不变）', 'ok')
+        }
+      } catch (err) {
+        notify(err)
+      }
+      return
+    }
     if (changes.length && p.revision !== state().project.revision) return notify('工程已更新，请重新拖动')
     if (spot && changes.length === 1) {
       try {
@@ -331,7 +433,7 @@ function beginDrag(event: PointerEvent<HTMLButtonElement>, item: Clip, lane: Tra
       } catch (error) {
         notify(error)
       }
-    } else if (changes.length) commit(edge === 'move' ? '移动' : '裁剪', changes.map(replace))
+    } else if (changes.length) commit(adjacentForRoll ? '滚动编辑' : edge === 'move' ? '移动' : '裁剪', changes.map(replace))
     else if (!multi) {
       choose([item.id])
       if (tick < item.start || tick >= item.end) seek(item.start)
@@ -362,9 +464,16 @@ function Segment({
     }
   }, [active, item.id, item.trackId])
   const asset = 'assetId' in item ? p.assets.find((a) => a.id === item.assetId) : undefined
-  const name = asset?.name ?? (item.kind === 'text' ? item.text : titles[item.kind])
+  const name =
+    item.kind === 'shape' && item.adjustment
+      ? '调节图层'
+      : asset?.name ?? (item.kind === 'text' ? item.text : titles[item.kind])
   const clipWidth = ((item.end - item.start) / SECOND) * zoom
   const badges: { text: string; kind: 'speed' | 'fx' | 'filter' | 'blend' }[] = []
+  if (asset?.compoundSceneId) badges.push({ text: '复合', kind: 'fx' })
+  if (item.linkId) badges.push({ text: '联动', kind: 'blend' })
+  if (item.kind === 'shape' && item.adjustment) badges.push({ text: '调节', kind: 'filter' })
+  if ('speedCurve' in item && item.speedCurve) badges.push({ text: '曲线', kind: 'speed' })
   if ('speed' in item && item.speed && Math.abs(item.speed - 1) > 0.01) {
     badges.push({ text: `${Number(item.speed.toFixed(2))}x`, kind: 'speed' })
   }
@@ -516,6 +625,7 @@ export function Timeline() {
   const scroll = useRef<HTMLDivElement>(null)
   const menuRef = useRef<HTMLDivElement>(null)
   const [menu, setMenu] = useState<ContextState>(null)
+  const [showMixer, setShowMixer] = useState(false)
   const [bounds, measure] = useState({ left: 0, width: 1500 })
   const dragging = useEditor((s) => s.draggingAsset)
   useLayoutEffect(() => {
@@ -605,7 +715,76 @@ export function Timeline() {
       : undefined
   return (
     <section className="panel timeline" aria-label="时间线">
-      <Toolbar p={p} zoom={zoom} onFit={fitAll} />
+      <Toolbar p={p} zoom={zoom} onFit={fitAll} showMixer={showMixer} onToggleMixer={() => setShowMixer((v) => !v)} />
+      {showMixer && (
+        <div
+          className="flex items-center gap-3 px-3 py-2 overflow-x-auto border-b border-[var(--slate-5)] bg-[var(--base)] text-xs"
+          role="region"
+          aria-label="多轨音频混音台"
+        >
+          {rows
+            .filter(({ lane }) => lane.kind === 'video' || lane.kind === 'audio')
+            .map(({ lane, number }) => {
+              const gain = lane.gain ?? 1
+              const pan = lane.pan ?? 0
+              const solo = !!lane.solo
+              const label = (lane.kind === 'video' ? '画面 ' : '音频 ') + number
+              return (
+                <div
+                  key={lane.id}
+                  className="flex items-center gap-2 px-2 py-1 rounded border border-[var(--slate-5)] bg-[var(--slate-2)] shrink-0"
+                >
+                  <strong>{label}</strong>
+                  <label className="flex items-center gap-1">
+                    增益
+                    <input
+                      type="range"
+                      aria-label={label + '增益'}
+                      min={0}
+                      max={200}
+                      style={{ width: 68 }}
+                      value={Math.round(gain * 100)}
+                      onChange={(e) =>
+                        commit('调整音轨增益', [{ type: 'mix', id: lane.id, gain: +e.target.value / 100, pan, solo }])
+                      }
+                    />
+                    <span>{Math.round(gain * 100)}%</span>
+                  </label>
+                  <label className="flex items-center gap-1">
+                    声相
+                    <input
+                      type="range"
+                      aria-label={label + '声相'}
+                      min={-100}
+                      max={100}
+                      style={{ width: 54 }}
+                      value={Math.round(pan * 100)}
+                      onChange={(e) =>
+                        commit('调整音轨声相', [{ type: 'mix', id: lane.id, gain, pan: +e.target.value / 100, solo }])
+                      }
+                    />
+                  </label>
+                  <button
+                    type="button"
+                    className="ai-chip"
+                    aria-pressed={lane.muted}
+                    onClick={() => commit('音轨静音', [{ type: 'track', id: lane.id, field: 'muted', value: !lane.muted }])}
+                  >
+                    M
+                  </button>
+                  <button
+                    type="button"
+                    className="ai-chip"
+                    aria-pressed={solo}
+                    onClick={() => commit('音轨独奏', [{ type: 'mix', id: lane.id, gain, pan, solo: !solo }])}
+                  >
+                    S
+                  </button>
+                </div>
+              )
+            })}
+        </div>
+      )}
       <div
         className="track-scroll"
         ref={scroll}
@@ -846,7 +1025,48 @@ export function Timeline() {
                 <Music2 size={14} /> 分离音频到音轨
               </button>
             )}
+            {state().selected.length >= 2 && (
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  try {
+                    commit('关联多轨片段', linkClips(state().project, state().selected))
+                    notify('已建立多轨磁吸联动，拖动任一片段将同步移动', 'ok')
+                  } catch (err) {
+                    notify(err)
+                  }
+                  closeMenu()
+                }}
+              >
+                <Magnet size={14} /> 关联选中片段（联动）
+              </button>
+            )}
+            {menu.clip.linkId && (
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  commit('解除多轨联动', unlinkClips(state().project, [menu.clip.id]))
+                  notify('已解除片段联动', 'ok')
+                  closeMenu()
+                }}
+              >
+                <Magnet size={14} /> 解除片段联动
+              </button>
+            )}
             <hr />
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                const ops = rippleRemove(state().project, state().selected.length ? state().selected : [menu.clip.id])
+                if (ops.length) commit('波纹删除', ops, [])
+                closeMenu()
+              }}
+            >
+              <SquareSplitHorizontal size={14} /> 波纹删除（自动补空）
+            </button>
             <button type="button" role="menuitem" className="danger" onClick={() => { edit('delete'); closeMenu() }}>
               <Trash2 size={14} /> 删除片段 <kbd>Del</kbd>
             </button>

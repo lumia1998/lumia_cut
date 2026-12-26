@@ -275,6 +275,11 @@ export function EffectTools() {
             <Layers3 />
             AI 绘制透明特效/贴纸
           </Button>
+          <p className="text-[11px] text-[var(--muted)] leading-snug">
+            条款与计费提示：当前供应商 <strong>{service === 'magpie' ? 'Magpie 网关' : service === 'gemini' ? 'Google Gemini' : 'OpenAI'}</strong>
+            {status?.settings.imageEndpoint || status?.settings.endpoint ? ` (${status?.settings.imageEndpoint || status?.settings.endpoint})` : ''}；
+            仅上传上述文字提示词（不上传本地视频/音频），费用由所选账户承担，生成素材商用需遵守该供应商条款。
+          </p>
         </div>
       )}
     </>

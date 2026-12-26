@@ -3,6 +3,8 @@ import { Film, LoaderCircle, Mic, Sparkles, Volume2, Wand2 } from 'lucide-react'
 import {
   SECOND,
   filterCatalog,
+  presetFilter,
+  frame,
   initialTransform,
   snapFrame,
   transitionCatalog,
@@ -140,7 +142,10 @@ export function ScriptToVideoModal() {
     setBusy(true)
     setStage('正在规划分镜脚本与转场节奏…')
     try {
-      const styleHint = activeSkill ? `当前挂载风格：${activeSkill.name}` : undefined
+      const styleHint = activeSkill ? JSON.stringify({
+        name: activeSkill.name, defaults: activeSkill.defaults,
+        actions: activeSkill.profile?.rules.filter((rule) => rule.enabled).map((rule) => rule.action),
+      }).slice(0, 1900) : undefined
       const res = await window.lumia.generateStoryboard(script.trim(), styleHint)
       setScenes(res.scenes)
     } catch (error) {
@@ -179,6 +184,8 @@ export function ScriptToVideoModal() {
               p.settings.proxy,
             )
             durTicks = Math.max(snapFrame(1.5 * SECOND, fps), snapFrame(audioAsset.durationTicks + Math.round(0.25 * SECOND), fps))
+            const voiceTicks = Math.floor(audioAsset.durationTicks / frame(fps)) * frame(fps)
+            if (!voiceTicks) throw Error('配音时长短于一帧')
             ops.push({ type: 'addAsset', asset: audioAsset })
             ops.push({
               type: 'insert',
@@ -188,14 +195,14 @@ export function ScriptToVideoModal() {
                 assetId: audioAsset.id,
                 trackId: audioLane.id,
                 start: cursor,
-                end: cursor + snapFrame(audioAsset.durationTicks, fps),
+                end: cursor + voiceTicks,
                 in: 0,
-                out: snapFrame(audioAsset.durationTicks, fps),
+                out: voiceTicks,
                 transform: { ...initialTransform },
               },
             })
-          } catch {
-            // If TTS fails for one scene, keep planned duration and continue assembling
+          } catch (error) {
+            throw Error('第 ' + (i + 1) + ' 镜配音失败，' + String(error))
           }
         }
 
@@ -203,11 +210,13 @@ export function ScriptToVideoModal() {
           i > 0 && sc.transition
             ? { type: sc.transition, durationTicks: transitionCatalog[sc.transition].defaultDuration }
             : undefined
-        const fl = sc.filter && sc.filter !== 'none' ? { preset: sc.filter, ...filterCatalog[sc.filter] } : undefined
+        const fl = sc.filter ? presetFilter(sc.filter) : undefined
 
         // Place matching visual asset on main track, or a stylized graphic backdrop if no media imported yet
         if (visualAssets.length > 0) {
-          const media = visualAssets[i % visualAssets.length]
+          const media = visualAssets.find((asset, position) => position >= i % visualAssets.length &&
+            (asset.kind === 'image' || asset.durationTicks >= durTicks)) ??
+            visualAssets.find((asset) => asset.kind === 'image' || asset.durationTicks >= durTicks) ?? visualAssets[i % visualAssets.length]
           const srcSpan = media.kind === 'video' ? Math.min(durTicks, media.durationTicks) : durTicks
           ops.push({
             type: 'insert',
@@ -225,7 +234,17 @@ export function ScriptToVideoModal() {
               ...(fl ? { filter: fl } : {}),
             },
           })
-          durTicks = srcSpan
+          let remaining = durTicks - srcSpan
+          while (remaining >= frame(fps)) {
+            const span = Math.min(remaining, srcSpan)
+            if (span < frame(fps)) throw Error('素材时长过短')
+            const start = cursor + durTicks - remaining
+            ops.push({ type: 'insert', clip: {
+              id: uid(), kind: 'video', assetId: media.id, trackId: p.tracks.main.id,
+              start, end: start + span, in: 0, out: span, transform: { ...initialTransform }, filter: fl,
+            } })
+            remaining -= span
+          }
         } else {
           const paletteList = ['blue', 'violet', 'amber', 'green'] as const
           ops.push({
@@ -287,6 +306,7 @@ export function ScriptToVideoModal() {
         cursor += durTicks
       }
 
+      if (state().project !== p) throw Error('工程已变化，请重新编排')
       if (commit('AI 文案一键成片', ops)) {
         notify(`已生成 ${scenes.length} 个分镜、配音与同步字幕到时间线`, 'ok')
         set({ modal: null })
@@ -338,9 +358,9 @@ export function ScriptToVideoModal() {
             {scenes.map((sc, i) => (
               <div key={i} className="p-2 rounded-md border border-[var(--slate-6)] bg-[var(--base)] flex flex-col gap-1">
                 <div className="flex items-center justify-between text-xs text-[var(--muted)]">
-                  <span>第 {i + 1} 镜 · {sc.durationSeconds}s</span>
+                  <span>第 {i + 1} 镜 / {sc.durationSeconds}s</span>
                   <span>
-                    转场: {sc.transition ? transitionCatalog[sc.transition].label : '无'} · 滤镜:{' '}
+                    转场: {sc.transition ? transitionCatalog[sc.transition].label : '无'} / 滤镜:{' '}
                     {sc.filter ? filterCatalog[sc.filter].label : '原色'}
                   </span>
                 </div>

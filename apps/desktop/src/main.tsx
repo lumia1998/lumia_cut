@@ -133,7 +133,7 @@ function App() {
         : 'Magpie 未连'
       : aiProvider === 'local'
         ? magpieReady
-          ? '本地 AI · Magpie 可用'
+          ? '本地 AI / Magpie 可用'
           : '本地 AI'
         : `${aiProvider.toUpperCase()}`
   const mainStyle: CSSProperties = {
