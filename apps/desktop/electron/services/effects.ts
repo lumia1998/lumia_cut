@@ -6,6 +6,8 @@ import {
   SECOND,
   fxCatalog,
   effect,
+  outputDimensions,
+  type CanvasSize,
   type Clip,
   type ExportOptions,
   type Project,
@@ -14,7 +16,12 @@ import {
 import type { MediaTools } from './tools'
 import type { Progress } from './media'
 
-export function composition(clip: Extract<Clip, { kind: 'text' }>, preview: boolean, bitmap: string) {
+export function composition(
+  clip: Extract<Clip, { kind: 'text' }>,
+  preview: boolean,
+  bitmap: string,
+  size: { width: number; height: number } = { width: 1920, height: 1080 },
+) {
   if (preview ? !/^data:image\/png;base64,[A-Za-z0-9+/]+=*$/.test(bitmap) : bitmap !== 'layer.png')
     throw Error('无效的动效图层来源')
   if (!clip.effect || clip.out > SECOND * 60) throw Error('单个动效最长 60 秒')
@@ -23,21 +30,30 @@ export function composition(clip: Extract<Clip, { kind: 'text' }>, preview: bool
   const enter = Math.min((spec.enter ?? fxCatalog[spec.template].duration) / SECOND, duration * 0.75)
   const exit = Math.min((spec.exit ?? 21600) / SECOND, duration - enter)
   const strength = spec.strength ?? 1
+  const scale = Math.min(size.width, size.height) / 1080
   const anim = {
     pop: { scale: Math.max(0.1, 1 - 0.65 * strength), ease: 'back.out(1.8)' },
-    slide: { y: 240 * strength, ease: 'power3.out' },
+    slide: { y: Math.round(240 * strength * scale), ease: 'power3.out' },
     pulse: { scale: 1 + 0.4 * strength, rotation: -6 * strength, ease: 'elastic.out(1,0.5)' },
-    rise: { y: 360 * strength, ease: 'bounce.out' },
+    rise: { y: Math.round(360 * strength * scale), ease: 'bounce.out' },
     zoom: { scale: 1 + strength, ease: 'power2.out' },
     spin: { rotation: -180 * strength, scale: 0.15, ease: 'power3.out' },
   }[spec.template]
   if (!anim) throw Error('未知动效')
   const prefix = preview ? 'lumia://fx/' : ''
   return (
-    '<!doctype html><html><head><meta charset="utf-8"><style>html,body{margin:0;background:transparent;overflow:hidden}#fx,img{width:1920px;height:1080px;position:absolute;inset:0}</style><script src="' +
+    '<!doctype html><html><head><meta charset="utf-8"><style>html,body{margin:0;background:transparent;overflow:hidden}#fx,img{width:' +
+    size.width +
+    'px;height:' +
+    size.height +
+    'px;position:absolute;inset:0}</style><script src="' +
     prefix +
     'gsap.min.js"></script></head><body>' +
-    '<div id="fx" data-composition-id="fx" data-width="1920" data-height="1080" data-start="0" data-duration="' +
+    '<div id="fx" data-composition-id="fx" data-width="' +
+    size.width +
+    '" data-height="' +
+    size.height +
+    '" data-start="0" data-duration="' +
     duration +
     '">' +
     '<img id="title" src="' +
@@ -53,6 +69,7 @@ export function composition(clip: Extract<Clip, { kind: 'text' }>, preview: bool
     '</body></html>'
   )
 }
+
 export function effectPaths(base: string, packaged: boolean) {
   const modules = join(base, 'node_modules')
   const cli = join(modules, 'hyperframes/bin/hyperframes.mjs')
@@ -72,6 +89,7 @@ export function effectPaths(base: string, packaged: boolean) {
   }
 }
 export type EffectPaths = ReturnType<typeof effectPaths>
+
 export async function renderEffects(
   tools: MediaTools,
   p: Project,
@@ -87,6 +105,7 @@ export async function renderEffects(
     .flatMap((t) => t.clips)
     .filter((c): c is Extract<Clip, { kind: 'text' }> => c.kind === 'text' && !!c.effect)
   if (effects.length > 40) throw Error('单次最多渲染 40 个动效')
+  const dims: CanvasSize | { width: number; height: number } = outputDimensions(p.canvas, options.resolution)
   for (const [index, c] of effects.entries()) {
     signal.throwIfAborted()
     if (!paths.browser || !existsSync(paths.cli) || !existsSync(paths.gsap) || !existsSync(paths.browser))
@@ -97,7 +116,7 @@ export async function renderEffects(
     await mkdir(dir)
     await copyFile(join(work, c.id + '.png'), join(dir, 'layer.png'))
     await copyFile(paths.gsap, join(dir, 'gsap.min.js'))
-    await writeFile(join(dir, 'index.html'), composition(c, false, 'layer.png'))
+    await writeFile(join(dir, 'index.html'), composition(c, false, 'layer.png', dims))
     signal.throwIfAborted()
     const rate = options.fps.den === 1 ? String(options.fps.num) : options.fps.num + '/' + options.fps.den
     await new Promise<void>((resolve, reject) => {
@@ -170,8 +189,8 @@ export async function renderEffects(
     const video = info.streams.find((s) => s.codec_name === 'prores' && s.pix_fmt?.startsWith('yuva'))
     if (!video) throw Error('动效缺少透明通道')
     if (
-      video.width !== 1920 ||
-      video.height !== 1080 ||
+      video.width !== dims.width ||
+      video.height !== dims.height ||
       !video.nb_frames ||
       Number(video.nb_frames) < Math.floor((c.out * options.fps.num) / (SECOND * options.fps.den))
     )

@@ -83,3 +83,57 @@ def test_index_reads_audio_past_two_minutes_in_bounded_windows(tmp_path):
     assert len(windows) == 13
     assert windows[-1] == (1, 48000)
     assert max(size for _, size in windows) == 480000
+
+
+def test_hf_mirror_env_and_onnx_providers(monkeypatch):
+    from app import inference
+
+    monkeypatch.setenv("LUMIA_HF_MIRROR", "https://hf-mirror.com/")
+    assert models.hf_base_url() == "https://hf-mirror.com"
+    monkeypatch.delenv("LUMIA_HF_MIRROR", raising=False)
+    monkeypatch.delenv("HF_ENDPOINT", raising=False)
+    assert models.hf_base_url() == "https://huggingface.co"
+    providers = inference.onnx_providers()
+    assert "CPUExecutionProvider" in providers
+
+
+def test_exchange_reads_vertical_jianying_draft_and_skips_unsupported_tracks():
+    import json
+    from app import exchange
+
+    draft = {
+        "name": "竖屏草稿",
+        "fps": 30,
+        "canvas_config": {"width": 1080, "height": 1920},
+        "materials": {
+            "videos": [{"id": "v1", "path": "C:/clips/a.mp4"}],
+            "audios": [],
+        },
+        "tracks": [
+            {
+                "type": "video",
+                "attribute": 0,
+                "segments": [
+                    {
+                        "material_id": "v1",
+                        "speed": 1.5,
+                        "reverse": True,
+                        "volume": 0.8,
+                        "target_timerange": {"start": 0, "duration": 2000000},
+                        "source_timerange": {"start": 0, "duration": 3000000},
+                    }
+                ],
+            },
+            {
+                "type": "text",
+                "segments": [{"material_id": "t1"}],
+            },
+        ],
+    }
+    parsed = exchange.read_draft(json.dumps(draft))
+    assert parsed["width"] == 1080
+    assert parsed["height"] == 1920
+    assert len(parsed["tracks"]) == 1
+    assert parsed["tracks"][0]["clips"][0]["speed"] == 1.5
+    assert parsed["tracks"][0]["clips"][0]["reversed"] is True
+    assert any("text" in w for w in parsed["warnings"])

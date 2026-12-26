@@ -2,17 +2,23 @@ import { useEffect, useRef, useState } from 'react'
 import {
   ArrowLeft,
   BookmarkPlus,
+  Bot,
   Check,
   Download,
   FileArchive,
+  FileCode2,
   FileText,
   Film,
   FolderOpen,
   Layers3,
   Link2,
+  ListVideo,
+  Pencil,
   Plus,
   Search,
   Sparkles,
+  Tag,
+  Trash2,
   X,
   Pin,
   Play,
@@ -22,13 +28,17 @@ import {
 } from 'lucide-react'
 import {
   SECOND,
+  techniqueCategory,
   type Evidence,
   type EvidenceIndex,
   type SkillView,
   type StudioCommand,
+  type TechniqueAnnotation,
+  type TechniqueCategory,
 } from '@lumia/core-schema'
 import { Button, Tool } from '../../components/ui'
 import { notify, useEditor } from '../editor/state'
+import { Copilot } from '../editor/Assistant'
 import {
   change,
   failure,
@@ -54,6 +64,16 @@ const audioNames: Record<string, string> = {
   bass: '贝斯',
   other: '其他',
 }
+const categoryLabels: Record<TechniqueCategory, string> = {
+  cut: '剪辑切点',
+  transition: '转场',
+  motion: '运镜/关键帧',
+  text: '花字/字幕',
+  sfx: '音效/卡点',
+  color: '调色/滤镜',
+  pacing: '节奏结构',
+  other: '其他',
+}
 export const soundName = (file: string) => audioNames[file.split('-').at(-1)!.split('.')[0]] ?? '音效'
 const identity = (view: SkillView) => ({ skillId: view.manifest.id, revision: view.manifest.revision })
 
@@ -72,13 +92,57 @@ function SkillList({ back, select }: { back: () => void; select: (c: StudioComma
   const { skills, view, active, task } = useStudio()
   const [name, edit] = useState('')
   const [creating, start] = useState(false)
+  const [renaming, setRenaming] = useState(false)
+  const [newName, setNewName] = useState('')
   return (
     <aside className="panel skill-list">
       <div className="panel-title">
         <h2>我的风格技能</h2>
         <div className="grow" />
+        {view && (
+          <>
+            <Tool
+              label="重命名技能"
+              icon={Pencil}
+              disabled={!!task}
+              onClick={() => {
+                setNewName(view.manifest.name)
+                setRenaming(!renaming)
+              }}
+            />
+            <Tool
+              label="删除技能"
+              icon={Trash2}
+              disabled={!!task}
+              onClick={() => select({ action: 'delete', skillId: view.manifest.id })}
+            />
+          </>
+        )}
         <Tool label="新建风格技能" icon={Plus} onClick={() => start(true)} />
       </div>
+      {renaming && view && (
+        <form
+          onSubmit={(e) => {
+            e.preventDefault()
+            if (newName.trim()) {
+              select({ action: 'rename', ...identity(view), name: newName.trim() })
+              setRenaming(false)
+            }
+          }}
+        >
+          <input
+            aria-label="新技能名称"
+            placeholder="新技能名称"
+            maxLength={80}
+            autoFocus
+            value={newName}
+            onChange={(e) => setNewName(e.target.value)}
+          />
+          <Button className="primary small" disabled={!newName.trim() || !!task}>
+            改名
+          </Button>
+        </form>
+      )}
       {(creating || !skills.length) && (
         <form
           onSubmit={(e) => {
@@ -119,6 +183,10 @@ function SkillList({ back, select }: { back: () => void; select: (c: StudioComma
         ))}
       </div>
       <div className="skill-foot">
+        <Button disabled={!!task} onClick={() => select({ action: 'importRecipe' })}>
+          <FileCode2 size={16} />
+          导入配方 (YAML/JSON)
+        </Button>
         <Button disabled={!!task} onClick={() => select({ action: 'import' })}>
           <FileArchive size={16} />
           导入技能包
@@ -157,6 +225,7 @@ function EvidenceCard({
     if (video.current) void video.current.play().catch(() => {})
   }
   const pause = () => video.current?.pause()
+  const techCount = item.annotations?.length ?? 0
   return (
     <button
       ref={ref}
@@ -169,7 +238,7 @@ function EvidenceCard({
       aria-pressed={chosen}
     >
       <div className="evidence-frame">
-        {visible && (
+        {visible && item.previewClipPath ? (
           <video
             ref={video}
             muted
@@ -182,11 +251,19 @@ function EvidenceCard({
               else e.currentTarget.currentTime = 0.05
             }}
           />
+        ) : (
+          <div className="empty">
+            <FileCode2 size={20} />
+            <span>{techCount ? techCount + ' 条技巧' : '纯配方'}</span>
+          </div>
         )}
         <span>{((item.source.endTicks - item.source.startTicks) / SECOND).toFixed(1)}s</span>
       </div>
       <strong className="truncate">{item.title}</strong>
-      <span className="truncate">{item.tags.join(' / ') || item.note || item.source.platform}</span>
+      <span className="truncate">
+        {item.tags.join(' / ') || item.note || item.source.platform}
+        {techCount > 0 ? ` · ${techCount}技巧` : ''}
+      </span>
     </button>
   )
 }
@@ -205,7 +282,13 @@ function Wall({
   const matched = items.filter(
     (e) =>
       (!tag || e.tags.includes(tag)) &&
-      [e.title, e.note, e.description, ...e.tags]
+      [
+        e.title,
+        e.note,
+        e.description,
+        ...e.tags,
+        ...(e.annotations ?? []).map((a) => a.technique + ' ' + a.note),
+      ]
         .join(' ')
         .toLocaleLowerCase()
         .includes(query.trim().toLocaleLowerCase()),
@@ -253,7 +336,7 @@ function Wall({
           <Search size={14} />
           <input
             aria-label="搜索凭证"
-            placeholder="搜索标题、标签或备注"
+            placeholder="搜索标题、标签、技巧或备注"
             value={query}
             onChange={(e) => search(e.target.value)}
           />
@@ -306,14 +389,21 @@ function Details({
   back: () => void
 }) {
   const draft = useStudio((s) => s.note)
-  const record = view.index.find((e) => e.id === item.id)!
-  const title = draft?.title ?? record.title
-  const tags = draft?.tags ?? record.tags.join('，')
-  const note = draft?.body ?? record.note
+  const record = view.index.find((e) => e.id === item.id)
+  const title = draft?.title ?? record?.title ?? item.title
+  const tags = draft?.tags ?? (record?.tags ?? item.tags).join('，')
+  const note = draft?.body ?? record?.note ?? item.notes.userNote
   const edit = (field: 'title' | 'tags' | 'body', value: string) =>
     change((s) => ({ note: { ...s.note, id: item.id, [field]: value } }))
   const [sound, pick] = useState(item.extractedAssets.sfx[0])
   const task = useStudio((s) => s.task)
+  const playerRef = useRef<HTMLVideoElement>(null)
+  // Manual timepoint technique annotation inputs (parallel to AI learning!)
+  const [techAt, setTechAt] = useState(0)
+  const [techCat, setTechCat] = useState<TechniqueCategory>('transition')
+  const [techName, setTechName] = useState('')
+  const [techNote, setTechNote] = useState('')
+
   const useAsset = async (file: string) => {
     if (await useFile(view.manifest.id, item.id, file)) back()
   }
@@ -326,31 +416,92 @@ function Details({
       failure(error)
     }
   }
-  const analyze = async () => {
+  const analyze = async (mode: 'all' | 'vlm' | 'local') => {
     try {
       await saveDraft()
       const result = await invokeStudio({
         action: 'analysis',
         ...identity(studioState().view!),
         evidenceId: item.id,
+        mode,
       })
       if (result.item) refresh(result.item)
     } catch (error) {
       failure(error)
     }
   }
+  const addManualAnnotation = async () => {
+    if (!techName.trim()) return
+    try {
+      await saveDraft()
+      const nextAnn: TechniqueAnnotation = {
+        id: crypto.randomUUID(),
+        atTicks: Math.max(0, Math.round(techAt * SECOND)),
+        category: techCat,
+        technique: techName.trim(),
+        note: techNote.trim(),
+        source: 'manual',
+      }
+      const nextList = [...(item.annotations ?? []), nextAnn].sort((a, b) => a.atTicks - b.atTicks)
+      const result = await invokeStudio({
+        action: 'annotate',
+        ...identity(studioState().view!),
+        evidenceId: item.id,
+        annotations: nextList,
+      })
+      if (result.item) refresh(result.item)
+      setTechName('')
+      setTechNote('')
+    } catch (error) {
+      failure(error)
+    }
+  }
+  const removeAnnotation = async (annId: string) => {
+    try {
+      await saveDraft()
+      const nextList = (item.annotations ?? []).filter((a) => a.id !== annId)
+      const result = await invokeStudio({
+        action: 'annotate',
+        ...identity(studioState().view!),
+        evidenceId: item.id,
+        annotations: nextList,
+      })
+      if (result.item) refresh(result.item)
+    } catch (error) {
+      failure(error)
+    }
+  }
+  const deleteThisEvidence = async () => {
+    try {
+      await invokeStudio({
+        action: 'deleteEvidence',
+        ...identity(studioState().view!),
+        evidenceId: item.id,
+      })
+      close()
+    } catch (error) {
+      failure(error)
+    }
+  }
   return (
     <div className="evidence-detail">
-      <div className="flex items-center justify-between">
+      <div className="flex items-center justify-between gap-1">
         <h2>凭证详情</h2>
-        <Tool icon={X} label="关闭详情" onClick={() => void saveDraft().then(close).catch(failure)} />
+        <div className="flex items-center gap-1">
+          <Tool icon={Trash2} label="删除凭证" disabled={!!task} onClick={() => void deleteThisEvidence()} />
+          <Tool icon={X} label="关闭详情" onClick={() => void saveDraft().then(close).catch(failure)} />
+        </div>
       </div>
-      <video
-        src={fileUrl(view.manifest.id, item.previewClipPath)}
-        controls
-        playsInline
-        preload="metadata"
-      />
+      {item.previewClipPath && (
+        <video
+          ref={playerRef}
+          src={fileUrl(view.manifest.id, item.previewClipPath)}
+          controls
+          playsInline
+          preload="metadata"
+          onTimeUpdate={(e) => setTechAt(Math.round(e.currentTarget.currentTime * 10) / 10)}
+        />
+      )}
       <p>
         {item.source.platform} / {fmt(item.source.startTicks)} – {fmt(item.source.endTicks)}
       </p>
@@ -376,21 +527,106 @@ function Details({
         maxLength={4000}
         onChange={(e) => edit('body', e.target.value)}
       />
-      <div className="flex justify-between">
-        <Button disabled={!!task} onClick={() => useAsset(item.previewClipPath)}>
-          加入剪辑台
-        </Button>
+      <div className="flex justify-between gap-2">
+        {item.previewClipPath && (
+          <Button disabled={!!task} onClick={() => useAsset(item.previewClipPath!)}>
+            加入剪辑台
+          </Button>
+        )}
         <Button className="primary small" disabled={!!task || !title.trim()} onClick={save}>
           保存凭证
         </Button>
       </div>
-      <div className="flex items-center justify-between">
-        <h3>片段分析</h3>
-        <Button disabled={!!task} onClick={analyze}>
-          {item.notes.aiObservation ? '重新分析' : '开始分析'}
-        </Button>
+
+      <h3>手动时间点打标（与 AI 学习平行）</h3>
+      <div className="flex flex-col gap-1.5">
+        <div className="flex items-center gap-1">
+          <input
+            type="number"
+            aria-label="技巧时间点(秒)"
+            min={0}
+            max={15}
+            step={0.1}
+            style={{ width: 68 }}
+            value={techAt}
+            onChange={(e) => setTechAt(+e.target.value)}
+          />
+          <Button
+            className="small"
+            title="取当前播放器时间"
+            onClick={() => setTechAt(Math.round((playerRef.current?.currentTime ?? 0) * 10) / 10)}
+          >
+            取当前点
+          </Button>
+          <select
+            aria-label="技巧分类"
+            className="grow"
+            value={techCat}
+            onChange={(e) => setTechCat(e.target.value as TechniqueCategory)}
+          >
+            {techniqueCategory.options.map((cat) => (
+              <option key={cat} value={cat}>
+                {categoryLabels[cat]}
+              </option>
+            ))}
+          </select>
+        </div>
+        <div className="flex gap-1">
+          <input
+            aria-label="技巧名称"
+            className="grow"
+            placeholder="如：闪白转场、缩放卡点 115%"
+            value={techName}
+            onChange={(e) => setTechName(e.target.value)}
+          />
+          <Button
+            className="secondary small"
+            disabled={!!task || !techName.trim()}
+            onClick={() => void addManualAnnotation()}
+          >
+            <Tag size={13} />
+            打标
+          </Button>
+        </div>
+        <input
+          aria-label="技巧说明"
+          placeholder="可选补充参数或心得"
+          value={techNote}
+          onChange={(e) => setTechNote(e.target.value)}
+        />
+        {(item.annotations ?? []).map((a) => (
+          <div key={a.id} className="flex items-center justify-between gap-1 text-xs py-1 border-t border-[var(--slate-4)]">
+            <button
+              className="text-left truncate grow"
+              onClick={() => {
+                if (playerRef.current) playerRef.current.currentTime = a.atTicks / SECOND
+              }}
+            >
+              <strong>{(a.atTicks / SECOND).toFixed(1)}s</strong> [{categoryLabels[a.category]}/{a.source}] {a.technique}
+              {a.note ? ' · ' + a.note : ''}
+            </button>
+            <Tool icon={X} label="删除标注" size={12} onClick={() => void removeAnnotation(a.id)} />
+          </div>
+        ))}
       </div>
-      <p>{item.notes.aiObservation}</p>
+
+      {item.previewClipPath && (
+        <>
+          <div className="flex items-center justify-between gap-1">
+            <h3>AI 辅助学习（可选）</h3>
+            <div className="flex gap-1">
+              <Button className="small secondary" disabled={!!task} onClick={() => void analyze('vlm')}>
+                视觉蒸馏
+              </Button>
+              <Button className="small" disabled={!!task} onClick={() => void analyze('all')}>
+                {item.notes.aiObservation ? '全量重析' : '全量分析'}
+              </Button>
+            </div>
+          </div>
+          {item.visualSummary && <p>{item.visualSummary}</p>}
+          <p>{item.notes.aiObservation}</p>
+        </>
+      )}
       {item.cuts.length > 0 && (
         <p>切点 {item.cuts.map((t) => (t / SECOND).toFixed(2) + 's').join(' / ')}</p>
       )}
@@ -445,13 +681,17 @@ function Details({
 function Outline({ view, select }: { view: SkillView; select: (id: string) => void }) {
   const { draft, active, task } = useStudio()
   const loaded = view.manifest
-  const operation = async (action: 'summarize' | 'export' | 'attach') => {
+  const operation = async (action: 'summarize' | 'export' | 'attach' | 'exportYaml' | 'exportJson') => {
     try {
       await saveDraft()
       const current = studioState().view!
       if (action === 'attach')
         await invokeStudio({ action, skillId: active?.id === loaded.id ? null : loaded.id })
       else if (action === 'export') await invokeStudio({ action, skillId: loaded.id })
+      else if (action === 'exportYaml')
+        await invokeStudio({ action: 'exportRecipe', skillId: loaded.id, format: 'yaml' })
+      else if (action === 'exportJson')
+        await invokeStudio({ action: 'exportRecipe', skillId: loaded.id, format: 'json' })
       else await invokeStudio({ action, ...identity(current) })
     } catch (error) {
       failure(error)
@@ -506,15 +746,24 @@ function Outline({ view, select }: { view: SkillView; select: (id: string) => vo
           <Sparkles size={15} />
           重新汇总总纲
         </Button>
+        <Button className="secondary" disabled={!!task} onClick={() => operation('exportYaml')}>
+          <FileCode2 size={15} />
+          导出 YAML
+        </Button>
+        <Button className="secondary" disabled={!!task} onClick={() => operation('exportJson')}>
+          JSON
+        </Button>
+      </div>
+      <div className="outline-actions">
         <Button className="secondary" disabled={!!task} onClick={() => operation('export')}>
           <Download size={15} />
           导出技能包
         </Button>
+        <Button disabled={!!task} className="primary" onClick={() => operation('attach')}>
+          <Pin size={15} />
+          {active?.id === loaded.id ? '取消挂载' : '挂载到剪辑台'}
+        </Button>
       </div>
-      <Button disabled={!!task} className="primary" onClick={() => operation('attach')}>
-        <Pin size={15} />
-        {active?.id === loaded.id ? '取消挂载' : '挂载到剪辑台'}
-      </Button>
     </div>
   )
 }
@@ -525,26 +774,60 @@ function Source({
   select: (item: Evidence) => void
   refresh: (item: Evidence) => void
 }) {
-  const { source, task, view } = useStudio()
+  const { source, playlist, task, view } = useStudio()
   const assets = useEditor((s) => s.project.assets).filter((a) => a.kind === 'video')
   const [url, editUrl] = useState(source?.url ?? '')
   const [cookies, authorize] = useState(false)
   const [start, position] = useState(source?.offset ?? 0)
   const [span, length] = useState(10 * SECOND)
   const [title, rename] = useState('')
+  const [autoAnalyze, setAutoAnalyze] = useState(false)
+  const [playTick, setPlayTick] = useState(0)
   const video = useRef<HTMLVideoElement>(null)
+  const scrubberRef = useRef<HTMLDivElement>(null)
   const busy = !!task
   const limit = source?.duration ?? 0
   const end = Math.min(limit, start + span)
   useEffect(() => {
     position(source?.offset ?? 0)
+    setPlayTick(source?.offset ?? 0)
     length(
       Math.min(10, Math.floor(((source?.duration ?? 10 * SECOND) - (source?.offset ?? 0)) / SECOND)) *
         SECOND,
     )
     rename('')
   }, [source?.id])
-  const loadLink = (at: number) => studio({ action: 'link', url: url.trim(), cookies, at })
+  const startScrub = (mode: 'move' | 'left' | 'right') => (e: React.PointerEvent) => {
+    if (e.button !== 0 || !source || limit <= 0 || !scrubberRef.current) return
+    e.preventDefault()
+    e.stopPropagation()
+    const rect = scrubberRef.current.getBoundingClientRect()
+    const originX = e.clientX
+    const initStart = start
+    const initSpan = span
+    const minSpan = 5 * SECOND
+    const maxSpan = Math.min(15 * SECOND, limit)
+    const move = (ev: PointerEvent) => {
+      const deltaTicks = Math.round(((ev.clientX - originX) / Math.max(1, rect.width)) * limit)
+      if (mode === 'move') {
+        const nextStart = Math.max(0, Math.min(limit - initSpan, initStart + deltaTicks))
+        position(nextStart)
+      } else if (mode === 'left') {
+        const fixedEnd = Math.min(limit, initStart + initSpan)
+        const nextStart = Math.max(0, Math.min(fixedEnd - minSpan, Math.max(fixedEnd - maxSpan, initStart + deltaTicks)))
+        position(nextStart)
+        length(fixedEnd - nextStart)
+      } else {
+        const nextSpan = Math.max(minSpan, Math.min(maxSpan, Math.min(limit - initStart, initSpan + deltaTicks)))
+        length(nextSpan)
+      }
+    }
+    window.addEventListener('pointermove', move)
+    window.addEventListener('pointerup', () => window.removeEventListener('pointermove', move), { once: true })
+  }
+  const loadLink = (at: number, targetUrl?: string) =>
+    studio({ action: 'link', url: (targetUrl ?? url).trim(), cookies, at })
+  const loadPlaylist = () => studio({ action: 'playlist', url: url.trim(), cookies })
   const jump = (at: number) => {
     if (!source) return
     const next = Math.min(Math.max(0, at), limit - 5 * SECOND)
@@ -570,12 +853,16 @@ function Source({
       if (!result.item || !result.skill) return
       select(result.item)
       rename('')
-      const analyzed = await invokeStudio({
-        action: 'analysis',
-        ...identity(result.skill),
-        evidenceId: result.item.id,
-      })
-      if (analyzed.item) refresh(analyzed.item)
+      // AI analysis is strictly optional & parallel to manual tagging!
+      if (autoAnalyze) {
+        const analyzed = await invokeStudio({
+          action: 'analysis',
+          ...identity(result.skill),
+          evidenceId: result.item.id,
+          mode: 'all',
+        })
+        if (analyzed.item) refresh(analyzed.item)
+      }
     } catch (error) {
       failure(error)
     }
@@ -627,7 +914,7 @@ function Source({
           <Link2 size={15} />
           <input
             aria-label="视频链接"
-            placeholder="粘贴 B 站或 YouTube 链接"
+            placeholder="粘贴 B 站 / YouTube 视频或作者合集链接"
             value={url}
             onChange={(e) => editUrl(e.target.value)}
           />
@@ -638,11 +925,34 @@ function Source({
           aria-pressed={cookies}
           onClick={() => authorize(!cookies)}
         />
+        <Tool
+          icon={ListVideo}
+          label="解析合集/作者视频列表"
+          disabled={busy || !url.trim()}
+          onClick={() => void loadPlaylist()}
+        />
         <Button type="submit" className="secondary" disabled={busy || !url.trim()}>
           载入
         </Button>
       </form>
       {cookies && <p>载入时选择 cookies.txt</p>}
+      {playlist.length > 0 && (
+        <div className="candidate-row">
+          {playlist.map((entry) => (
+            <Button
+              key={entry.url}
+              className="small"
+              onClick={() => {
+                editUrl(entry.url)
+                void loadLink(0, entry.url)
+              }}
+            >
+              <Play size={12} />
+              {entry.title.slice(0, 26)}
+            </Button>
+          ))}
+        </div>
+      )}
       <div className="ref-player">
         {source ? (
           <video
@@ -651,16 +961,59 @@ function Source({
             controls
             preload="auto"
             src={'lumia://reference/' + source.preview}
+            onTimeUpdate={(e) => setPlayTick(source.offset + Math.round(e.currentTarget.currentTime * SECOND))}
             onError={() => notify('预览失败，请重新载入本地文件')}
           />
         ) : (
           <button className="empty" onClick={() => load()} disabled={busy}>
             <Film size={34} />
             <h2>拖入参考视频</h2>
-            <span>选取 5 至 15 秒保存为凭证</span>
+            <span>选取 5 至 15 秒保存为凭证（可手动打标、AI 蒸馏或在右侧用自然语言学习）</span>
           </button>
         )}
       </div>
+      {source && limit > 0 && (
+        <div
+          ref={scrubberRef}
+          className="range-scrubber"
+          aria-label="可视化切片区间"
+          onPointerDown={(e) => {
+            if ((e.target as HTMLElement).closest('.range-window, .range-pin')) return
+            const rect = e.currentTarget.getBoundingClientRect()
+            const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width))
+            jump(Math.round(ratio * limit))
+          }}
+        >
+          <div className="range-playhead" style={{ left: `${Math.min(100, (playTick / limit) * 100)}%` }} />
+          {source.candidates.map((c) => (
+            <button
+              key={c.at}
+              type="button"
+              className="range-pin"
+              style={{ left: `${Math.min(100, (c.at / limit) * 100)}%` }}
+              title={`高光候选 ${fmt(c.at)} · ${c.reason}`}
+              onClick={(e) => {
+                e.stopPropagation()
+                jump(c.at)
+                if (source.url) void loadLink(c.at)
+              }}
+            />
+          ))}
+          <div
+            className="range-window"
+            style={{
+              left: `${(start / limit) * 100}%`,
+              width: `${Math.max(2, ((end - start) / limit) * 100)}%`,
+            }}
+            onPointerDown={startScrub('move')}
+            title={`拖拽移动 5–15 秒学习区间（${fmt(start)} → ${fmt(end)}）`}
+          >
+            <i className="range-handle left" onPointerDown={startScrub('left')} title="拖拽调整起点" />
+            <span>{((end - start) / SECOND).toFixed(1)}s</span>
+            <i className="range-handle right" onPointerDown={startScrub('right')} title="拖拽调整时长" />
+          </div>
+        </div>
+      )}
       {source && (
         <>
           <div className="range-line">
@@ -746,6 +1099,14 @@ function Source({
           value={title}
           onChange={(e) => rename(e.target.value)}
         />
+        <label className="flex items-center gap-1 text-xs shrink-0" title="勾选后保存凭证时自动运行 AI 分析；不勾选则快速保存直接手动打标">
+          <input
+            type="checkbox"
+            checked={autoAnalyze}
+            onChange={(e) => setAutoAnalyze(e.target.checked)}
+          />
+          自动 AI 分析
+        </label>
         <Button disabled={busy || !source} onClick={highlight}>
           <Sparkles size={15} />
           AI 推荐高光候选
@@ -763,15 +1124,16 @@ function Source({
   )
 }
 export function Workshop({ back }: { back: () => void }) {
-  const { view, skills, task, failure: problem } = useStudio()
+  const { view, skills, source, task, failure: problem } = useStudio()
   const [item, detail] = useState<Evidence>()
+  const [sideTab, setSideTab] = useState<'outline' | 'chat'>('outline')
   const refresh = (updated: Evidence) =>
     detail((previous) => (previous?.id === updated.id ? updated : previous))
   const switchTo = async (command: StudioCommand) => {
     try {
       await saveDraft()
       const result = await invokeStudio(command)
-      if (result.skill) detail(undefined)
+      if (result.skill || command.action === 'delete') detail(undefined)
     } catch (error) {
       failure(error)
     }
@@ -786,6 +1148,7 @@ export function Workshop({ back }: { back: () => void }) {
       await saveDraft()
       const result = await invokeStudio({ action: 'evidence', skillId: view.manifest.id, evidenceId: id })
       detail(result.item)
+      setSideTab('outline')
     } catch (error) {
       failure(error)
     }
@@ -802,36 +1165,62 @@ export function Workshop({ back }: { back: () => void }) {
       }}
     >
       <SkillList back={back} select={switchTo} />
-      <div className="studio-center panel">
-        <Source select={detail} refresh={refresh} />
+      <div className="panel studio-center">
+        <div className="studio-guide" aria-label="风格学习三步指南">
+          <span className={source ? 'done' : 'cur'}>① 导入博主视频或链接</span>
+          <span aria-hidden>→</span>
+          <span className={view && view.index.length ? 'done' : source ? 'cur' : ''}>
+            ② 拖动区间手动打标 / 右侧 AI 对话学技巧
+          </span>
+          <span aria-hidden>→</span>
+          <span>③ 导出 YAML 分享或挂载到剪辑台一键套用</span>
+        </div>
+        <Source select={(e) => { detail(e); setSideTab('outline') }} refresh={refresh} />
         <TaskLine />
-        {!task && problem && (
-          <div className="problem">
+        {problem && (
+          <div className="problem" role="alert">
             <span>{problem}</span>
-            <Tool label="关闭错误" icon={X} onClick={() => change({ failure: undefined })} />
+            <Tool icon={X} label="关闭提示" onClick={() => change({ failure: undefined })} />
           </div>
         )}
-        <Wall key={view?.manifest.id} view={view} current={item?.id} select={select} />
+        <Wall view={view} current={item?.id} select={select} />
       </div>
-      <aside className="panel studio-side">
-        {view ? (
-          item && view.manifest.evidenceIds.includes(item.id) ? (
-            <Details
-              key={item.id}
-              view={view}
-              item={item}
-              close={() => detail(undefined)}
-              refresh={refresh}
-              back={back}
-            />
-          ) : (
-            <Outline view={view} select={select} />
-          )
-        ) : (
+      <aside className="panel">
+        <div className="segmented" style={{ margin: '10px 12px 0' }}>
+          <Button aria-pressed={sideTab === 'outline'} onClick={() => setSideTab('outline')}>
+            <FileText size={14} />
+            {item ? '凭证打标' : '总纲与导出'}
+          </Button>
+          <Button aria-pressed={sideTab === 'chat'} onClick={() => setSideTab('chat')}>
+            <Bot size={14} />
+            AI 学习对话
+          </Button>
+        </div>
+        {sideTab === 'chat' ? (
+          <Copilot
+            scope="workshop"
+            workshop={{
+              skillId: view?.manifest.id,
+              referenceId: source?.id,
+              evidenceId: item?.id,
+            }}
+          />
+        ) : !view ? (
           <div className="empty">
-            <FileText size={28} />
-            新建或导入技能后编辑总纲
+            <Layers3 size={28} />
+            新建或导入一个风格技能
           </div>
+        ) : item ? (
+          <Details
+            key={item.id}
+            view={view}
+            item={item}
+            close={() => detail(undefined)}
+            refresh={refresh}
+            back={back}
+          />
+        ) : (
+          <Outline view={view} select={select} />
         )}
       </aside>
     </div>

@@ -4,21 +4,107 @@ import {
   AlignLeft,
   AlignRight,
   Bold,
+  Camera,
   Check,
+  ClipboardCopy,
+  ClipboardPaste,
+  FlipHorizontal2,
+  FlipVertical2,
   MousePointer2,
+  Music2,
   RotateCcw,
+  Scissors,
   SlidersHorizontal,
   Sparkles,
 } from 'lucide-react'
-import { allClips, initialTransform, timecode, type Clip } from '@lumia/core-schema'
-import { uid, transformAt, updateTransform } from '@lumia/editor-core'
+import {
+  allClips,
+  blendMode,
+  channelFill,
+  filterCatalog,
+  filterPreset,
+  initialTransform,
+  maskShape,
+  SECOND,
+  timecode,
+  transitionCatalog,
+  transitionType,
+  voicePreset,
+  type BlendMode,
+  type ChannelFill,
+  type Clip,
+  type FilterPreset,
+  type MaskShape,
+  type TransitionType,
+  type VoicePreset,
+} from '@lumia/core-schema'
+import {
+  batchSubtitleStyle,
+  buildProportionalKaraokeWords,
+  detectBeatBookmarks,
+  insert,
+  setClipSpeed,
+  sourceTick,
+  splitClipAtSourceTicks,
+  uid,
+  transformAt,
+  updateTransform,
+} from '@lumia/editor-core'
 import { Keyframes } from './Keyframes'
 import { Button, Tool } from '../../components/ui'
-import { set, update, useEditor, state, notify, isBusy, saveNow } from './state'
-import { fontFamily, swatches, renderGraphic } from './graphics'
+import {
+  commit,
+  copyClipAttributes,
+  isBusy,
+  notify,
+  pasteClipAttributes,
+  saveNow,
+  set,
+  state,
+  update,
+  useEditor,
+} from './state'
+import { fontCatalog, fontFamily, swatches, renderGraphic } from './graphics'
 import { presets } from './Effects'
+import { useAI } from './assistantState'
+import { addMedia, studio } from '../style-skills/client'
 
 export const titles = { text: '文字', video: '视频', image: '图片', audio: '音频', shape: '图形' }
+const maskLabels: Record<MaskShape, string> = {
+  none: '无蒙版',
+  circle: '圆形 / 椭圆',
+  rect: '矩形画框',
+  rounded: '圆角矩形',
+  linear: '线性渐变遮罩',
+}
+const blendLabels: Record<BlendMode, string> = {
+  normal: '正常',
+  screen: '滤色 (去黑底光效)',
+  multiply: '正片叠底',
+  overlay: '叠加',
+  lighten: '变亮',
+  darken: '变暗',
+  'hard-light': '强光',
+  'soft-light': '柔光',
+  'color-dodge': '颜色减淡',
+  difference: '差值',
+}
+const voiceLabels: Record<VoicePreset, string> = {
+  none: '原声',
+  enhance: '人声清晰增强',
+  deep: '低沉大叔',
+  chipmunk: '萝莉 / 花栗鼠',
+  robot: '电子机器人',
+  echo: '大厅回声',
+  telephone: '电话音',
+  radio: '广播电台',
+}
+const channelLabels: Record<ChannelFill, string> = {
+  stereo: '原始立体声',
+  left: '左声道填充双声道',
+  right: '右声道填充双声道',
+  mono: '合并为单声道',
+}
 export function Colors({
   value,
   onChange,
@@ -151,7 +237,11 @@ function Properties({ item }: { item: Clip }) {
   }
   const [editing, edit] = useState<string>()
   const busy = useEditor((s) => isBusy(s.job))
+  const hasCopied = useEditor((s) => !!s.copiedStyle)
   const [saving, setSaving] = useState(false)
+  const [splitting, setSplitting] = useState(false)
+  const [visionBusy, setVisionBusy] = useState(false)
+  const [stabLevel, setStabLevel] = useState<'low' | 'medium' | 'high'>('medium')
   async function alpha(format: 'mov' | 'png') {
     if (item.kind !== 'text' || !item.effect) return
     const tick = state().tick
@@ -160,12 +250,29 @@ function Properties({ item }: { item: Clip }) {
     setSaving(true)
     set({ playing: false })
     try {
-      if (await saveNow()) await window.lumia.alpha(p, item.id, tick, format, await renderGraphic(item))
+      if (await saveNow())
+        await window.lumia.alpha(p, item.id, tick, format, await renderGraphic(item, p.canvas))
     } catch (error) {
       notify(error)
     } finally {
       setSaving(false)
     }
+  }
+  const filterVal =
+    'filter' in item && item.filter
+      ? item.filter
+      : { preset: 'none' as FilterPreset, brightness: 0, contrast: 1, saturation: 1, temperature: 0, vignette: 0 }
+  const cropVal = 'crop' in item && item.crop ? item.crop : { top: 0, right: 0, bottom: 0, left: 0 }
+  const updateFilter = (patchFilter: Partial<typeof filterVal>, group?: string) => {
+    if (item.kind === 'audio') return
+    const next = { ...filterVal, ...patchFilter }
+    update({ ...item, filter: next }, group ? item.id + ':' + group : undefined)
+  }
+  const updateCrop = (patchCrop: Partial<typeof cropVal>, group?: string) => {
+    if (item.kind === 'audio') return
+    const next = { ...cropVal, ...patchCrop }
+    if (next.top + next.bottom >= 0.94 || next.left + next.right >= 0.94) return
+    update({ ...item, crop: next }, group ? item.id + ':' + group : undefined)
   }
   return (
     <div className="properties">
@@ -269,7 +376,18 @@ function Properties({ item }: { item: Clip }) {
               }}
             />
             <div className="flex items-center gap-1">
-              <span className="font-name">{fontFamily}</span>
+              <select
+                aria-label="开源商用字体"
+                className="font-name"
+                value={item.fontFamily ?? fontFamily}
+                onChange={(e) => update({ ...item, fontFamily: e.target.value })}
+              >
+                {fontCatalog.map((f) => (
+                  <option key={f.id} value={f.family}>
+                    {f.label}
+                  </option>
+                ))}
+              </select>
               <Tool
                 icon={Bold}
                 label="加粗"
@@ -297,89 +415,989 @@ function Properties({ item }: { item: Clip }) {
                 update({ ...item, fontSize }, group ? item.id + ':' + group : undefined)
               }}
             />
+            <Control
+              label="描边"
+              value={item.strokeWidth ?? 0}
+              min={0}
+              max={20}
+              step={1}
+              unit="px"
+              onChange={(strokeWidth, group) =>
+                update(
+                  { ...item, strokeWidth, strokeColor: item.strokeColor ?? '#000000' },
+                  group ? item.id + ':' + group : undefined,
+                )
+              }
+            />
+            <Control
+              label="阴影"
+              value={item.shadowBlur ?? 0}
+              min={0}
+              max={32}
+              step={1}
+              unit="px"
+              onChange={(shadowBlur, group) =>
+                update(
+                  { ...item, shadowBlur, shadowColor: item.shadowColor ?? '#000000' },
+                  group ? item.id + ':' + group : undefined,
+                )
+              }
+            />
+            <div className="flex items-center justify-between gap-2">
+              <label className="flex items-center gap-1">
+                <input
+                  type="checkbox"
+                  checked={!!item.backgroundColor}
+                  onChange={(e) =>
+                    update({ ...item, backgroundColor: e.target.checked ? '#000000b3' : undefined })
+                  }
+                />
+                底色框
+              </label>
+              <label className="flex items-center gap-1">
+                描边色
+                <input
+                  type="color"
+                  aria-label="描边颜色"
+                  value={(item.strokeColor ?? '#000000').slice(0, 7)}
+                  onChange={(e) => update({ ...item, strokeColor: e.target.value })}
+                />
+              </label>
+              <label className="flex items-center gap-1">
+                自定义色
+                <input
+                  type="color"
+                  aria-label="自定义文字颜色"
+                  value={(item.hexColor ?? swatches[item.color]).slice(0, 7)}
+                  onChange={(e) => update({ ...item, hexColor: e.target.value })}
+                />
+              </label>
+            </div>
+            <div className="flex items-center justify-between gap-2">
+              <label className="flex items-center gap-1">
+                <input
+                  type="checkbox"
+                  checked={!!item.karaoke?.enabled}
+                  onChange={(e) => {
+                    const enabled = e.target.checked
+                    const words = item.karaoke?.words?.length
+                      ? item.karaoke.words
+                      : buildProportionalKaraokeWords(item.text, item.end - item.start)
+                    update({
+                      ...item,
+                      karaoke: enabled
+                        ? { enabled: true, highlightColor: item.karaoke?.highlightColor ?? '#FFE600', words }
+                        : item.karaoke
+                          ? { ...item.karaoke, enabled: false }
+                          : undefined,
+                    })
+                  }}
+                />
+                卡拉 OK 逐字高亮
+              </label>
+              {item.karaoke?.enabled && (
+                <label className="flex items-center gap-1">
+                  高亮色
+                  <input
+                    type="color"
+                    aria-label="卡拉OK高亮色"
+                    value={item.karaoke.highlightColor}
+                    onChange={(e) =>
+                      update({ ...item, karaoke: { ...item.karaoke!, highlightColor: e.target.value } })
+                    }
+                  />
+                </label>
+              )}
+            </div>
+            <Button
+              className="secondary small"
+              disabled={busy || !item.text.trim()}
+              onClick={async () => {
+                try {
+                  const asset = await window.lumia.synthesizeSpeech(
+                    item.text.trim(),
+                    { provider: 'local', speed: 1 },
+                    p.settings.proxy,
+                  )
+                  const ops = [{ type: 'addAsset' as const, asset }, ...insert(state().project, asset, item.start)]
+                  if (commit('文本朗读配音', ops)) notify('已为当前文字生成朗读配音', 'ok')
+                } catch (err) {
+                  notify(err)
+                }
+              }}
+            >
+              <Music2 size={14} />
+              一键文本朗读 (TTS)
+            </Button>
+            {item.caption && (
+              <Button
+                className="secondary small"
+                onClick={() => {
+                  const ops = batchSubtitleStyle(p, {
+                    fontFamily: item.fontFamily,
+                    fontSize: item.fontSize,
+                    bold: item.bold,
+                    color: item.color,
+                    hexColor: item.hexColor,
+                    strokeColor: item.strokeColor,
+                    strokeWidth: item.strokeWidth,
+                    shadowColor: item.shadowColor,
+                    shadowBlur: item.shadowBlur,
+                    backgroundColor: item.backgroundColor,
+                    align: item.align,
+                  })
+                  if (commit('批量更新字幕样式', ops)) notify('已批量更新字幕样式')
+                }}
+              >
+                应用样式到全部字幕
+              </Button>
+            )}
           </>
         )}
         {item.kind === 'shape' && (
-          <select
-            aria-label="图形"
-            value={item.shape}
-            onChange={(e) => update({ ...item, shape: e.target.value as typeof item.shape })}
-          >
-            <option value="rectangle">矩形</option>
-            <option value="ellipse">圆形</option>
-          </select>
+          <div className="flex items-center gap-2">
+            <select
+              aria-label="图形"
+              className="grow"
+              value={item.shape}
+              onChange={(e) => update({ ...item, shape: e.target.value as typeof item.shape })}
+            >
+              <option value="rectangle">矩形</option>
+              <option value="ellipse">圆形</option>
+            </select>
+            <input
+              type="color"
+              aria-label="图形自定义颜色"
+              value={(item.hexColor ?? swatches[item.color]).slice(0, 7)}
+              onChange={(e) => update({ ...item, hexColor: e.target.value })}
+            />
+          </div>
         )}
         {(item.kind === 'text' || item.kind === 'shape') && (
-          <Colors value={item.color} onChange={(color) => update({ ...item, color })} />
+          <Colors value={item.color} onChange={(color) => update({ ...item, color, hexColor: undefined })} />
         )}
       </section>
       {item.kind !== 'audio' && (
-        <section>
-          <div className="flex items-center justify-between">
-            <h3>变换</h3>
-            <Tool
-              icon={RotateCcw}
-              label="还原变换"
-              size={14}
+        <>
+          <section>
+            <div className="flex items-center justify-between">
+              <h3>变换</h3>
+              <Tool
+                icon={RotateCcw}
+                label="还原变换"
+                size={14}
+                disabled={keyOutOfRange}
+                onClick={() => {
+                  if (keyOutOfRange) return
+                  update(updateTransform(item, at, { ...initialTransform, volume: t.volume }))
+                }}
+              />
+            </div>
+            <Keyframes item={item} />
+            {keyOutOfRange && <p>请将播放头移到片段范围内编辑关键帧</p>}
+            <Control
+              label="缩放"
+              min={5}
+              max={400}
+              value={t.scale * 100}
+              unit="%"
               disabled={keyOutOfRange}
-              onClick={() => {
-                if (keyOutOfRange) return
-                update(updateTransform(item, at, { ...initialTransform, volume: t.volume }))
-              }}
+              onChange={(n, group) => transform('scale', n / 100, group)}
             />
-          </div>
-          <Keyframes item={item} />
-          {keyOutOfRange && <p>请将播放头移到片段范围内编辑关键帧</p>}
-          <Control
-            label="缩放"
-            min={5}
-            max={400}
-            value={t.scale * 100}
-            unit="%"
-            disabled={keyOutOfRange}
-            onChange={(n, group) => transform('scale', n / 100, group)}
-          />
-          <Control
-            label="水平"
-            min={-100}
-            max={100}
-            step={0.1}
-            value={t.x * 100}
-            unit="%"
-            disabled={keyOutOfRange}
-            onChange={(n, group) => transform('x', n / 100, group)}
-          />
-          <Control
-            label="垂直"
-            min={-100}
-            max={100}
-            step={0.1}
-            value={t.y * 100}
-            unit="%"
-            disabled={keyOutOfRange}
-            onChange={(n, group) => transform('y', n / 100, group)}
-          />
-          <Control
-            label="旋转"
-            min={-180}
-            max={180}
-            value={t.rotation}
-            unit="°"
-            disabled={keyOutOfRange}
-            onChange={(n, group) => transform('rotation', n, group)}
-          />
-          <Control
-            label="不透明度"
-            min={0}
-            max={100}
-            value={t.opacity * 100}
-            unit="%"
-            disabled={keyOutOfRange}
-            onChange={(n, group) => transform('opacity', n / 100, group)}
-          />
+            <Control
+              label="水平"
+              min={-100}
+              max={100}
+              step={0.1}
+              value={t.x * 100}
+              unit="%"
+              disabled={keyOutOfRange}
+              onChange={(n, group) => transform('x', n / 100, group)}
+            />
+            <Control
+              label="垂直"
+              min={-100}
+              max={100}
+              step={0.1}
+              value={t.y * 100}
+              unit="%"
+              disabled={keyOutOfRange}
+              onChange={(n, group) => transform('y', n / 100, group)}
+            />
+            <Control
+              label="旋转"
+              min={-180}
+              max={180}
+              value={t.rotation}
+              unit="°"
+              disabled={keyOutOfRange}
+              onChange={(n, group) => transform('rotation', n, group)}
+            />
+            <Control
+              label="不透明度"
+              min={0}
+              max={100}
+              value={t.opacity * 100}
+              unit="%"
+              disabled={keyOutOfRange}
+              onChange={(n, group) => transform('opacity', n / 100, group)}
+            />
+            <div className="flex flex-wrap gap-1 pt-1">
+              <Button
+                className="small"
+                aria-pressed={!!item.flipH}
+                title="水平镜像翻转"
+                onClick={() => update({ ...item, flipH: !item.flipH })}
+              >
+                <FlipHorizontal2 size={13} />
+                镜像
+              </Button>
+              <Button
+                className="small"
+                aria-pressed={!!item.flipV}
+                title="垂直翻转"
+                onClick={() => update({ ...item, flipV: !item.flipV })}
+              >
+                <FlipVertical2 size={13} />
+                翻转
+              </Button>
+              <Button className="small" title="复制当前片段样式属性" onClick={() => copyClipAttributes(item)}>
+                <ClipboardCopy size={13} />
+                复制属性
+              </Button>
+              <Button
+                className="small"
+                disabled={!hasCopied}
+                title="粘贴已复制的样式属性"
+                onClick={() => pasteClipAttributes(item)}
+              >
+                <ClipboardPaste size={13} />
+                粘贴属性
+              </Button>
+              {item.kind === 'video' && (
+                <>
+                  <Button
+                    className="small"
+                    disabled={busy}
+                    title="提取播放头当前帧作为定格画面加入时间线"
+                    onClick={async () => {
+                      try {
+                        const srcTick = sourceTick(item, state().tick)
+                        const frozen = await window.lumia.freezeFrame(item.assetId, srcTick, p.settings.proxy)
+                        const ops = [{ type: 'addAsset' as const, asset: frozen }, ...insert(state().project, frozen, state().tick)]
+                        if (commit('定格画面', ops)) notify('已提取定格画面并插入时间线', 'ok')
+                      } catch (err) {
+                        notify(err)
+                      }
+                    }}
+                  >
+                    <Camera size={13} />
+                    定格画面
+                  </Button>
+                  <Button
+                    className="small"
+                    disabled={busy || splitting}
+                    title="用 FFmpeg 场景切换检测自动将视频按镜头切开"
+                    onClick={async () => {
+                      setSplitting(true)
+                      try {
+                        const cuts = await window.lumia.detectScenes(item.assetId, 0.32)
+                        const ops = splitClipAtSourceTicks(state().project, item, cuts)
+                        if (commit('智能镜头分割', ops)) {
+                          notify(`检测到 ${cuts.length} 个切点，已自动拆分镜头`, 'ok')
+                        }
+                      } catch (err) {
+                        notify(err)
+                      } finally {
+                        setSplitting(false)
+                      }
+                    }}
+                  >
+                    <Scissors size={13} />
+                    {splitting ? '检测中…' : '智能分镜'}
+                  </Button>
+                </>
+              )}
+            </div>
+          </section>
+          <section>
+            <details open={Boolean(item.transitionIn || item.transitionOut)}>
+              <summary className="cursor-pointer font-medium">转场</summary>
+              <div className="flex flex-col gap-2 mt-2">
+                <div className="flex gap-2">
+                  <select
+                    aria-label="入场转场"
+                    className="grow"
+                    value={item.transitionIn?.type ?? ''}
+                    onChange={(e) => {
+                      const val = e.target.value as TransitionType | ''
+                      update({
+                        ...item,
+                        transitionIn: val
+                          ? { type: val, durationTicks: transitionCatalog[val].defaultDuration }
+                          : undefined,
+                      })
+                    }}
+                  >
+                    <option value="">入场：无</option>
+                    {transitionType.options.map((k) => (
+                      <option key={k} value={k}>
+                        入场：{transitionCatalog[k].label}
+                      </option>
+                    ))}
+                  </select>
+                  <select
+                    aria-label="退场转场"
+                    className="grow"
+                    value={item.transitionOut?.type ?? ''}
+                    onChange={(e) => {
+                      const val = e.target.value as TransitionType | ''
+                      update({
+                        ...item,
+                        transitionOut: val
+                          ? { type: val, durationTicks: transitionCatalog[val].defaultDuration }
+                          : undefined,
+                      })
+                    }}
+                  >
+                    <option value="">退场：无</option>
+                    {transitionType.options.map((k) => (
+                      <option key={k} value={k}>
+                        退场：{transitionCatalog[k].label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                {item.transitionIn && (
+                  <Control
+                    label="入场时长"
+                    min={100}
+                    max={2000}
+                    step={50}
+                    unit="ms"
+                    value={item.transitionIn.durationTicks / 120}
+                    onChange={(ms, g) =>
+                      update(
+                        { ...item, transitionIn: { ...item.transitionIn!, durationTicks: Math.round(ms * 120) } },
+                        g ? item.id + ':' + g : undefined,
+                      )
+                    }
+                  />
+                )}
+              </div>
+            </details>
+            <details open={Boolean(item.filter && item.filter.preset !== 'none')}>
+              <summary className="cursor-pointer font-medium">滤镜与调色</summary>
+              <div className="flex flex-col gap-2 mt-2">
+                <select
+                  aria-label="开源滤镜预设"
+                  value={filterVal.preset}
+                  onChange={(e) => {
+                    const preset = e.target.value as FilterPreset
+                    const base = filterCatalog[preset]
+                    update({ ...item, filter: preset === 'none' ? undefined : { preset, ...base } })
+                  }}
+                >
+                  {filterPreset.options.map((k) => (
+                    <option key={k} value={k}>
+                      {filterCatalog[k].label}
+                    </option>
+                  ))}
+                </select>
+                <Control
+                  label="亮度"
+                  min={-50}
+                  max={50}
+                  value={filterVal.brightness * 100}
+                  unit="%"
+                  onChange={(n, g) => updateFilter({ brightness: n / 100 }, g)}
+                />
+                <Control
+                  label="对比度"
+                  min={40}
+                  max={200}
+                  value={filterVal.contrast * 100}
+                  unit="%"
+                  onChange={(n, g) => updateFilter({ contrast: n / 100 }, g)}
+                />
+                <Control
+                  label="饱和度"
+                  min={0}
+                  max={200}
+                  value={filterVal.saturation * 100}
+                  unit="%"
+                  onChange={(n, g) => updateFilter({ saturation: n / 100 }, g)}
+                />
+                <Control
+                  label="色温"
+                  min={-50}
+                  max={50}
+                  value={filterVal.temperature * 100}
+                  unit="%"
+                  onChange={(n, g) => updateFilter({ temperature: n / 100 }, g)}
+                />
+                <Control
+                  label="暗角"
+                  min={0}
+                  max={100}
+                  value={filterVal.vignette * 100}
+                  unit="%"
+                  onChange={(n, g) => updateFilter({ vignette: n / 100 }, g)}
+                />
+                <Control
+                  label="高光"
+                  min={-50}
+                  max={50}
+                  value={(filterVal.highlights ?? 0) * 100}
+                  unit="%"
+                  onChange={(n, g) => updateFilter({ highlights: n / 100 }, g)}
+                />
+                <Control
+                  label="阴影"
+                  min={-50}
+                  max={50}
+                  value={(filterVal.shadows ?? 0) * 100}
+                  unit="%"
+                  onChange={(n, g) => updateFilter({ shadows: n / 100 }, g)}
+                />
+                <Control
+                  label="色调"
+                  min={-50}
+                  max={50}
+                  value={(filterVal.tint ?? 0) * 100}
+                  unit="%"
+                  onChange={(n, g) => updateFilter({ tint: n / 100 }, g)}
+                />
+                <Control
+                  label="锐化"
+                  min={0}
+                  max={100}
+                  value={(filterVal.sharpen ?? 0) * 100}
+                  unit="%"
+                  onChange={(n, g) => updateFilter({ sharpen: n / 100 }, g)}
+                />
+                <Control
+                  label="褪色"
+                  min={0}
+                  max={100}
+                  value={(filterVal.fade ?? 0) * 100}
+                  unit="%"
+                  onChange={(n, g) => updateFilter({ fade: n / 100 }, g)}
+                />
+                <Control
+                  label="颗粒"
+                  min={0}
+                  max={100}
+                  value={(filterVal.grain ?? 0) * 100}
+                  unit="%"
+                  onChange={(n, g) => updateFilter({ grain: n / 100 }, g)}
+                />
+                <div className="flex items-center gap-1 pt-1">
+                  <Button
+                    className="secondary small grow"
+                    onClick={async () => {
+                      try {
+                        const lut = await window.lumia.pickLut()
+                        if (lut) {
+                          updateFilter({ lutPath: lut.path, lutName: lut.name })
+                          notify(`已加载 3D LUT：${lut.name}`, 'ok')
+                        }
+                      } catch (err) {
+                        notify(err)
+                      }
+                    }}
+                  >
+                    {filterVal.lutName ? `LUT: ${filterVal.lutName}` : '导入 .cube 3D LUT'}
+                  </Button>
+                  {filterVal.lutPath && (
+                    <Button
+                      className="small"
+                      onClick={() => updateFilter({ lutPath: undefined, lutName: undefined })}
+                    >
+                      清除
+                    </Button>
+                  )}
+                </div>
+              </div>
+            </details>
+            <details open={Boolean(item.blendMode && item.blendMode !== 'normal')}>
+              <summary className="cursor-pointer font-medium">裁剪与混合模式</summary>
+              <div className="flex flex-col gap-2 mt-2">
+                <select
+                  aria-label="混合模式"
+                  value={item.blendMode ?? 'normal'}
+                  onChange={(e) => update({ ...item, blendMode: e.target.value as BlendMode })}
+                >
+                  {blendMode.options.map((m) => (
+                    <option key={m} value={m}>
+                      混合模式：{blendLabels[m]}
+                    </option>
+                  ))}
+                </select>
+                <Control
+                  label="上裁"
+                  min={0}
+                  max={45}
+                  unit="%"
+                  value={cropVal.top * 100}
+                  onChange={(n, g) => updateCrop({ top: n / 100 }, g)}
+                />
+                <Control
+                  label="下裁"
+                  min={0}
+                  max={45}
+                  unit="%"
+                  value={cropVal.bottom * 100}
+                  onChange={(n, g) => updateCrop({ bottom: n / 100 }, g)}
+                />
+                <Control
+                  label="左裁"
+                  min={0}
+                  max={45}
+                  unit="%"
+                  value={cropVal.left * 100}
+                  onChange={(n, g) => updateCrop({ left: n / 100 }, g)}
+                />
+                <Control
+                  label="右裁"
+                  min={0}
+                  max={45}
+                  unit="%"
+                  value={cropVal.right * 100}
+                  onChange={(n, g) => updateCrop({ right: n / 100 }, g)}
+                />
+              </div>
+            </details>
+            {(item.kind === 'video' || item.kind === 'image') && (
+              <details open={Boolean(item.chromaKey?.enabled || (item.mask && item.mask.shape !== 'none'))}>
+                <summary className="cursor-pointer font-medium">蒙版与绿幕抠像</summary>
+                <div className="flex flex-col gap-2 mt-2">
+                  <select
+                    aria-label="画中画蒙版"
+                    value={item.mask?.shape ?? 'none'}
+                    onChange={(e) => {
+                      const shape = e.target.value as MaskShape
+                      update({
+                        ...item,
+                        mask:
+                          shape === 'none'
+                            ? undefined
+                            : {
+                                shape,
+                                radius: item.mask?.radius ?? 0.85,
+                                feather: item.mask?.feather ?? 0.06,
+                                invert: item.mask?.invert,
+                              },
+                      })
+                    }}
+                  >
+                    {maskShape.options.map((m) => (
+                      <option key={m} value={m}>
+                        蒙版：{maskLabels[m]}
+                      </option>
+                    ))}
+                  </select>
+                  {item.mask && item.mask.shape !== 'none' && (
+                    <>
+                      <Control
+                        label="范围"
+                        min={10}
+                        max={100}
+                        unit="%"
+                        value={item.mask.radius * 100}
+                        onChange={(n, g) =>
+                          update(
+                            { ...item, mask: { ...item.mask!, radius: n / 100 } },
+                            g ? item.id + ':' + g : undefined,
+                          )
+                        }
+                      />
+                      <Control
+                        label="羽化"
+                        min={0}
+                        max={50}
+                        unit="%"
+                        value={item.mask.feather * 100}
+                        onChange={(n, g) =>
+                          update(
+                            { ...item, mask: { ...item.mask!, feather: n / 100 } },
+                            g ? item.id + ':' + g : undefined,
+                          )
+                        }
+                      />
+                      <label className="flex items-center gap-2">
+                        <input
+                          type="checkbox"
+                          checked={!!item.mask.invert}
+                          onChange={(e) => update({ ...item, mask: { ...item.mask!, invert: e.target.checked } })}
+                        />
+                        反转蒙版区域
+                      </label>
+                    </>
+                  )}
+                  <label className="flex items-center gap-2 pt-1 border-t border-[var(--slate-5)]">
+                    <input
+                      type="checkbox"
+                      checked={!!item.chromaKey?.enabled}
+                      onChange={(e) =>
+                        update({
+                          ...item,
+                          chromaKey: e.target.checked
+                            ? {
+                                enabled: true,
+                                color: item.chromaKey?.color ?? '#00b140',
+                                similarity: item.chromaKey?.similarity ?? 0.22,
+                                blend: item.chromaKey?.blend ?? 0.08,
+                              }
+                            : undefined,
+                        })
+                      }
+                    />
+                    启用绿幕 / 色度抠像
+                  </label>
+                  {item.chromaKey?.enabled && (
+                    <>
+                      <div className="flex items-center gap-1">
+                        {[
+                          ['绿幕', '#00b140'],
+                          ['纯绿', '#00ff00'],
+                          ['蓝幕', '#0047bb'],
+                        ].map(([label, hex]) => (
+                          <Button
+                            key={hex}
+                            className="small"
+                            aria-pressed={item.chromaKey?.color.toLowerCase() === hex}
+                            onClick={() => update({ ...item, chromaKey: { ...item.chromaKey!, color: hex } })}
+                          >
+                            {label}
+                          </Button>
+                        ))}
+                        <input
+                          type="color"
+                          aria-label="自定义抠像颜色"
+                          value={item.chromaKey.color}
+                          onChange={(e) =>
+                            update({ ...item, chromaKey: { ...item.chromaKey!, color: e.target.value } })
+                          }
+                        />
+                      </div>
+                      <Control
+                        label="相似度"
+                        min={5}
+                        max={65}
+                        unit="%"
+                        value={item.chromaKey.similarity * 100}
+                        onChange={(n, g) =>
+                          update(
+                            { ...item, chromaKey: { ...item.chromaKey!, similarity: n / 100 } },
+                            g ? item.id + ':' + g : undefined,
+                          )
+                        }
+                      />
+                      <Control
+                        label="边缘平滑"
+                        min={0}
+                        max={45}
+                        unit="%"
+                        value={item.chromaKey.blend * 100}
+                        onChange={(n, g) =>
+                          update(
+                            { ...item, chromaKey: { ...item.chromaKey!, blend: n / 100 } },
+                            g ? item.id + ':' + g : undefined,
+                          )
+                        }
+                      />
+                    </>
+                  )}
+                </div>
+              </details>
+            )}
+            {item.kind === 'video' && (
+              <details
+                open={Boolean(
+                  item.enhance?.deflicker ||
+                    item.enhance?.motionBlur ||
+                    item.enhance?.slowMoInterpolate ||
+                    item.enhance?.delogo,
+                )}
+              >
+                <summary className="cursor-pointer font-medium">画质增强（防抖 / 去频闪 / 补帧 / 去水印）</summary>
+                <div className="flex flex-col gap-2 mt-2">
+                  <div className="flex items-center gap-1">
+                    <select
+                      aria-label="防抖强度"
+                      value={stabLevel}
+                      onChange={(e) => setStabLevel(e.target.value as typeof stabLevel)}
+                    >
+                      <option value="low">轻度防抖</option>
+                      <option value="medium">标准防抖</option>
+                      <option value="high">强力防抖</option>
+                    </select>
+                    <Button
+                      className="secondary small grow"
+                      disabled={busy}
+                      onClick={() => void window.lumia.stabilizeAsset(item.assetId, stabLevel, p.settings.proxy).catch(notify)}
+                    >
+                      生成防抖视频
+                    </Button>
+                  </div>
+                  <label className="flex items-center gap-2">
+                    <input
+                      type="checkbox"
+                      checked={!!item.enhance?.deflicker}
+                      onChange={(e) =>
+                        update({ ...item, enhance: { ...item.enhance, deflicker: e.target.checked } })
+                      }
+                    />
+                    去除灯光频闪 (deflicker)
+                  </label>
+                  <label className="flex items-center gap-2">
+                    <input
+                      type="checkbox"
+                      checked={!!item.enhance?.motionBlur}
+                      onChange={(e) =>
+                        update({ ...item, enhance: { ...item.enhance, motionBlur: e.target.checked } })
+                      }
+                    />
+                    导出运动模糊 (Motion Blur)
+                  </label>
+                  <label className="flex items-center gap-2">
+                    <input
+                      type="checkbox"
+                      checked={!!item.enhance?.slowMoInterpolate}
+                      onChange={(e) =>
+                        update({ ...item, enhance: { ...item.enhance, slowMoInterpolate: e.target.checked } })
+                      }
+                    />
+                    慢动作光流补帧 (倍速 &lt; 1x 时生效)
+                  </label>
+                  <label className="flex items-center gap-2 pt-1 border-t border-[var(--slate-5)]">
+                    <input
+                      type="checkbox"
+                      checked={!!item.enhance?.delogo}
+                      onChange={(e) =>
+                        update({
+                          ...item,
+                          enhance: {
+                            ...item.enhance,
+                            delogo: e.target.checked ? { x: 0.78, y: 0.04, w: 0.18, h: 0.08 } : undefined,
+                          },
+                        })
+                      }
+                    />
+                    固定区域去水印 / 台标 (delogo)
+                  </label>
+                  {item.enhance?.delogo && (
+                    <>
+                      <Control
+                        label="X 位置"
+                        min={0}
+                        max={90}
+                        unit="%"
+                        value={item.enhance.delogo.x * 100}
+                        onChange={(n, g) =>
+                          update(
+                            { ...item, enhance: { ...item.enhance, delogo: { ...item.enhance!.delogo!, x: n / 100 } } },
+                            g ? item.id + ':' + g : undefined,
+                          )
+                        }
+                      />
+                      <Control
+                        label="Y 位置"
+                        min={0}
+                        max={90}
+                        unit="%"
+                        value={item.enhance.delogo.y * 100}
+                        onChange={(n, g) =>
+                          update(
+                            { ...item, enhance: { ...item.enhance, delogo: { ...item.enhance!.delogo!, y: n / 100 } } },
+                            g ? item.id + ':' + g : undefined,
+                          )
+                        }
+                      />
+                      <Control
+                        label="宽度"
+                        min={2}
+                        max={50}
+                        unit="%"
+                        value={item.enhance.delogo.w * 100}
+                        onChange={(n, g) =>
+                          update(
+                            { ...item, enhance: { ...item.enhance, delogo: { ...item.enhance!.delogo!, w: n / 100 } } },
+                            g ? item.id + ':' + g : undefined,
+                          )
+                        }
+                      />
+                      <Control
+                        label="高度"
+                        min={2}
+                        max={40}
+                        unit="%"
+                        value={item.enhance.delogo.h * 100}
+                        onChange={(n, g) =>
+                          update(
+                            { ...item, enhance: { ...item.enhance, delogo: { ...item.enhance!.delogo!, h: n / 100 } } },
+                            g ? item.id + ':' + g : undefined,
+                          )
+                        }
+                      />
+                    </>
+                  )}
+                </div>
+              </details>
+            )}
+            {item.kind === 'video' && (
+              <details>
+                <summary className="cursor-pointer font-medium">AI 智能视觉（转比例 / 追踪 / 动态抠像 / 超分）</summary>
+                <div className="flex flex-col gap-2 mt-2">
+                  <Button
+                    className="secondary small"
+                    disabled={busy || visionBusy}
+                    title="检测视频中人像/主体水平位置，自动生成平滑追踪关键帧（横屏转 9:16 竖屏必备）"
+                    onClick={async () => {
+                      setVisionBusy(true)
+                      try {
+                        const res = await window.lumia.autoReframe(item.assetId, item.in, item.out, p.canvas)
+                        if (!res.keyframes.length) throw Error('未能生成转比例轨迹')
+                        const mapped = res.keyframes.map((k) => ({ ...k, at: item.in + k.at }))
+                        update({ ...item, keyframes: mapped })
+                        notify(`智能转比例完成，已写入 ${mapped.length} 个平滑追踪关键帧`, 'ok')
+                      } catch (err) {
+                        notify(err)
+                      } finally {
+                        setVisionBusy(false)
+                      }
+                    }}
+                  >
+                    <Sparkles size={13} />
+                    {visionBusy ? '分析中…' : '智能转比例 (Auto Reframe)'}
+                  </Button>
+                  <Button
+                    className="secondary small"
+                    disabled={busy || visionBusy}
+                    title="追踪预览区「圈选给 AI」框选的目标（未圈选则追踪画面中心），自动生成跟随文字图层"
+                    onClick={async () => {
+                      setVisionBusy(true)
+                      try {
+                        const region = useAI.getState().region
+                        const box = region
+                          ? { x: region.x, y: region.y, w: region.width, h: region.height }
+                          : { x: 0.4, y: 0.35, w: 0.2, h: 0.2 }
+                        const res = await window.lumia.trackObject(item.assetId, item.in, item.out, box)
+                        if (!res.keyframes.length) throw Error('未追踪到有效运动轨迹')
+                        const ops = insert(state().project, 'text', item.start)
+                        const last = ops.at(-1)
+                        if (last?.type === 'insert' && last.clip.kind === 'text') {
+                          last.clip.end = item.end
+                          last.clip.out = item.end - item.start
+                          last.clip.text = '追踪标签'
+                          last.clip.hexColor = '#FFE600'
+                          last.clip.strokeColor = '#000000'
+                          last.clip.strokeWidth = 3
+                          last.clip.keyframes = res.keyframes
+                          if (commit('目标运动追踪', ops, [last.clip.id])) {
+                            notify(`目标追踪完成，已生成跟随标签（${res.keyframes.length} 关键帧）`, 'ok')
+                          }
+                        }
+                      } catch (err) {
+                        notify(err)
+                      } finally {
+                        setVisionBusy(false)
+                      }
+                    }}
+                  >
+                    目标运动追踪（生成跟随标签）
+                  </Button>
+                  <Button
+                    className="secondary small"
+                    disabled={busy || visionBusy}
+                    title="使用本地开源 BiRefNet + 时序平滑生成带透明通道的 ProRes 4444 视频（单段最长 15s）"
+                    onClick={() =>
+                      void window.lumia.videoMatting(item.assetId, item.in, item.out, p.settings.proxy).catch(notify)
+                    }
+                  >
+                    视频动态人像抠像（透明 MOV）
+                  </Button>
+                  <div className="flex gap-1">
+                    <Button
+                      className="secondary small grow"
+                      disabled={busy || visionBusy}
+                      title="Lanczos + 保边降噪 + 细节锐化 2x 超清放大"
+                      onClick={() => void window.lumia.upscaleAsset(item.assetId, '2x', p.settings.proxy).catch(notify)}
+                    >
+                      2x 画质超清
+                    </Button>
+                    <Button
+                      className="secondary small grow"
+                      disabled={busy || visionBusy}
+                      title="光流运动补偿生成 60fps 2x 丝滑慢动作"
+                      onClick={() =>
+                        void window.lumia.interpolateAsset(item.assetId, '2x', p.settings.proxy).catch(notify)
+                      }
+                    >
+                      光流 2x 慢放
+                    </Button>
+                  </div>
+                </div>
+              </details>
+            )}
+          </section>
+        </>
+      )}
+      {(item.kind === 'video' || item.kind === 'audio') && (
+        <section>
+          <details open={Boolean((item.speed && item.speed !== 1) || item.reversed)}>
+            <summary className="cursor-pointer font-medium">变速与倒放</summary>
+            <div className="flex flex-col gap-2 mt-2">
+              <Control
+                label="倍速"
+                min={0.25}
+                max={4}
+                step={0.05}
+                unit="x"
+                commitOnRelease
+                value={item.speed ?? 1}
+                onChange={(n) => {
+                  try {
+                    commit('调整速度', setClipSpeed(p, item, n, item.reversed))
+                  } catch (error) {
+                    notify(error)
+                  }
+                }}
+              />
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex gap-1">
+                  {[0.5, 1, 1.5, 2].map((s) => (
+                    <Button
+                      key={s}
+                      className="small"
+                      aria-pressed={(item.speed ?? 1) === s}
+                      onClick={() => {
+                        try {
+                          commit('调整速度', setClipSpeed(p, item, s, item.reversed))
+                        } catch (error) {
+                          notify(error)
+                        }
+                      }}
+                    >
+                      {s}x
+                    </Button>
+                  ))}
+                </div>
+                <label className="flex items-center gap-1">
+                  <input
+                    type="checkbox"
+                    checked={!!item.reversed}
+                    onChange={(e) => update({ ...item, reversed: e.target.checked })}
+                  />
+                  倒放
+                </label>
+              </div>
+            </div>
+          </details>
         </section>
       )}
-      {asset?.hasAudio && (
+      {asset?.hasAudio && (item.kind === 'video' || item.kind === 'audio') && (
         <section>
           <h3>音频</h3>
           <Control
@@ -397,6 +1415,132 @@ function Properties({ item }: { item: Clip }) {
               )
             }}
           />
+          <Control
+            label="淡入"
+            min={0}
+            max={5}
+            step={0.1}
+            unit="s"
+            value={(item.audioFade?.fadeIn ?? 0) / SECOND}
+            onChange={(s, g) =>
+              update(
+                { ...item, audioFade: { fadeIn: Math.round(s * SECOND), fadeOut: item.audioFade?.fadeOut ?? 0 } },
+                g ? item.id + ':' + g : undefined,
+              )
+            }
+          />
+          <Control
+            label="淡出"
+            min={0}
+            max={5}
+            step={0.1}
+            unit="s"
+            value={(item.audioFade?.fadeOut ?? 0) / SECOND}
+            onChange={(s, g) =>
+              update(
+                { ...item, audioFade: { fadeIn: item.audioFade?.fadeIn ?? 0, fadeOut: Math.round(s * SECOND) } },
+                g ? item.id + ':' + g : undefined,
+              )
+            }
+          />
+          <label className="flex items-center gap-2">
+            <input
+              type="checkbox"
+              checked={!!item.audioFx?.denoise}
+              onChange={(e) =>
+                update({
+                  ...item,
+                  audioFx: { ...item.audioFx, denoise: e.target.checked, denoiseStrength: item.audioFx?.denoiseStrength ?? 0.6 },
+                })
+              }
+            />
+            音频智能降噪 (FFT 去底噪)
+          </label>
+          {item.audioFx?.denoise && (
+            <Control
+              label="降噪度"
+              min={10}
+              max={100}
+              unit="%"
+              value={(item.audioFx.denoiseStrength ?? 0.6) * 100}
+              onChange={(n, g) =>
+                update(
+                  { ...item, audioFx: { ...item.audioFx, denoiseStrength: n / 100 } },
+                  g ? item.id + ':' + g : undefined,
+                )
+              }
+            />
+          )}
+          <label className="flex items-center gap-2">
+            <input
+              type="checkbox"
+              checked={!!item.audioFx?.loudnorm}
+              onChange={(e) => update({ ...item, audioFx: { ...item.audioFx, loudnorm: e.target.checked } })}
+            />
+            响度统一 (EBU R128 -16 LUFS)
+          </label>
+          <select
+            aria-label="声道填充"
+            value={item.audioFx?.channelFill ?? 'stereo'}
+            onChange={(e) =>
+              update({ ...item, audioFx: { ...item.audioFx, channelFill: e.target.value as ChannelFill } })
+            }
+          >
+            {channelFill.options.map((ch) => (
+              <option key={ch} value={ch}>
+                声道：{channelLabels[ch]}
+              </option>
+            ))}
+          </select>
+          <select
+            aria-label="趣味变声与人声增强"
+            value={item.audioFx?.voice ?? 'none'}
+            onChange={(e) =>
+              update({ ...item, audioFx: { ...item.audioFx, voice: e.target.value as VoicePreset } })
+            }
+          >
+            {voicePreset.options.map((vp) => (
+              <option key={vp} value={vp}>
+                声音效果：{voiceLabels[vp]}
+              </option>
+            ))}
+          </select>
+          {asset?.waveform && (
+            <Button
+              className="secondary small"
+              onClick={() => {
+                try {
+                  const marks = detectBeatBookmarks(p, item, asset)
+                  commit(
+                    '自动打节拍卡点',
+                    marks.map((bm) => ({ type: 'bookmark', bookmark: bm })),
+                  )
+                  notify(`已自动标记 ${marks.length} 个节拍卡点（时间线拖拽自动吸附）`, 'ok')
+                } catch (err) {
+                  notify(err)
+                }
+              }}
+            >
+              <Sparkles size={14} />
+              自动打节拍卡点
+            </Button>
+          )}
+          {item.kind === 'video' && (
+            <Button
+              className="secondary small"
+              onClick={async () => {
+                const res = await studio({ action: 'useSound', assetId: asset.id })
+                if (res?.media) {
+                  update({ ...item, transform: { ...item.transform, volume: 0 } })
+                  addMedia(res.media)
+                  notify('已分离音频')
+                }
+              }}
+            >
+              <Music2 size={14} />
+              分离音频到音轨
+            </Button>
+          )}
         </section>
       )}
     </div>

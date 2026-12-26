@@ -23,12 +23,13 @@ def cached(value, suffix):
 
 def session(job, key, file):
     import onnxruntime as ort
+    from .inference import onnx_providers
 
     def load(folder):
         settings = ort.SessionOptions()
         settings.intra_op_num_threads = 6
         return ort.InferenceSession(
-            str(folder / file), settings, providers=["CPUExecutionProvider"]
+            str(folder / file), settings, providers=onnx_providers()
         )
 
     return pool.load(key, load, lambda v, s: job.report(v * 0.3, s), job.check)

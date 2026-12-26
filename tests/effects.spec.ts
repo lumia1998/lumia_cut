@@ -41,7 +41,7 @@ test('opaque HyperFrames title, region, transparent render and timed export',asy
     await expect(page.getByAltText('圈选截图')).toBeVisible()
     const file=join(dir,'fx.mp4')
     await selectOutput(app,file)
-    await button(page,'Export').click()
+    await button(page,'导出').click()
     await page.getByLabel('分辨率').selectOption('720')
     await page.getByLabel('帧率',{exact:false}).selectOption('24')
     await page.getByLabel('硬件加速').uncheck()

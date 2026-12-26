@@ -32,7 +32,8 @@ def write_otio(data, path):
         return ot.opentime.TimeRange(time(t), time(length))
 
     timeline = ot.schema.Timeline(name=data["name"], global_start_time=time(0))
-    timeline.metadata["LumiaCut"] = {"height": data["height"]}
+    width = data.get("width") or (data["height"] * 16 // 9)
+    timeline.metadata["LumiaCut"] = {"width": width, "height": data["height"]}
     for i, lane in enumerate(data["tracks"]):
         track = ot.schema.Track(
             name=str(i + 1), kind="Audio" if lane["kind"] == "audio" else "Video"
@@ -77,9 +78,11 @@ def read_otio(text):
         return round(t.to_seconds() * SECOND)
 
     tracks = []
+    warnings = []
     for track in timeline.tracks:
         if not isinstance(track, ot.schema.Track) or track.source_range:
-            raise ValueError("请先展开嵌套或裁剪的轨道")
+            warnings.append("已跳过嵌套或裁剪的轨道")
+            continue
         clips = []
         for item in track:
             if isinstance(item, ot.schema.Gap):
@@ -87,10 +90,12 @@ def read_otio(text):
             if (
                 not isinstance(item, ot.schema.Clip)
                 or not isinstance(item.media_reference, ot.schema.ExternalReference)
-                or item.effects
                 or not item.enabled
             ):
-                raise ValueError("仅支持普通外部媒体片段，请先展开转场与特效")
+                warnings.append("已跳过不支持的 OTIO 项（如转场或禁用片段）")
+                continue
+            if item.effects:
+                warnings.append("已忽略 OTIO 外部特效：" + item.name)
             span = item.trimmed_range()
             origin = item.media_reference.available_range
             clips.append(
@@ -103,14 +108,15 @@ def read_otio(text):
                     "transform": dict(item.metadata.get("LumiaCut", {})),
                 }
             )
-        tracks.append(
-            dict(
-                kind=track.kind.lower(),
-                hidden=not track.enabled,
-                muted=track.metadata.get("muted", False),
-                clips=clips,
+        if clips:
+            tracks.append(
+                dict(
+                    kind=track.kind.lower(),
+                    hidden=not track.enabled,
+                    muted=track.metadata.get("muted", False),
+                    clips=clips,
+                )
             )
-        )
     marks = [
         dict(
             at=ticks(m.marked_range.start_time),
@@ -119,12 +125,17 @@ def read_otio(text):
         )
         for m in timeline.tracks.markers
     ]
+    meta = timeline.metadata.get("LumiaCut", {})
+    height = meta.get("height", 1080)
+    width = meta.get("width", height * 16 // 9)
     return dict(
         name=timeline.name,
         tracks=tracks,
         marks=marks,
+        warnings=list(dict.fromkeys(warnings)),
         rate=(timeline.global_start_time or timeline.duration()).rate,
-        height=timeline.metadata.get("LumiaCut", {}).get("height", 1080),
+        width=width,
+        height=height,
     )
 
 
@@ -135,11 +146,12 @@ def sec(t):
 def write_xml(data, path):
     root = ET.Element("fcpxml", version="1.10")
     resources = ET.SubElement(root, "resources")
+    width = data.get("width") or (data["height"] * 16 // 9)
     ET.SubElement(
         resources,
         "format",
         id="r1",
-        width=str(data["height"] * 16 // 9),
+        width=str(width),
         height=str(data["height"]),
         frameDuration=sec(round(SECOND / data["rate"])),
     )
@@ -208,6 +220,7 @@ def read_xml(text):
     fmt = resources[seq.get("format")]
     lanes = {}
     marks = []
+    warnings = []
 
     def visit(parent, origin):
         cursor = 0
@@ -226,10 +239,11 @@ def read_xml(text):
                     )
                 )
                 continue
-            if item.tag in ("adjust-volume", "metadata", "note"):
+            if item.tag in ("adjust-volume", "metadata", "note", "audio-channel-source"):
                 continue
             if item.tag not in ("gap", "asset-clip", "video", "audio"):
-                raise ValueError("请先展开或移除不支持的 FCPXML 元素 " + item.tag)
+                warnings.append("已跳过不支持的 FCPXML 元素 " + item.tag)
+                continue
             length = ticks(item.get("duration"))
             source = ticks(item.get("start", "0s"))
             lane = int(item.get("lane", 0))
@@ -260,12 +274,16 @@ def read_xml(text):
         dict(kind=k[0], hidden=k[2], muted=k[3], clips=lanes[k])
         for k in sorted(lanes, key=lambda k: k[1])
     ]
+    height = int(fmt.get("height", 1080))
+    width = int(fmt.get("width", height * 16 // 9))
     return dict(
         name=projects[0].get("name", ""),
-        height=int(fmt.get("height", 1080)),
+        width=width,
+        height=height,
         rate=SECOND / ticks(fmt.get("frameDuration")),
         tracks=tracks,
         marks=marks,
+        warnings=list(dict.fromkeys(warnings)),
     )
 
 
@@ -275,9 +293,10 @@ def write_draft(data, path):
     def us(t):
         return round(t * 1000000 / SECOND)
 
+    width = data.get("width") or (data["height"] * 16 // 9)
     script = draft.DraftFolder(str(path.parent)).create_draft(
         path.name,
-        data["height"] * 16 // 9,
+        width,
         data["height"],
         round(data["rate"]),
         maintrack_adsorb=False,
@@ -294,12 +313,13 @@ def write_draft(data, path):
         )
         for c in lane["clips"]:
             length = us(c["start"] + c["duration"]) - us(c["start"])
+            src_len = us(c.get("sourceDuration", c["duration"]))
             segment = draft.AudioSegment if audio else draft.VideoSegment
             script.add_segment(
                 segment(
                     c["path"],
                     draft.Timerange(us(c["start"]), length),
-                    source_timerange=draft.Timerange(us(c["in"]), length),
+                    source_timerange=draft.Timerange(us(c["in"]), src_len),
                     volume=c["transform"]["volume"],
                 ),
                 track,
@@ -312,41 +332,59 @@ def read_draft(text):
     sources = {
         m["id"]: m["path"]
         for group in ("videos", "audios")
-        for m in data["materials"].get(group, [])
+        for m in data.get("materials", {}).get(group, [])
+        if m.get("id") and m.get("path")
     }
     tracks = []
-    for lane in data["tracks"]:
+    warnings = []
+    for lane in data.get("tracks", []):
+        lane_type = lane.get("type")
+        if lane_type not in ("video", "audio"):
+            if lane.get("segments"):
+                warnings.append(f"已跳过剪映 {lane_type or '特殊'} 轨道（{len(lane['segments'])} 项）")
+            continue
         clips = []
-        for c in lane["segments"]:
-            if (
-                c.get("reverse")
-                or c.get("speed", 1) != 1
-                or lane["type"] not in ("video", "audio")
-            ):
-                raise ValueError("仅支持普通音视频及图片轨道，请先移除变速和特殊图层")
+        for c in lane.get("segments", []):
+            mat_id = c.get("material_id")
+            if mat_id not in sources:
+                warnings.append("已跳过缺少本地路径的剪映片段")
+                continue
             target = c["target_timerange"]
-            clips.append(
-                {
-                    "path": sources[c["material_id"]],
-                    "start": round(target["start"] * 0.12),
-                    "duration": round(target["duration"] * 0.12),
-                    "in": round(
-                        (c.get("source_timerange") or {}).get("start", 0) * 0.12
-                    ),
-                    "transform": {"volume": c.get("volume", 1)},
-                }
+            spd = float(c.get("speed", 1) or 1)
+            spd = max(0.1, min(8.0, spd))
+            entry = {
+                "path": sources[mat_id],
+                "start": round(target["start"] * 0.12),
+                "duration": round(target["duration"] * 0.12),
+                "in": round(
+                    (c.get("source_timerange") or {}).get("start", 0) * 0.12
+                ),
+                "transform": {"volume": c.get("volume", 1)},
+            }
+            if abs(spd - 1.0) > 0.001:
+                entry["speed"] = round(spd, 2)
+            if c.get("reverse"):
+                entry["reversed"] = True
+            clips.append(entry)
+        if clips:
+            tracks.append(
+                dict(
+                    kind=lane_type,
+                    muted=bool(lane.get("attribute", 0) & 1),
+                    clips=clips,
+                )
             )
-        tracks.append(
-            dict(
-                kind=lane["type"], muted=bool(lane.get("attribute", 0) & 1), clips=clips
-            )
-        )
+    canvas = data.get("canvas_config", {})
+    height = int(canvas.get("height", 1080))
+    width = int(canvas.get("width", height * 16 // 9))
     return dict(
         name=data.get("name", ""),
-        height=data["canvas_config"]["height"],
-        rate=data["fps"],
+        width=width,
+        height=height,
+        rate=data.get("fps", 30),
         tracks=tracks,
         marks=[],
+        warnings=list(dict.fromkeys(warnings)),
     )
 
 

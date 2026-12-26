@@ -1,4 +1,5 @@
 import { test,expect } from '@playwright/test'
+import { createServer } from 'node:http'
 import { join } from 'node:path'
 import {execFileSync} from 'node:child_process'
 import { mkdir,readFile,symlink } from 'node:fs/promises'
@@ -54,6 +55,99 @@ test('new-track proposals render a ghost lane on an empty timeline',async ({},in
   }finally{await app.close()}
 })
 
+test('Magpie local gateway discovers multi-channel models, handles empty catalog, and persists per-route protocol',async ({},info)=>{
+  let emptyMode=true
+  const server=createServer((req,res)=>{
+    res.setHeader('Content-Type','application/json')
+    if(req.url==='/v1/models?kind=image'){
+      if(emptyMode){
+        res.end(JSON.stringify({object:'list',data:[]}))
+      }else{
+        res.end(JSON.stringify({
+          object:'list',
+          data:[
+            {id:'google/gemini-2.5-flash-image',display_name:'Nano Banana',owned_by:'google',magpie_label:'Nano Banana · Google',kind:'image',modalities:{output:['image']}},
+            {id:'openai/gpt-image-2',display_name:'GPT Image 2',owned_by:'openai',magpie_label:'GPT Image 2 · OpenAI',kind:'image'},
+          ],
+        }))
+      }
+      return
+    }
+    if(req.url==='/v1/models'){
+      if(emptyMode){
+        res.end(JSON.stringify({object:'list',data:[]}))
+      }else{
+        res.end(JSON.stringify({
+          object:'list',
+          data:[
+            {id:'chatgpt/foo',display_name:'Foo',owned_by:'chatgpt',magpie_label:'Foo · ChatGPT',supported_reasoning_levels:['low','medium','high'],default_reasoning_level:'medium',pricing:{prompt:'0.000003',completion:'0.000015'}},
+            {id:'foo',display_name:'Foo',owned_by:'direct',magpie_label:'Foo · Direct'},
+            {id:'xai/foo',display_name:'Foo',owned_by:'xai',magpie_label:'Foo · xAI'},
+            {id:'channel-a/claude-sonnet',display_name:'Claude Sonnet',owned_by:'anthropic',magpie_label:'Claude Sonnet · Channel A'},
+          ],
+        }))
+      }
+      return
+    }
+    if(req.url==='/api/hello'){
+      res.end(JSON.stringify({name:'magpie',version:'0.10.0'}))
+      return
+    }
+    res.statusCode=404
+    res.end(JSON.stringify({error:'not_found'}))
+  })
+  await new Promise<void>(resolve=>server.listen(0,'127.0.0.1',resolve))
+  const addr=server.address()
+  const port=typeof addr==='object'&&addr?addr.port:0
+  const {app,page}=await launch(info.outputPath('magpie-ui'))
+  try{
+    await button(page,'AI 设置').click()
+    const dialog=page.getByRole('dialog')
+    await dialog.getByLabel('对话引擎').selectOption('magpie')
+    await dialog.getByLabel('接口地址').fill(`http://127.0.0.1:${port}`)
+    await button(page,'探测/拉模型').click()
+    await expect(dialog.getByText(/当前模型目录为空/)).toBeVisible()
+
+    emptyMode=false
+    await button(page,'探测/拉模型').click()
+    const listbox=dialog.getByRole('listbox',{name:'发现的模型'})
+    const options=listbox.getByRole('option')
+    await expect(options).toHaveCount(4)
+    await expect(listbox.getByText('Foo · ChatGPT')).toBeVisible()
+    await expect(listbox.getByText('Foo · Direct')).toBeVisible()
+    await expect(listbox.getByText('Foo · xAI')).toBeVisible()
+
+    // Bind distinct protocols for same-named models across channels
+    await listbox.getByRole('option',{name:/Foo · ChatGPT/}).click()
+    await dialog.getByLabel(/路由协议格式|接口协议格式/).selectOption('responses')
+    await dialog.getByLabel('推理强度 (Reasoning)').selectOption('high')
+    await listbox.getByRole('option',{name:/Foo · xAI/}).click()
+    await dialog.getByLabel(/路由协议格式|接口协议格式/).selectOption('chat-completions')
+    await listbox.getByRole('option',{name:/Foo · ChatGPT/}).click()
+    await expect(dialog.getByLabel(/路由协议格式|接口协议格式/)).toHaveValue('responses')
+
+    // Magpie image model discovery (`?kind=image`) and selection
+    await dialog.getByLabel('默认绘图接口').selectOption('magpie')
+    const imgListbox=dialog.getByRole('listbox',{name:'发现的生图模型'})
+    await expect(imgListbox.getByRole('option')).toHaveCount(2)
+    await imgListbox.getByRole('option',{name:/Nano Banana/}).click()
+
+    await button(page,'保存设置').click()
+    await expect(page.getByRole('dialog')).toHaveCount(0)
+
+    const saved=JSON.parse(await readFile(join(info.outputPath('magpie-ui'),'lumiacut','assistant.json'),'utf8'))
+    expect(saved.settings.provider).toBe('magpie')
+    expect(saved.settings.model).toBe('chatgpt/foo')
+    expect(saved.settings.imageProvider).toBe('magpie')
+    expect(saved.settings.imageModel).toBe('google/gemini-2.5-flash-image')
+    expect(saved.settings.routeProtocols[JSON.stringify(['magpie-route','chatgpt/foo'])]).toBe('responses')
+    expect(saved.settings.routeProtocols[JSON.stringify(['magpie-route','xai/foo'])]).toBe('chat-completions')
+  }finally{
+    await app.close()
+    await new Promise<void>(resolve=>server.close(()=>resolve()))
+  }
+})
+
 test('local voice, WhisperX alignment, Qwen, editable captions, sidecar recovery and export',async ({},info)=>{
   test.skip(!process.env.LUMIA_SPEECH_SAMPLE,'Set LUMIA_SPEECH_SAMPLE to a Mandarin wav for the integration test')
   test.setTimeout(300000)
@@ -99,7 +193,7 @@ test('local voice, WhisperX alignment, Qwen, editable captions, sidecar recovery
     await button(page,'暂停').click()
     await page.keyboard.press('Control+s')
     await selectOutput(app,join(dir,'after.mp4'))
-    await button(page,'Export').click()
+    await button(page,'导出').click()
     await page.getByLabel('硬件加速').uncheck()
     await button(page,'开始导出').click()
     await verifyExport(page)

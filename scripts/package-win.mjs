@@ -129,14 +129,28 @@ async function bundleSidecar(stageDir) {
         if (!Number.isInteger(error.status) || error.status >= 8) throw error
       }
     }
-    await mkdir(runtime, {recursive:true})
-    for (const name of ['python.exe', 'python3.dll', 'python311.dll', 'vcruntime140.dll', 'vcruntime140_1.dll', 'LICENSE.txt']) {
-      await cp(join(base, name), join(runtime, name))
+    await mkdir(runtime, { recursive: true })
+    const pyDlls = execFileSync(
+      installedPython,
+      ['-c', 'import sys; print(f"python{sys.version_info.major}{sys.version_info.minor}.dll")'],
+      options,
+    ).trim()
+    for (const name of ['python.exe', 'python3.dll', pyDlls, 'vcruntime140.dll', 'vcruntime140_1.dll', 'LICENSE.txt']) {
+      if (existsSync(join(base, name))) await cp(join(base, name), join(runtime, name))
     }
-    copyTree(join(base,'DLLs'),join(runtime,'DLLs'))
-    copyTree(join(base,'Lib'),join(runtime,'Lib'),['site-packages'])
-    copyTree(join(sidecarSrc,'.venv/Lib/site-packages'),join(runtime,'Lib/site-packages'))
-    execFileSync(join(runtime,'python.exe'),['-I','-B','-c','import onnxruntime, numpy, PIL, fastapi, torch, sherpa_onnx, whisperx, yt_dlp, lancedb, pyarrow'],{...options,timeout:60000})
+    copyTree(join(base, 'DLLs'), join(runtime, 'DLLs'))
+    copyTree(join(base, 'Lib'), join(runtime, 'Lib'), ['site-packages'])
+    copyTree(join(sidecarSrc, '.venv/Lib/site-packages'), join(runtime, 'Lib/site-packages'))
+    execFileSync(
+      join(runtime, 'python.exe'),
+      [
+        '-I',
+        '-B',
+        '-c',
+        'import onnxruntime, numpy, PIL, fastapi, torch, sherpa_onnx, whisperx, transformers, yt_dlp, lancedb, pyarrow, opentimelineio, pyJianYingDraft, defusedxml',
+      ],
+      { ...options, timeout: 60000 },
+    )
   }
 }
 
@@ -150,8 +164,11 @@ try {
   await cp('apps/desktop/out', join(app, 'out'), { recursive: true })
   await cp('apps/desktop/assets', join(app, 'assets'), { recursive: true })
   await cp('vendor/bin', join(stage, 'resources/vendor/bin'), { recursive: true })
-  for (const name of ['FFmpeg-LICENSE.txt', 'media-tools.json','yt-dlp.json']) {
+  for (const name of ['FFmpeg-LICENSE.txt', 'media-tools.json', 'yt-dlp.json']) {
     await cp(join('vendor', name), join(stage, 'resources/vendor', name))
+  }
+  if (existsSync('THIRD_PARTY_NOTICES.md')) {
+    await cp('THIRD_PARTY_NOTICES.md', join(stage, 'resources/THIRD_PARTY_NOTICES.md'))
   }
   await bundleEffects(stage)
   await bundleSidecar(stage)

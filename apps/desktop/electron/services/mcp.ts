@@ -1,222 +1,674 @@
-import {randomBytes,timingSafeEqual} from 'node:crypto'
-import {createServer,type Server} from 'node:http'
-import {writeFile,rm} from 'node:fs/promises'
-import {join} from 'node:path'
-import {z} from 'zod'
-import {allClips,duration,id,palette,ticks,fxTemplate,keyframes,frame,type Project,type PatchProposal} from '@lumia/core-schema'
-import {assistantPatch,cut,insert,patch,replace} from '@lumia/editor-core'
-import {fxCatalog,skillId} from '@lumia/core-schema'
-import type {Studio} from './studio'
+import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
+import { createServer, type Server } from 'node:http'
+import { writeFile, rm } from 'node:fs/promises'
+import { join } from 'node:path'
+import { z } from 'zod'
+import {
+  allClips,
+  blendMode,
+  buildStyleRecipe,
+  clipCrop,
+  duration,
+  filterCatalog,
+  filterPreset,
+  frame,
+  fxCatalog,
+  fxTemplate,
+  hexColor,
+  id,
+  keyframes,
+  palette,
+  SECOND,
+  skillId,
+  techniqueCategory,
+  ticks,
+  transitionCatalog,
+  transitionType,
+  type PatchProposal,
+  type Project,
+  type WorkshopChatContext,
+} from '@lumia/core-schema'
+import {
+  assistantPatch,
+  batchSubtitleStyle,
+  cut,
+  insert,
+  patch,
+  replace,
+  setClipSpeed,
+} from '@lumia/editor-core'
+import type { Studio } from './studio'
+import { listBuiltinSfx } from './sfx'
+import type { AgentToolSpec } from './agent'
 
 const tools = {
-  load_skill_evidences:z.strictObject({skillId:skillId.optional(),query:z.string().max(400),limit:z.int().min(1).max(12).default(3)}),
-  search_sfx_semantic:z.strictObject({query:z.string().trim().min(1).max(180)}),
-  search_fx_templates:z.strictObject({query:z.string().max(100)}),
-  propose_hyperframe_fx:z.strictObject({at:ticks,text:z.string().min(1).max(500),template:fxTemplate,duration:ticks.positive().max(7200000),color:palette.optional()}),
-  propose_generate_sticker:z.strictObject({at:ticks,prompt:z.string().trim().min(1).max(2000),provider:z.enum(['gemini','openai'])}),
-  propose_transform_keyframes:z.strictObject({clipId:id,keyframes:keyframes.refine(keys=>keys.length>0)}),
-  get_project_summary:z.strictObject({}),
-  read_transcript:z.strictObject({assetId:id}),
-  get_timeline_selection:z.strictObject({}),
-  propose_cut:z.strictObject({clipId:id,at:ticks}),
-  propose_trim:z.strictObject({clipId:id,at:ticks,side:z.enum(['left','right'])}),
-  propose_add_text:z.strictObject({text:z.string().min(1).max(500),at:ticks,color:palette.optional()}),
-  propose_transcript_edit:z.strictObject({clipId:id,text:z.string().min(1).max(500)}),
-  propose_attach_sfx:z.strictObject({assetId:id,at:ticks})
+  load_skill_evidences: z.strictObject({
+    skillId: skillId.optional(),
+    query: z.string().max(400),
+    limit: z.int().min(1).max(12).default(3),
+  }),
+  get_skill_recipe: z.strictObject({ skillId: skillId.optional() }),
+  search_sfx_semantic: z.strictObject({ query: z.string().trim().min(1).max(180) }),
+  list_builtin_sfx: z.strictObject({}),
+  search_fx_templates: z.strictObject({ query: z.string().max(100) }),
+  inspect_reference_video: z.strictObject({ referenceId: skillId.optional() }),
+  learn_reference_segment: z.strictObject({
+    skillId: skillId.optional(),
+    referenceId: skillId.optional(),
+    startSeconds: z.number().min(0).max(86400),
+    endSeconds: z.number().min(0).max(86400),
+    title: z.string().trim().min(1).max(180),
+    tags: z.array(z.string().trim().min(1).max(80)).max(20).default([]),
+    note: z.string().max(4000).default(''),
+    techniques: z
+      .array(
+        z.strictObject({
+          atSeconds: z.number().min(0).max(60),
+          endSeconds: z.number().min(0).max(60).optional(),
+          category: techniqueCategory,
+          technique: z.string().trim().min(1).max(120),
+          note: z.string().max(500).default(''),
+        }),
+      )
+      .max(30)
+      .default([]),
+  }),
+  annotate_evidence_technique: z.strictObject({
+    skillId: skillId.optional(),
+    evidenceId: skillId,
+    atSeconds: z.number().min(0).max(60),
+    endSeconds: z.number().min(0).max(60).optional(),
+    category: techniqueCategory,
+    technique: z.string().trim().min(1).max(120),
+    note: z.string().max(500).default(''),
+  }),
+  update_skill_guide: z.strictObject({
+    skillId: skillId.optional(),
+    appendMarkdown: z.string().trim().min(1).max(20000),
+  }),
+  propose_hyperframe_fx: z.strictObject({
+    at: ticks,
+    text: z.string().min(1).max(500),
+    template: fxTemplate,
+    duration: ticks.positive().max(7200000),
+    color: palette.optional(),
+    hexColor: hexColor.optional(),
+  }),
+  propose_generate_sticker: z.strictObject({
+    at: ticks,
+    prompt: z.string().trim().min(1).max(2000),
+    provider: z.enum(['gemini', 'openai', 'magpie']),
+    model: z.string().max(512).optional(),
+    transparent: z.boolean().optional(),
+    blendMode: blendMode.optional(),
+  }),
+  propose_transform_keyframes: z.strictObject({
+    clipId: id,
+    keyframes: keyframes.refine((keys) => keys.length > 0),
+  }),
+  propose_transition: z.strictObject({
+    clipId: id,
+    side: z.enum(['in', 'out']).default('in'),
+    type: transitionType,
+    durationTicks: ticks.positive().max(3 * SECOND).optional(),
+  }),
+  propose_speed: z.strictObject({
+    clipId: id,
+    speed: z.number().min(0.1).max(8),
+    reversed: z.boolean().optional(),
+  }),
+  propose_filter: z.strictObject({
+    clipId: id,
+    preset: filterPreset,
+    brightness: z.number().min(-0.5).max(0.5).optional(),
+    contrast: z.number().min(0.2).max(2.5).optional(),
+    saturation: z.number().min(0).max(2.5).optional(),
+    temperature: z.number().min(-0.5).max(0.5).optional(),
+    vignette: z.number().min(0).max(1).optional(),
+  }),
+  propose_audio_fade: z.strictObject({
+    clipId: id,
+    fadeInTicks: ticks.max(10 * SECOND).default(0),
+    fadeOutTicks: ticks.max(10 * SECOND).default(0),
+  }),
+  propose_crop_blend: z.strictObject({
+    clipId: id,
+    crop: clipCrop.optional(),
+    blendMode: blendMode.optional(),
+  }),
+  propose_batch_subtitle_style: z.strictObject({
+    fontFamily: z.string().trim().min(1).max(120).optional(),
+    fontSize: z.int().min(12).max(240).optional(),
+    bold: z.boolean().optional(),
+    hexColor: hexColor.optional(),
+    strokeColor: hexColor.optional(),
+    strokeWidth: z.number().min(0).max(24).optional(),
+    backgroundColor: hexColor.optional(),
+  }),
+  get_project_summary: z.strictObject({}),
+  read_transcript: z.strictObject({ assetId: id }),
+  get_timeline_selection: z.strictObject({}),
+  propose_cut: z.strictObject({ clipId: id, at: ticks }),
+  propose_trim: z.strictObject({ clipId: id, at: ticks, side: z.enum(['left', 'right']) }),
+  propose_add_text: z.strictObject({
+    text: z.string().min(1).max(500),
+    at: ticks,
+    color: palette.optional(),
+    hexColor: hexColor.optional(),
+    fontFamily: z.string().trim().min(1).max(120).optional(),
+    strokeWidth: z.number().min(0).max(24).optional(),
+  }),
+  propose_transcript_edit: z.strictObject({ clipId: id, text: z.string().min(1).max(500) }),
+  propose_attach_sfx: z.strictObject({ assetId: id, at: ticks }),
 }
-const descriptions:Record<keyof typeof tools,string>={
-  load_skill_evidences:'按摘要检索并读取命中的风格凭证',
-  search_sfx_semantic:'搜索已索引的本地音效与凭证音轨',
-  search_fx_templates:'按名称检索内置动效模板',
-  propose_hyperframe_fx:'添加透明花字动效，at 和 duration 的单位为 tick',
-  propose_generate_sticker:'提议生成并叠加贴纸，用户接受之后才调用图片模型',
-  propose_transform_keyframes:'设置画面关键帧，at 为从片段起点计算的整数 tick，pose 包含 x、y、scale、rotation、opacity',
-  get_project_summary:'读取当前工程摘要、素材列表与轨道片段',
-  read_transcript:'读取指定素材的逐字稿',
-  get_timeline_selection:'读取当前选中的片段 ID 与播放头时间刻度(1秒=120000)',
-  propose_cut:'在时间刻度 at 处分割指定片段',
-  propose_trim:'裁掉片段在 at 左侧(left)或右侧(right)的部分',
-  propose_add_text:'在指定时间刻度 at 添加文字/花字片段',
-  propose_transcript_edit:'修改字幕片段的文字内容',
-  propose_attach_sfx:'在指定时间刻度 at 插入音频/音效素材'
+
+const descriptions: Record<keyof typeof tools, string> = {
+  load_skill_evidences: '按摘要检索并读取命中的风格凭证（含结构化技巧标注）',
+  get_skill_recipe: '读取挂载或指定风格技能的完整结构化风格配方（JSON 规则与所有凭证技巧）',
+  search_sfx_semantic: '搜索已索引的本地音效与凭证音轨',
+  list_builtin_sfx: '列出内置 CC0 免费商用音效目录',
+  search_fx_templates: '按名称检索内置花字动效模板',
+  inspect_reference_video: '查看风格技能坊中当前载入的参考视频信息、时长和高光候选时间点',
+  learn_reference_segment: '从参考视频截取 5 至 15 秒区间保存为风格凭证，并附带标签和结构化技巧时间点',
+  annotate_evidence_technique: '为已有凭证在指定相对秒数处追加剪辑/转场/运镜/字幕/音效技巧标注',
+  update_skill_guide: '向当前风格技能总纲 SKILL.md 追加总结好的可执行剪辑规则',
+  propose_hyperframe_fx: '添加透明花字动效，at 和 duration 的单位为 tick（1秒=120000）',
+  propose_generate_sticker: '提议用生图模型生成透明贴纸或光效素材，用户接受后调用生图 API',
+  propose_transform_keyframes: '设置画面关键帧，at 为从片段起点计算的整数 tick，pose 包含 x、y、scale、rotation、opacity',
+  propose_transition: '为画面片段设置入场(in)或退场(out)转场（crossfade/fade-black/fade-white/wipe-left/wipe-right/slide-left/zoom/glitch）',
+  propose_speed: '调整视频或音频片段的播放倍速（0.1-8）或倒放',
+  propose_filter: '为画面片段应用开源滤镜预设或亮度/对比度/饱和度/色温/暗角调色',
+  propose_audio_fade: '为音视频片段设置音频淡入/淡出时长（tick）',
+  propose_crop_blend: '调整画面裁剪比例或叠加混合模式（screen 可用于黑底光效叠加）',
+  propose_batch_subtitle_style: '批量统一修改所有字幕片段的字体、字号、颜色、描边或底框样式',
+  get_project_summary: '读取当前工程摘要、画布比例、素材列表与轨道片段',
+  read_transcript: '读取指定素材的逐字稿',
+  get_timeline_selection: '读取当前选中的片段 ID 与播放头时间刻度(1秒=120000)',
+  propose_cut: '在时间刻度 at 处分割指定片段',
+  propose_trim: '裁掉片段在 at 左侧(left)或右侧(right)的部分',
+  propose_add_text: '在指定时间刻度 at 添加文字/字幕片段（默认使用 OPPO Sans）',
+  propose_transcript_edit: '修改字幕片段的文字内容',
+  propose_attach_sfx: '在指定时间刻度 at 插入音频/音效素材',
 }
-function safeToken(header:string|undefined,secret:string){
-  if(!header||!secret)return false
-  const expected=Buffer.from('Bearer '+secret)
-  const actual=Buffer.from(header)
-  return actual.length===expected.length && timingSafeEqual(actual,expected)
+
+const workshopToolNames = new Set<keyof typeof tools>([
+  'load_skill_evidences',
+  'get_skill_recipe',
+  'inspect_reference_video',
+  'learn_reference_segment',
+  'annotate_evidence_technique',
+  'update_skill_guide',
+])
+
+const editorOnlyToolNames = new Set<keyof typeof tools>([
+  'get_project_summary',
+  'read_transcript',
+  'get_timeline_selection',
+  'load_skill_evidences',
+  'get_skill_recipe',
+  'search_sfx_semantic',
+  'list_builtin_sfx',
+  'search_fx_templates',
+  'propose_cut',
+  'propose_trim',
+  'propose_add_text',
+  'propose_hyperframe_fx',
+  'propose_transform_keyframes',
+  'propose_generate_sticker',
+  'propose_transition',
+  'propose_speed',
+  'propose_filter',
+  'propose_audio_fade',
+  'propose_crop_blend',
+  'propose_batch_subtitle_style',
+  'propose_transcript_edit',
+  'propose_attach_sfx',
+])
+
+function safeToken(header: string | undefined, secret: string) {
+  if (!header || !secret) return false
+  const expected = Buffer.from('Bearer ' + secret)
+  const actual = Buffer.from(header)
+  return actual.length === expected.length && timingSafeEqual(actual, expected)
 }
+
 export class Mcp {
-  studio?:Studio
-  private server?:Server
-  private secret=''
-  port?:number
-  project?:Project
-  selection={selected:[] as string[],tick:0}
-  constructor(private root:string,private publish:(change:PatchProposal)=>void){}
-  toolSpecs(proposalsOnly=false){
-    return (Object.entries(tools) as [keyof typeof tools,z.ZodType][])
-      .filter(([name])=>!proposalsOnly||name.startsWith('propose_'))
-      .map(([name,schema])=>({
+  studio?: Studio
+  private server?: Server
+  private secret = ''
+  port?: number
+  project?: Project
+  selection = { selected: [] as string[], tick: 0 }
+  constructor(
+    private root: string,
+    private publish: (change: PatchProposal) => void,
+  ) {}
+
+  toolSpecs(proposalsOnly = false) {
+    return (Object.entries(tools) as [keyof typeof tools, z.ZodType][])
+      .filter(([name]) => !proposalsOnly || name.startsWith('propose_'))
+      .map(([name, schema]) => ({
         name,
-        description:descriptions[name],
-        inputSchema:z.toJSONSchema(schema),
-        annotations:{readOnlyHint:!name.startsWith('propose_')}
+        description: descriptions[name],
+        inputSchema: z.toJSONSchema(schema),
+        annotations: {
+          readOnlyHint:
+            !name.startsWith('propose_') &&
+            !['learn_reference_segment', 'annotate_evidence_technique', 'update_skill_guide'].includes(name),
+        },
       }))
   }
-  summary(includeSkill=true){
-    const p=this.project
-    if(!p)return null
+
+  agentToolSpecs(scope: 'editor' | 'workshop'): AgentToolSpec[] {
+    const allowed = scope === 'workshop' ? workshopToolNames : editorOnlyToolNames
+    return (Object.entries(tools) as [keyof typeof tools, z.ZodType][])
+      .filter(([name]) => allowed.has(name))
+      .map(([name, schema]) => ({
+        name,
+        description: descriptions[name],
+        inputSchema: z.toJSONSchema(schema) as Record<string, unknown>,
+        readOnly:
+          !name.startsWith('propose_') &&
+          !['learn_reference_segment', 'annotate_evidence_technique', 'update_skill_guide'].includes(name),
+      }))
+  }
+
+  summary(includeSkill = true, workshop?: WorkshopChatContext) {
+    const p = this.project
+    const ref = workshop?.referenceId ? this.studio?.media.getReference(workshop.referenceId) : undefined
+    const skillInfo = includeSkill
+      ? workshop?.skillId
+        ? { id: workshop.skillId, name: this.studio?.skills.attached?.id === workshop.skillId ? this.studio?.skills.attached.name : workshop.skillId }
+        : this.studio?.skills.attached
+          ? { id: this.studio.skills.attached.id, name: this.studio.skills.attached.name }
+          : undefined
+      : undefined
+    if (!p && !workshop) return null
     return {
-      name:p.name,
-      revision:p.revision,
-      fps:p.fps,
-      ticksPerSecond:120000,
-      duration:duration(p.tracks),
-      selection:this.selection,
-      skill:includeSkill?this.studio?.skills.attached?.name:undefined,
-      assets:p.assets.map(({id,kind,name})=>({id,kind,name})),
-      clips:allClips(p.tracks).map(c=>({
-        id:c.id,kind:c.kind,trackId:c.trackId,start:c.start,end:c.end,
-        ...('text' in c?{text:c.text}:{}),...('assetId' in c?{assetId:c.assetId}:{})
-      })),
+      ...(p
+        ? {
+            name: p.name,
+            revision: p.revision,
+            canvas: p.canvas,
+            fps: p.fps,
+            ticksPerSecond: 120000,
+            duration: duration(p.tracks),
+            selection: this.selection,
+            assets: p.assets.map(({ id, kind, name }) => ({ id, kind, name })),
+            clips: allClips(p.tracks).map((c) => ({
+              id: c.id,
+              kind: c.kind,
+              trackId: c.trackId,
+              start: c.start,
+              end: c.end,
+              ...('text' in c ? { text: c.text } : {}),
+              ...('assetId' in c ? { assetId: c.assetId } : {}),
+              ...('speed' in c && c.speed ? { speed: c.speed } : {}),
+              ...('transitionIn' in c && c.transitionIn ? { transitionIn: c.transitionIn.type } : {}),
+              ...('filter' in c && c.filter ? { filter: c.filter.preset } : {}),
+            })),
+          }
+        : {}),
+      skill: skillInfo?.name,
+      skillId: skillInfo?.id,
+      ...(ref
+        ? {
+            referenceVideo: {
+              id: ref.id,
+              name: ref.name,
+              durationSeconds: Math.round((ref.duration / SECOND) * 100) / 100,
+              candidates: ref.candidates.map((c) => ({
+                atSeconds: Math.round((c.at / SECOND) * 100) / 100,
+                reason: c.reason,
+              })),
+            },
+          }
+        : {}),
+      ...(workshop?.evidenceId ? { evidenceId: workshop.evidenceId } : {}),
     }
   }
-  call(name:string,input:unknown){
-    const p=this.project
-    if(!p)throw Error('工程尚未打开')
-    const clips=allClips(p.tracks)
-    switch(name){
-      case 'load_skill_evidences':{
-        const args=tools.load_skill_evidences.parse(input)
-        const key=args.skillId??this.studio?.skills.attached?.id
-        if(!this.studio||!key)throw Error('请先挂载风格技能')
-        return this.studio.skills.search(key,args.query,args.limit)
+
+  call(name: string, input: unknown, overrideProject?: Project, workshop?: WorkshopChatContext) {
+    const p = overrideProject ?? this.project
+    const clips = p ? allClips(p.tracks) : []
+    switch (name) {
+      case 'load_skill_evidences': {
+        const args = tools.load_skill_evidences.parse(input)
+        const key = args.skillId ?? workshop?.skillId ?? this.studio?.skills.attached?.id
+        if (!this.studio || !key) throw Error('请先挂载或选择一个风格技能')
+        return this.studio.skills.search(key, args.query, args.limit)
       }
-      case 'search_sfx_semantic':{
-        if(!this.studio)throw Error('音效库不可用')
-        const args=tools.search_sfx_semantic.parse(input)
-        return this.studio.search(args.query,{signal:AbortSignal.timeout(120000),report:()=>{}})
+      case 'get_skill_recipe': {
+        const args = tools.get_skill_recipe.parse(input)
+        const key = args.skillId ?? workshop?.skillId ?? this.studio?.skills.attached?.id
+        if (!this.studio || !key) throw Error('请先挂载或选择一个风格技能')
+        return (async () => {
+          const view = await this.studio!.skills.load(key)
+          const items = await Promise.all(
+            view.manifest.evidenceIds.map((eid) => this.studio!.skills.get(key, eid)),
+          )
+          return buildStyleRecipe(view.manifest, view.markdown, items)
+        })()
       }
-      case 'search_fx_templates':{
-        const {query}=tools.search_fx_templates.parse(input)
-        return Object.entries(fxCatalog).filter(([key,fx])=>(key+' '+fx.label+'花字').includes(query)).map(([template,fx])=>({template,...fx}))
+      case 'search_sfx_semantic': {
+        if (!this.studio) throw Error('音效库不可用')
+        const args = tools.search_sfx_semantic.parse(input)
+        return this.studio.search(args.query, { signal: AbortSignal.timeout(120000), report: () => {} })
       }
-      case 'propose_hyperframe_fx':{
-        const args=tools.propose_hyperframe_fx.parse(input)
-        const interval=frame(p.fps)
-        const maxSpan=Math.floor(7200000/interval)*interval
-        const span=Math.min(maxSpan,Math.max(interval,Math.round(args.duration/interval)*interval))
-        const ops=insert(p,'text',args.at,undefined,span)
-        const last=ops.at(-1)
-        if(last?.type!=='insert'||last.clip.kind!=='text')throw Error('无法创建动效')
-        last.clip.text=args.text
-        last.clip.effect={template:args.template,version:1,seed:1}
-        last.clip.color=args.color??'amber'
-        return assistantPatch(p,'添加动效',ops)
+      case 'list_builtin_sfx':
+        return listBuiltinSfx()
+      case 'search_fx_templates': {
+        const { query } = tools.search_fx_templates.parse(input)
+        return Object.entries(fxCatalog)
+          .filter(([key, fx]) => (key + ' ' + fx.label + '花字').includes(query))
+          .map(([template, fx]) => ({ template, ...fx }))
       }
-      case 'propose_generate_sticker':{
-        const args=tools.propose_generate_sticker.parse(input)
-        return {...patch(p,'生成贴纸',[{type:'generateSticker',...args}]),actor:'agent' as const}
-      }
-      case 'propose_transform_keyframes':{
-        const args=tools.propose_transform_keyframes.parse(input)
-        const clip=clips.find(c=>c.id===args.clipId)
-        if(!clip||clip.kind==='audio')throw Error('需要画面片段')
-        const points=args.keyframes.map(k=>({...k,at:k.at+clip.in}))
-        if(points.some(k=>k.at>=clip.out))throw Error('关键帧超出片段范围')
-        return assistantPatch(p,'修改关键帧',[replace({...clip,keyframes:points})])
-      }
-      case 'get_project_summary':return {name:p.name,revision:p.revision,duration:duration(p.tracks),
-        assets:p.assets.map(({id,kind,name})=>({id,kind,name})),clips}
-      case 'read_transcript':{
-        const args=tools.read_transcript.parse(input)
-        return p.transcripts.find(t=>t.assetId===args.assetId)??null
-      }
-      case 'get_timeline_selection':return this.selection
-      case 'propose_cut':{
-        const args=tools.propose_cut.parse(input)
-        const clip=clips.find(c=>c.id===args.clipId)
-        if(!clip)throw Error('片段不存在')
-        return assistantPatch(p,'分割片段',cut(clip,args.at,'split'))
-      }
-      case 'propose_trim':{
-        const args=tools.propose_trim.parse(input)
-        const clip=clips.find(c=>c.id===args.clipId)
-        if(!clip)throw Error('片段不存在')
-        return assistantPatch(p,args.side==='left'?'裁掉左侧':'裁掉右侧',cut(clip,args.at,args.side))
-      }
-      case 'propose_add_text':{
-        const args=tools.propose_add_text.parse(input)
-        const ops=insert(p,'text',args.at)
-        const last=ops.at(-1)
-        if(last?.type==='insert'&&last.clip.kind==='text'){
-          last.clip.text=args.text
-          if(args.color)last.clip.color=args.color
+      case 'inspect_reference_video': {
+        const args = tools.inspect_reference_video.parse(input)
+        const refId = args.referenceId ?? workshop?.referenceId
+        if (!this.studio || !refId) throw Error('当前未载入参考视频，请先在风格技能坊拖入本地视频或粘贴链接')
+        const ref = this.studio.media.getReference(refId)
+        if (!ref) throw Error('参考视频已失效，请重新载入')
+        return {
+          id: ref.id,
+          name: ref.name,
+          durationSeconds: Math.round((ref.duration / SECOND) * 100) / 100,
+          offsetSeconds: Math.round((ref.offset / SECOND) * 100) / 100,
+          url: ref.url,
+          candidates: ref.candidates.map((c) => ({
+            atSeconds: Math.round((c.at / SECOND) * 100) / 100,
+            reason: c.reason,
+          })),
         }
-        return assistantPatch(p,'添加文字',ops)
       }
-      case 'propose_transcript_edit':{
-        const args=tools.propose_transcript_edit.parse(input)
-        const clip=clips.find(c=>c.id===args.clipId)
-        if(clip?.kind!=='text'||!clip.caption)throw Error('字幕不存在')
-        return assistantPatch(p,'修改字幕',[replace({...clip,text:args.text})])
+      case 'learn_reference_segment': {
+        const args = tools.learn_reference_segment.parse(input)
+        const targetSkill = args.skillId ?? workshop?.skillId ?? this.studio?.skills.attached?.id
+        const targetRef = args.referenceId ?? workshop?.referenceId
+        if (!this.studio || !targetSkill) throw Error('请先在风格技能坊新建或选择一个技能')
+        if (!targetRef) throw Error('请先在风格技能坊载入参考视频')
+        const startTicks = Math.round(args.startSeconds * SECOND)
+        const endTicks = Math.round(args.endSeconds * SECOND)
+        if (endTicks - startTicks < 5 * SECOND || endTicks - startTicks > 15 * SECOND)
+          throw Error('凭证切片时长需在 5 至 15 秒之间')
+        return this.studio.captureFromAgent({
+          skillId: targetSkill,
+          referenceId: targetRef,
+          startTicks,
+          endTicks,
+          title: args.title,
+          tags: args.tags,
+          note: args.note,
+          annotations: args.techniques.map((t) => ({
+            id: randomUUID(),
+            atTicks: Math.round(t.atSeconds * SECOND),
+            ...(t.endSeconds !== undefined ? { endTicks: Math.round(t.endSeconds * SECOND) } : {}),
+            category: t.category,
+            technique: t.technique,
+            note: t.note,
+            source: 'agent' as const,
+          })),
+        })
       }
-      case 'propose_attach_sfx':{
-        const args=tools.propose_attach_sfx.parse(input)
-        const asset=p.assets.find(a=>a.id===args.assetId)
-        if(asset?.kind!=='audio')throw Error('音频不存在')
-        return assistantPatch(p,'添加音效',insert(p,asset,args.at))
+      case 'annotate_evidence_technique': {
+        const args = tools.annotate_evidence_technique.parse(input)
+        const targetSkill = args.skillId ?? workshop?.skillId ?? this.studio?.skills.attached?.id
+        if (!this.studio || !targetSkill) throw Error('请先选择一个风格技能')
+        return this.studio.appendAnnotationFromAgent(targetSkill, args.evidenceId, {
+          id: randomUUID(),
+          atTicks: Math.round(args.atSeconds * SECOND),
+          ...(args.endSeconds !== undefined ? { endTicks: Math.round(args.endSeconds * SECOND) } : {}),
+          category: args.category,
+          technique: args.technique,
+          note: args.note,
+          source: 'agent',
+        })
       }
-      default:throw Error('未知工具')
+      case 'update_skill_guide': {
+        const args = tools.update_skill_guide.parse(input)
+        const targetSkill = args.skillId ?? workshop?.skillId ?? this.studio?.skills.attached?.id
+        if (!this.studio || !targetSkill) throw Error('请先选择一个风格技能')
+        return this.studio.appendGuideFromAgent(targetSkill, args.appendMarkdown)
+      }
+    }
+
+    if (!p) throw Error('工程尚未打开')
+    switch (name) {
+      case 'propose_hyperframe_fx': {
+        const args = tools.propose_hyperframe_fx.parse(input)
+        const interval = frame(p.fps)
+        const maxSpan = Math.floor(7200000 / interval) * interval
+        const span = Math.min(maxSpan, Math.max(interval, Math.round(args.duration / interval) * interval))
+        const ops = insert(p, 'text', args.at, undefined, span)
+        const last = ops.at(-1)
+        if (last?.type !== 'insert' || last.clip.kind !== 'text') throw Error('无法创建动效')
+        last.clip.text = args.text
+        last.clip.effect = { template: args.template, version: 1, seed: 1 }
+        last.clip.color = args.color ?? 'amber'
+        if (args.hexColor) last.clip.hexColor = args.hexColor
+        return assistantPatch(p, '添加动效', ops)
+      }
+      case 'propose_generate_sticker': {
+        const args = tools.propose_generate_sticker.parse(input)
+        return { ...patch(p, '生成贴纸', [{ type: 'generateSticker', ...args }]), actor: 'agent' as const }
+      }
+      case 'propose_transform_keyframes': {
+        const args = tools.propose_transform_keyframes.parse(input)
+        const clip = clips.find((c) => c.id === args.clipId)
+        if (!clip || clip.kind === 'audio') throw Error('需要画面片段')
+        const points = args.keyframes.map((k) => ({ ...k, at: k.at + clip.in }))
+        if (points.some((k) => k.at >= clip.out)) throw Error('关键帧超出片段范围')
+        return assistantPatch(p, '修改关键帧', [replace({ ...clip, keyframes: points })])
+      }
+      case 'propose_transition': {
+        const args = tools.propose_transition.parse(input)
+        const clip = clips.find((c) => c.id === args.clipId)
+        if (!clip || clip.kind === 'audio') throw Error('需要画面片段')
+        const tr = {
+          type: args.type,
+          durationTicks: args.durationTicks ?? transitionCatalog[args.type].defaultDuration,
+        }
+        return assistantPatch(p, '添加' + transitionCatalog[args.type].label + '转场', [
+          replace(args.side === 'in' ? { ...clip, transitionIn: tr } : { ...clip, transitionOut: tr }),
+        ])
+      }
+      case 'propose_speed': {
+        const args = tools.propose_speed.parse(input)
+        const clip = clips.find((c) => c.id === args.clipId)
+        if (!clip || (clip.kind !== 'video' && clip.kind !== 'audio')) throw Error('仅视频或音频支持变速')
+        return assistantPatch(p, '调整倍速 ' + args.speed + 'x', setClipSpeed(p, clip, args.speed, args.reversed))
+      }
+      case 'propose_filter': {
+        const args = tools.propose_filter.parse(input)
+        const clip = clips.find((c) => c.id === args.clipId)
+        if (!clip || clip.kind === 'audio') throw Error('需要画面片段')
+        const base = filterCatalog[args.preset]
+        const filter =
+          args.preset === 'none' &&
+          args.brightness === undefined &&
+          args.contrast === undefined &&
+          args.saturation === undefined &&
+          args.temperature === undefined &&
+          args.vignette === undefined
+            ? undefined
+            : {
+                preset: args.preset,
+                brightness: args.brightness ?? base.brightness,
+                contrast: args.contrast ?? base.contrast,
+                saturation: args.saturation ?? base.saturation,
+                temperature: args.temperature ?? base.temperature,
+                vignette: args.vignette ?? base.vignette,
+              }
+        return assistantPatch(p, '应用滤镜 ' + filterCatalog[args.preset].label, [
+          replace({ ...clip, filter }),
+        ])
+      }
+      case 'propose_audio_fade': {
+        const args = tools.propose_audio_fade.parse(input)
+        const clip = clips.find((c) => c.id === args.clipId)
+        if (!clip || (clip.kind !== 'video' && clip.kind !== 'audio')) throw Error('需要音视频片段')
+        return assistantPatch(p, '设置音频淡入淡出', [
+          replace({
+            ...clip,
+            audioFade: { fadeIn: args.fadeInTicks, fadeOut: args.fadeOutTicks },
+          }),
+        ])
+      }
+      case 'propose_crop_blend': {
+        const args = tools.propose_crop_blend.parse(input)
+        const clip = clips.find((c) => c.id === args.clipId)
+        if (!clip || clip.kind === 'audio') throw Error('需要画面片段')
+        return assistantPatch(p, '调整裁剪与混合模式', [
+          replace({
+            ...clip,
+            ...(args.crop ? { crop: args.crop } : {}),
+            ...(args.blendMode ? { blendMode: args.blendMode } : {}),
+          }),
+        ])
+      }
+      case 'propose_batch_subtitle_style': {
+        const args = tools.propose_batch_subtitle_style.parse(input)
+        const ops = batchSubtitleStyle(p, args, true)
+        const fallback = ops.length ? ops : batchSubtitleStyle(p, args, false)
+        return assistantPatch(p, '批量更新字幕样式', fallback)
+      }
+      case 'get_project_summary':
+        return {
+          name: p.name,
+          revision: p.revision,
+          canvas: p.canvas,
+          duration: duration(p.tracks),
+          assets: p.assets.map(({ id, kind, name }) => ({ id, kind, name })),
+          clips,
+        }
+      case 'read_transcript': {
+        const args = tools.read_transcript.parse(input)
+        return p.transcripts.find((t) => t.assetId === args.assetId) ?? null
+      }
+      case 'get_timeline_selection':
+        return this.selection
+      case 'propose_cut': {
+        const args = tools.propose_cut.parse(input)
+        const clip = clips.find((c) => c.id === args.clipId)
+        if (!clip) throw Error('片段不存在')
+        return assistantPatch(p, '分割片段', cut(clip, args.at, 'split'))
+      }
+      case 'propose_trim': {
+        const args = tools.propose_trim.parse(input)
+        const clip = clips.find((c) => c.id === args.clipId)
+        if (!clip) throw Error('片段不存在')
+        return assistantPatch(p, args.side === 'left' ? '裁掉左侧' : '裁掉右侧', cut(clip, args.at, args.side))
+      }
+      case 'propose_add_text': {
+        const args = tools.propose_add_text.parse(input)
+        const ops = insert(p, 'text', args.at)
+        const last = ops.at(-1)
+        if (last?.type === 'insert' && last.clip.kind === 'text') {
+          last.clip.text = args.text
+          if (args.color) last.clip.color = args.color
+          if (args.hexColor) last.clip.hexColor = args.hexColor
+          if (args.fontFamily) last.clip.fontFamily = args.fontFamily
+          if (args.strokeWidth !== undefined) last.clip.strokeWidth = args.strokeWidth
+        }
+        return assistantPatch(p, '添加文字', ops)
+      }
+      case 'propose_transcript_edit': {
+        const args = tools.propose_transcript_edit.parse(input)
+        const clip = clips.find((c) => c.id === args.clipId)
+        if (clip?.kind !== 'text' || !clip.caption) throw Error('字幕不存在')
+        return assistantPatch(p, '修改字幕', [replace({ ...clip, text: args.text })])
+      }
+      case 'propose_attach_sfx': {
+        const args = tools.propose_attach_sfx.parse(input)
+        const asset = p.assets.find((a) => a.id === args.assetId)
+        if (asset?.kind !== 'audio') throw Error('音频不存在')
+        return assistantPatch(p, '添加音效', insert(p, asset, args.at))
+      }
+      default:
+        throw Error('未知工具')
     }
   }
-  async configure(enabled:boolean){
-    const file=join(this.root,'mcp.json')
-    if(!enabled){
+
+  async configure(enabled: boolean) {
+    const file = join(this.root, 'mcp.json')
+    if (!enabled) {
       this.server?.close()
       this.server?.closeAllConnections()
-      this.server=undefined
-      this.port=undefined
-      this.secret=''
-      await rm(file,{force:true})
+      this.server = undefined
+      this.port = undefined
+      this.secret = ''
+      await rm(file, { force: true })
       return
     }
-    if(this.server)return
-    this.secret=randomBytes(32).toString('hex')
-    const server=createServer(async(req,res)=>{
-      if(!safeToken(req.headers.authorization,this.secret) || req.url!=='/mcp' ||
-        req.headers.origin && req.headers.origin!=='lumia://desktop') {res.writeHead(403).end();return}
-      if(req.method!=='POST'){res.writeHead(405).end();return}
-      let messageId:unknown=null
-      res.setHeader('Content-Type','application/json')
+    if (this.server) return
+    this.secret = randomBytes(32).toString('hex')
+    const server = createServer(async (req, res) => {
+      if (
+        !safeToken(req.headers.authorization, this.secret) ||
+        req.url !== '/mcp' ||
+        (req.headers.origin && req.headers.origin !== 'lumia://desktop')
+      ) {
+        res.writeHead(403).end()
+        return
+      }
+      if (req.method !== 'POST') {
+        res.writeHead(405).end()
+        return
+      }
+      let messageId: unknown = null
+      res.setHeader('Content-Type', 'application/json')
       try {
-        let body=''
+        let body = ''
         req.setEncoding('utf8')
-        for await(const chunk of req){body+=chunk;if(body.length>64000)throw Error('请求过大')}
-        const message=JSON.parse(body)
-        messageId=message.id
+        for await (const chunk of req) {
+          body += chunk
+          if (body.length > 64000) throw Error('请求过大')
+        }
+        const message = JSON.parse(body)
+        messageId = message.id
         let result
-        if(message.method==='initialize')result={protocolVersion:'2025-03-26',capabilities:{tools:{}},serverInfo:{name:'LumiaCut',version:'0.2.0'}}
-        else if(message.method==='notifications/initialized'){res.writeHead(202).end();return}
-        else if(message.method==='ping')result={}
-        else if(message.method==='tools/list')result={tools:this.toolSpecs()}
-        else if(message.method==='tools/call'){
-          const {name,arguments:args}=message.params
-          const value=await this.call(name,args)
-          if(name.startsWith('propose_')) this.publish(value as PatchProposal)
-          result={content:[{type:'text',text:JSON.stringify(value)}]}
-        }else throw Error('未知方法')
-        res.end(JSON.stringify({jsonrpc:'2.0',id:messageId,result}))
-      }catch(error){res.end(JSON.stringify({jsonrpc:'2.0',id:messageId,error:{code:-32602,message:String(error).slice(0,300)}}))}
+        if (message.method === 'initialize')
+          result = {
+            protocolVersion: '2025-03-26',
+            capabilities: { tools: {} },
+            serverInfo: { name: 'LumiaCut', version: '0.3.0' },
+          }
+        else if (message.method === 'notifications/initialized') {
+          res.writeHead(202).end()
+          return
+        } else if (message.method === 'ping') result = {}
+        else if (message.method === 'tools/list') result = { tools: this.toolSpecs() }
+        else if (message.method === 'tools/call') {
+          const { name, arguments: args } = message.params
+          const value = await this.call(name, args)
+          if (name.startsWith('propose_')) this.publish(value as PatchProposal)
+          result = { content: [{ type: 'text', text: JSON.stringify(value) }] }
+        } else throw Error('未知方法')
+        res.end(JSON.stringify({ jsonrpc: '2.0', id: messageId, result }))
+      } catch (error) {
+        res.end(
+          JSON.stringify({ jsonrpc: '2.0', id: messageId, error: { code: -32602, message: String(error).slice(0, 300) } }),
+        )
+      }
     })
-    server.requestTimeout=10000
-    await new Promise<void>((resolve,reject)=>server.once('error',reject).listen(0,'127.0.0.1',resolve))
-    const address=server.address()
-    if(!address||typeof address==='string') throw Error('MCP 启动失败')
-    this.port=address.port
-    this.server=server
-    try{await writeFile(file,JSON.stringify({url:'http://127.0.0.1:'+this.port+'/mcp',headers:{Authorization:'Bearer '+this.secret}}),{mode:0o600})}
-    catch(error){await this.configure(false);throw error}
+    server.requestTimeout = 10000
+    await new Promise<void>((resolve, reject) => server.once('error', reject).listen(0, '127.0.0.1', resolve))
+    const address = server.address()
+    if (!address || typeof address === 'string') throw Error('MCP 启动失败')
+    this.port = address.port
+    this.server = server
+    try {
+      await writeFile(
+        file,
+        JSON.stringify({
+          url: 'http://127.0.0.1:' + this.port + '/mcp',
+          headers: { Authorization: 'Bearer ' + this.secret },
+        }),
+        { mode: 0o600 },
+      )
+    } catch (error) {
+      await this.configure(false)
+      throw error
+    }
   }
 }

@@ -1,8 +1,14 @@
 import { useEffect, useState } from 'react'
-import { AudioLines, FileAudio, Layers3, Link2, Plus, Search, FolderOpen } from 'lucide-react'
-import { SECOND, type Evidence, type SemanticHit, type SkillView } from '@lumia/core-schema'
+import { AudioLines, FileAudio, Layers3, Link2, Plus, Search, FolderOpen, Sparkles } from 'lucide-react'
+import {
+  SECOND,
+  type BuiltinSfxItem,
+  type Evidence,
+  type SemanticHit,
+  type SkillView,
+} from '@lumia/core-schema'
 import { Button, Tool, Modal } from '../../components/ui'
-import { add, commit, importMedia, set, state, useEditor } from '../editor/state'
+import { add, commit, importMedia, notify, set, state, useEditor } from '../editor/state'
 import { TaskLine, soundName } from './Workshop'
 import { addMedia, fileUrl, invokeStudio, studio, useFile, useStudio, failure } from './client'
 
@@ -71,6 +77,7 @@ export function SkillAssets() {
       {(hits ?? view.index).map((e) => {
         const number = active.evidenceIds.indexOf(e.id) + 1
         const expanded = item === e.id
+        const anns = e.annotations ?? []
         return (
           <div key={e.id} className="skill-result">
             <button aria-expanded={expanded} onClick={() => select(expanded ? undefined : e.id)}>
@@ -81,12 +88,25 @@ export function SkillAssets() {
             </button>
             {expanded && (
               <>
-                <video src={fileUrl(active.id, e.previewClipPath)} controls preload="metadata" />
+                {e.previewClipPath && (
+                  <video src={fileUrl(active.id, e.previewClipPath)} controls preload="metadata" />
+                )}
                 <p>{'notes' in e ? e.notes.userNote : e.note}</p>
                 <p>{'notes' in e ? e.notes.aiObservation : e.description}</p>
-                <Button className="secondary" onClick={() => useFile(active.id, e.id, e.previewClipPath)}>
-                  加入时间线
-                </Button>
+                {anns.length > 0 && (
+                  <div className="flex flex-col gap-1">
+                    {anns.map((a) => (
+                      <p key={a.id}>
+                        {(a.atTicks / SECOND).toFixed(1)}s [{a.category}] {a.technique} {a.note}
+                      </p>
+                    ))}
+                  </div>
+                )}
+                {e.previewClipPath && (
+                  <Button className="secondary" onClick={() => useFile(active.id, e.id, e.previewClipPath!)}>
+                    加入时间线
+                  </Button>
+                )}
                 {e.extractedAssets.sfx.map((path) => (
                   <Sound
                     key={path}
@@ -109,11 +129,28 @@ export function SemanticAudio() {
   const [id, select] = useState('')
   const [query, edit] = useState('')
   const [hits, show] = useState<SemanticHit[]>()
+  const [builtin, setBuiltin] = useState<BuiltinSfxItem[]>([])
+  const [addingSfx, setAddingSfx] = useState('')
   const busy = useStudio((s) => !!s.task)
+  useEffect(() => {
+    void window.lumia.builtinSfx().then(setBuiltin).catch(() => {})
+  }, [])
   const search = async () => {
     const result = await studio({ action: 'search', query })
     if (!result?.hits) return
     show(result.hits)
+  }
+  const addBuiltin = async (item: BuiltinSfxItem) => {
+    setAddingSfx(item.id)
+    try {
+      const media = await window.lumia.useBuiltinSfx(item.id, state().project.settings.proxy)
+      addMedia(media)
+      notify('已添加内置音效 ' + item.name, 'ok')
+    } catch (error) {
+      notify(error)
+    } finally {
+      setAddingSfx('')
+    }
   }
   return (
     <div className="sound-tools">
@@ -189,6 +226,31 @@ export function SemanticAudio() {
           })}
         </div>
       )}
+      {builtin.length > 0 && (
+        <details open>
+          <summary className="flex items-center gap-1 cursor-pointer">
+            <Sparkles size={13} />
+            内置开源 CC0 音效（免版税直接用）
+          </summary>
+          <div className="flex flex-col gap-1 mt-1">
+            {builtin.map((item) => (
+              <div key={item.id} className="flex items-center justify-between gap-2 py-0.5">
+                <span className="truncate">
+                  [{item.category}] {item.name} ({item.durationSeconds}s)
+                </span>
+                <Button
+                  className="small secondary"
+                  disabled={addingSfx === item.id}
+                  onClick={() => void addBuiltin(item)}
+                >
+                  <Plus size={13} />
+                  加入
+                </Button>
+              </div>
+            ))}
+          </div>
+        </details>
+      )}
     </div>
   )
 }
@@ -256,11 +318,11 @@ export function ImportDialog() {
             />
           </label>
           <label>
-            时长（秒）
+            时长（秒，1–600）
             <input
               type="number"
-              min={5}
-              max={15}
+              min={1}
+              max={600}
               step={1}
               value={span}
               onChange={(e) => length(+e.target.value)}

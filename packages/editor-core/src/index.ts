@@ -12,6 +12,7 @@ import {
   snapFrame,
   schemaVersion,
   trackKind,
+  type CanvasSize,
   type Clip,
   type Kind,
   type MediaAsset,
@@ -31,17 +32,17 @@ function emptyTracks(): SceneTracks {
   return { main: makeTrack('video'), overlay: [], audio: [] }
 }
 
-export function createProject(): Project {
+export function createProject(name = '未命名项目', canvas: CanvasSize = { width: 1920, height: 1080 }): Project {
   return {
     schemaVersion,
     id: uid(),
-    name: '未命名项目',
+    name,
     revision: 0,
-    canvas: { width: 1920, height: 1080 },
+    canvas,
     fps: { num: 60, den: 1 },
     settings: { snapping: true, ripple: false, proxy: 1080 },
     assets: [],
-    transcripts:[],
+    transcripts: [],
     sceneId: uid(),
     sceneName: '主场景',
     tracks: emptyTracks(),
@@ -73,7 +74,8 @@ function editable(lane: Track) {
 function execute(p: Project, op: Op) {
   const list = lanes(p.tracks)
   switch (op.type) {
-    case 'generateSticker': throw Error('请先生成贴纸素材')
+    case 'generateSticker':
+      throw Error('请先生成贴纸素材')
     case 'addTrack':
       if (op.track.clips.length) throw new Error('请先创建空轨道')
       if (op.index !== undefined) {
@@ -108,12 +110,25 @@ function execute(p: Project, op: Op) {
       break
     }
     case 'transcript':
-      p.transcripts=p.transcripts.filter(t=>t.assetId!==op.record.assetId)
+      p.transcripts = p.transcripts.filter((t) => t.assetId !== op.record.assetId)
       p.transcripts.push(op.record)
       break
     case 'addAsset':
       p.assets.push(op.asset)
       break
+    case 'removeAsset': {
+      required(p.assets.find((a) => a.id === op.id))
+      p.assets = p.assets.filter((a) => a.id !== op.id)
+      p.transcripts = p.transcripts.filter((t) => t.assetId !== op.id)
+      const stripTrack = (t: Track) => {
+        t.clips = t.clips.filter((c) => !('assetId' in c && c.assetId === op.id))
+      }
+      lanes(p.tracks).forEach(stripTrack)
+      for (const s of p.otherScenes) {
+        lanes(s.tracks).forEach(stripTrack)
+      }
+      break
+    }
     case 'rename':
       p.name = op.name
       break
@@ -134,13 +149,37 @@ function execute(p: Project, op: Op) {
       required(p.bookmarks.find((b) => b.id === op.id))
       p.bookmarks = p.bookmarks.filter((b) => b.id !== op.id)
       break
+    case 'renameScene': {
+      if (p.sceneId === op.id) p.sceneName = op.name
+      else {
+        const target = required(p.otherScenes.find((s) => s.id === op.id))
+        target.name = op.name
+      }
+      break
+    }
+    case 'deleteScene': {
+      if (!p.otherScenes.length) throw new Error('至少保留一个场景')
+      if (p.sceneId === op.id) {
+        const next = p.otherScenes.shift()!
+        p.sceneId = next.id
+        p.sceneName = next.name
+        p.tracks = next.tracks
+        p.bookmarks = next.bookmarks
+      } else {
+        required(p.otherScenes.find((s) => s.id === op.id))
+        p.otherScenes = p.otherScenes.filter((s) => s.id !== op.id)
+      }
+      break
+    }
     case 'switchScene':
     case 'importScene':
     case 'newScene': {
       const next =
-        op.type === 'importScene' ? op.scene : op.type === 'switchScene'
-          ? required(p.otherScenes.find((s) => s.id === op.id))
-          : { id: op.id, name: op.name, tracks: emptyTracks(), bookmarks: [] }
+        op.type === 'importScene'
+          ? op.scene
+          : op.type === 'switchScene'
+            ? required(p.otherScenes.find((s) => s.id === op.id))
+            : { id: op.id, name: op.name, tracks: emptyTracks(), bookmarks: [] }
       if (op.type === 'switchScene') p.otherScenes = p.otherScenes.filter((s) => s.id !== op.id)
       p.otherScenes.push({ id: p.sceneId, name: p.sceneName, tracks: p.tracks, bookmarks: p.bookmarks })
       p.sceneId = next.id
@@ -349,12 +388,54 @@ export function replace(clip: Clip): Op {
   return { type: 'replace', clip }
 }
 
+export function setClipSpeed(p: Project, c: Clip, speed: number, reversed?: boolean): Op[] {
+  if (c.kind !== 'video' && c.kind !== 'audio') throw Error('仅视频或音频支持变速')
+  const clamped = Math.max(0.1, Math.min(8, Math.round(speed * 100) / 100))
+  const step = frame(p.fps)
+  const span = Math.max(step, snapFrame(Math.round((c.out - c.in) / clamped), p.fps))
+  const updated: Clip = {
+    ...c,
+    end: c.start + span,
+    speed: clamped === 1 ? undefined : clamped,
+    reversed: reversed ?? c.reversed,
+  }
+  return dropClip(p, updated, { trackId: c.trackId })
+}
+
+export type SubtitleStylePatch = Partial<
+  Pick<
+    Extract<Clip, { kind: 'text' }>,
+    | 'fontFamily'
+    | 'fontSize'
+    | 'bold'
+    | 'color'
+    | 'hexColor'
+    | 'strokeColor'
+    | 'strokeWidth'
+    | 'shadowColor'
+    | 'shadowBlur'
+    | 'backgroundColor'
+    | 'align'
+  >
+>
+
+export function batchSubtitleStyle(p: Project, style: SubtitleStylePatch, captionsOnly = true): Op[] {
+  const texts = allClips(p.tracks).filter(
+    (c): c is Extract<Clip, { kind: 'text' }> => c.kind === 'text' && (!captionsOnly || !!c.caption),
+  )
+  return texts.map((clip) => replace({ ...clip, ...style }))
+}
+
 export function cut(c: Clip, at: number, side: 'left' | 'right' | 'split'): Op[] {
   if (at <= c.start || at >= c.end) return []
-  const point = c.in + at - c.start
+  const spd = 'speed' in c && c.speed ? c.speed : 1
+  const point =
+    spd === 1
+      ? c.in + at - c.start
+      : Math.max(c.in + 1, Math.min(c.out - 1, c.in + Math.round((at - c.start) * spd)))
   const left = { ...c, out: point, end: at }
-  if (left.kind==='text' && left.effect) {
-    left.effect={...left.effect,sourceDuration:Math.max(left.effect.sourceDuration??0,c.out)}
+  if (left.kind === 'text' && left.effect) {
+    left.effect = { ...left.effect, sourceDuration: Math.max(left.effect.sourceDuration ?? 0, c.out) }
   }
   const right = { ...c, in: point, start: at }
   if (side === 'left') return [replace(right)]
@@ -443,16 +524,21 @@ export function drag(
     }))
   }
   const c = primary
+  const spd = 'speed' in c && c.speed ? c.speed : 1
   if (edge === 'start') {
-    shift = Math.max(-c.start, -c.in, Math.min(shift, c.end - c.start - step))
-    return [{ ...c, start: c.start + shift, in: c.in + shift }]
+    const minBySource = -Math.floor(c.in / spd)
+    shift = Math.max(-c.start, minBySource, Math.min(shift, c.end - c.start - step))
+    const sourceShift = spd === 1 ? shift : Math.round(shift * spd)
+    return [{ ...c, start: c.start + shift, in: Math.max(0, c.in + sourceShift) }]
   }
-  const limit =
+  const sourceLimit =
     c.kind === 'video' || c.kind === 'audio'
       ? required(p.assets.find((a) => a.id === c.assetId)).durationTicks - c.out
       : c.kind === 'text' && c.effect
         ? SECOND * 60 - c.out
         : Infinity
+  const limit = Number.isFinite(sourceLimit) ? Math.floor(sourceLimit / spd) : Infinity
   shift = Math.min(Math.floor(limit / step) * step, Math.max(shift, c.start + step - c.end))
-  return [{ ...c, end: c.end + shift, out: c.out + shift }]
+  const sourceShift = spd === 1 ? shift : Math.round(shift * spd)
+  return [{ ...c, end: c.end + shift, out: c.out + sourceShift }]
 }

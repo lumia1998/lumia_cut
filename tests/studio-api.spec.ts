@@ -49,7 +49,7 @@ test('metadata, buffered download, and exact online evidence', async ({}, info) 
       note: '',
       tags: [],
     })
-    const clip = join(profile, 'lumiacut', 'skills', skillId, item!.previewClipPath)
+    const clip = join(profile, 'lumiacut', 'skills', skillId, item!.previewClipPath!)
     const probe = JSON.parse(media(['-show_streams', '-of', 'json', clip], 'ffprobe'))
     expect(probe.streams[0].nb_frames).toBe('150')
     console.log('clip duration', probe.streams[0].duration)
@@ -136,7 +136,7 @@ test('offline models analyze a local evidence and retrieve the indexed sound', a
       action: 'use',
       skillId,
       evidenceId: item!.id,
-      file: item!.previewClipPath,
+      file: item!.previewClipPath!,
     })
     const audio = await run(page, { action: 'useSound', assetId: captured.media!.id })
     expect(audio.media).toMatchObject({ kind: 'audio', hasAudio: true })

@@ -49,7 +49,7 @@ test('bad import, scene switching, multiselect, trimming and graphical export', 
     await expect(page.locator('.clip.text')).toHaveCSS('left', '84px')
     const file = join(dir, 'graphics.mp4')
     await selectOutput(app, file)
-    await button(page, 'Export').click()
+    await button(page, '导出').click()
     await page.getByLabel('硬件加速').uncheck()
     await page.getByLabel('AAC 音频').uncheck()
     await page.getByLabel('分辨率').selectOption('720')

@@ -18,9 +18,12 @@ import { pipeline } from 'node:stream/promises'
 import { ZipFile } from 'yazl'
 import * as yauzl from 'yauzl'
 import {
+  buildStyleRecipe,
   evidenceIndex,
+  parseStyleRecipe,
   readManifest,
   readEvidence,
+  serializeStyleRecipe,
   skillId,
   skillPath,
   type Evidence,
@@ -93,7 +96,7 @@ const getItem = async (dir: string, id: string) => {
   const record = readEvidence(await json(infoPath(dir, id)))
   if (
     record.id !== id ||
-    record.previewClipPath !== 'clips/' + id + '.mp4' ||
+    (record.previewClipPath && record.previewClipPath !== 'clips/' + id + '.mp4') ||
     record.analysisPath !== 'evidences/' + id + '.md'
   )
     throw Error('凭证索引与路径不一致')
@@ -108,8 +111,9 @@ export function buildIndex(items: Evidence[]) {
       source: e.source,
       previewClipPath: e.previewClipPath,
       extractedAssets: e.extractedAssets,
+      annotations: e.annotations ?? [],
       note: e.notes.userNote,
-      description: e.notes.aiObservation.slice(0, 500),
+      description: (e.visualSummary || e.notes.aiObservation).slice(0, 500),
     }),
   )
 }
@@ -125,7 +129,10 @@ export function retrieve(index: EvidenceIndex[], query: string, limit: number) {
   )
   return index
     .map((item, i) => {
-      const label = [item.id, item.title, ...item.tags, item.note, item.description]
+      const techs = (item.annotations ?? [])
+        .map((a) => [a.category, a.technique, a.note].join(' '))
+        .join(' ')
+      const label = [item.id, item.title, ...item.tags, item.note, item.description, techs]
         .join(' ')
         .toLocaleLowerCase()
       const score =
@@ -139,7 +146,10 @@ export function retrieve(index: EvidenceIndex[], query: string, limit: number) {
 }
 function summary(items: Evidence[]) {
   const counts = new Map<string, number>()
-  for (const e of items) for (const tag of e.tags) counts.set(tag, (counts.get(tag) ?? 0) + 1)
+  for (const e of items) {
+    for (const tag of e.tags) counts.set(tag, (counts.get(tag) ?? 0) + 1)
+    for (const a of e.annotations ?? []) counts.set(a.technique, (counts.get(a.technique) ?? 0) + 1)
+  }
   const tags = [...counts]
     .sort((a, b) => b[1] - a[1])
     .slice(0, 8)
@@ -149,13 +159,16 @@ function summary(items: Evidence[]) {
     SECOND /
     Math.max(items.length, 1)
   const cuts = items.reduce((n, e) => n + e.cuts.length, 0)
+  const techCount = items.reduce((n, e) => n + (e.annotations?.length ?? 0), 0)
   return items.length
     ? items.length +
         ' 条凭证，平均时长 ' +
         avg.toFixed(1) +
-        ' 秒，检测到 ' +
+        ' 秒，' +
         cuts +
-        ' 个切点。' +
+        ' 个切点，' +
+        techCount +
+        ' 条技巧标注。' +
         tags.join('、')
     : ''
 }
@@ -163,8 +176,12 @@ export const divider = '\n\n<!-- lumia-evidence-index -->'
 function generate(name: string, body: string, items: Evidence[]) {
   const manual = body.split(divider)[0].trim() || '# ' + name
   if (!items.length) return manual
-  const lines = items.map(
-    (e, i) =>
+  const lines = items.map((e, i) => {
+    const techs = (e.annotations ?? [])
+      .slice(0, 6)
+      .map((a) => `${(a.atTicks / SECOND).toFixed(1)}s[${a.category}:${a.technique}]`)
+      .join(' ')
+    return (
       '- [' +
       (i + 1) +
       '] ' +
@@ -175,10 +192,13 @@ function generate(name: string, body: string, items: Evidence[]) {
         .join(' ')
         .slice(0, 160) +
       ' ' +
+      techs +
+      ' ' +
       e.notes.userNote.slice(0, 160) +
       ' ' +
-      e.notes.aiObservation.slice(0, 200),
-  )
+      (e.visualSummary || e.notes.aiObservation).slice(0, 200)
+    )
+  })
   return [manual + divider, '## 凭证索引', summary(items), ...lines].join('\n')
 }
 async function scaffold(dir: string) {
@@ -199,15 +219,23 @@ async function assemble(dir: string, manifest: SkillManifest, markdown: string, 
   await writeFile(join(dir, 'SKILL.md'), text, 'utf8')
   for (const e of items) {
     await writeJson(infoPath(dir, e.id), e)
+    const techLines = (e.annotations ?? []).map(
+      (a) =>
+        `- ${(a.atTicks / SECOND).toFixed(2)}s${a.endTicks !== undefined ? '–' + (a.endTicks / SECOND).toFixed(2) + 's' : ''} [${a.category}/${a.source}] ${a.technique}${a.note ? '：' + a.note : ''}`,
+    )
     await writeFile(
       archiveEntry(dir, e.analysisPath),
       [
         '# ' + e.title,
         e.notes.userNote,
+        e.visualSummary,
         e.notes.aiObservation,
+        techLines.length ? '## 结构化技巧标注\n' + techLines.join('\n') : '',
         e.speech,
         '镜头切点（秒） ' + e.cuts.map((t) => (t / SECOND).toFixed(2)).join(' / '),
-      ].join('\n\n'),
+      ]
+        .filter(Boolean)
+        .join('\n\n'),
       'utf8',
     )
   }
@@ -216,7 +244,7 @@ async function assemble(dir: string, manifest: SkillManifest, markdown: string, 
 export function assets(item: Evidence) {
   return [
     ...new Set([
-      item.previewClipPath,
+      ...(item.previewClipPath ? [item.previewClipPath] : []),
       ...item.extractedAssets.sfx,
       ...item.extractedAssets.fx,
       ...item.extractedAssets.stickers,
@@ -237,7 +265,6 @@ async function exists(path: string) {
   }
 }
 
-// Each staged file disappears only after its replacement succeeds. Keep backups until rollback completes.
 async function rollback(temp: string, dir: string, files: z.infer<typeof journal>['files']) {
   for (const { path, existed } of [...files].reverse()) {
     const staged = archiveEntry(temp, path)
@@ -400,12 +427,12 @@ export class Skills {
     const matches = await this.search(id, query, limit, view)
     const citations = matches.map((e) => '[' + e.number + '] ' + e.title)
     const examples = matches.map(
-      (e, i) => citations[i] + ' ' + e.tags.join('、').slice(0, 70) + ' ' + e.analysis.slice(0, 350),
+      (e, i) => citations[i] + ' ' + e.tags.join('、').slice(0, 70) + ' ' + e.analysis.slice(0, 420),
     )
     return {
       matches,
       citations,
-      guide: [view.markdown.slice(0, 1050), view.manifest.summary.slice(0, 250), ...examples].join('\n'),
+      guide: [view.markdown.slice(0, 1200), view.manifest.summary.slice(0, 300), ...examples].join('\n'),
     }
   }
   private serial<T>(task: () => Promise<T>) {
@@ -438,11 +465,29 @@ export class Skills {
       }
     })
   }
+  rename(id: string, revision: number, name: string) {
+    return this.update(id, revision, async () => {}, undefined, (m) => ({ ...m, name }))
+  }
+  remove(id: string) {
+    return this.serial(async () => {
+      const key = skillId.parse(id)
+      const dir = this.dir(key)
+      if (this.attached?.id === key) {
+        const file = join(this.base, '.active')
+        await writeFile(file + '.tmp', '')
+        await rename(file + '.tmp', file)
+        this.mounted = null
+      }
+      await rm(dir, { recursive: true, force: true, maxRetries: 3 })
+      this.blocked.delete(key)
+    })
+  }
   update(
     id: string,
     revision: number,
     change: (items: Evidence[], dir: string) => Promise<void>,
     markdown?: string,
+    mutateManifest?: (manifest: SkillManifest) => SkillManifest,
   ) {
     return this.serial(async () => {
       const current = await this.load(id)
@@ -453,7 +498,8 @@ export class Skills {
         await scaffold(temp)
         const items = await Promise.all(current.manifest.evidenceIds.map((e) => getItem(dir, e)))
         await change(items, temp)
-        const view = await assemble(temp, current.manifest, markdown ?? current.markdown, items)
+        const nextManifest = mutateManifest ? mutateManifest(current.manifest) : current.manifest
+        const view = await assemble(temp, nextManifest, markdown ?? current.markdown, items)
         const paths: string[] = []
         for (const folder of ['clips', 'sfx', 'fx', 'stickers', 'evidences']) {
           for (const name of await readdir(join(temp, folder))) paths.push(folder + '/' + name)
@@ -467,6 +513,87 @@ export class Skills {
           this.blocked.add(id)
           if (this.attached?.id === id) this.mounted = null
         } else await rm(temp, { recursive: true, force: true }).catch(() => {})
+      }
+    })
+  }
+  async exportRecipe(id: string, format: 'yaml' | 'json') {
+    const view = await this.load(id)
+    const dir = this.dir(id)
+    const items = await Promise.all(view.manifest.evidenceIds.map((eid) => getItem(dir, eid)))
+    const recipe = buildStyleRecipe(view.manifest, view.markdown, items)
+    return serializeStyleRecipe(recipe, format)
+  }
+  importRecipe(rawText: string, format?: 'yaml' | 'json') {
+    return this.serial(async () => {
+      const recipe = parseStyleRecipe(rawText, format)
+      const id = randomUUID()
+      const now = new Date().toISOString()
+      const items: Evidence[] = recipe.evidences.map((e) => {
+        const eid = skillId.safeParse(e.id).success ? e.id : randomUUID()
+        const startTicks = Math.round(e.sourceStartSeconds * SECOND)
+        const spanTicks = Math.min(15 * SECOND, Math.max(5 * SECOND, Math.round(e.durationSeconds * SECOND)))
+        return readEvidence({
+          schemaVersion: 1,
+          id: eid,
+          title: e.title,
+          tags: e.tags,
+          source: {
+            platform: e.platform || '配方',
+            startTicks,
+            endTicks: startTicks + spanTicks,
+          },
+          analysisPath: 'evidences/' + eid + '.md',
+          notes: {
+            userNote: e.userNote,
+            aiObservation: e.aiObservation,
+            updatedAt: now,
+          },
+          extractedAssets: { sfx: [], fx: [], stickers: [] },
+          cuts: e.cutsSeconds.map((s) => Math.round(s * SECOND)),
+          transitions: e.transitionsSeconds.map((s) => Math.round(s * SECOND)),
+          speech: e.speech,
+          visualSummary: e.visualSummary,
+          annotations: e.techniques.map((t) => ({
+            id: t.id && skillId.safeParse(t.id).success ? t.id : randomUUID(),
+            atTicks: Math.round(t.atSeconds * SECOND),
+            ...(t.endSeconds !== undefined ? { endTicks: Math.round(t.endSeconds * SECOND) } : {}),
+            category: t.category,
+            technique: t.technique,
+            ...(t.params ? { params: t.params } : {}),
+            note: t.note,
+            source: t.source,
+          })),
+        })
+      })
+      const meta = readManifest({
+        schemaVersion: 1,
+        id,
+        name: recipe.name,
+        version: recipe.version,
+        summary: recipe.summary,
+        evidenceIds: items.map((i) => i.id),
+        defaults: {
+          fontFamily: recipe.defaults.fontFamily ?? 'OPPO Sans',
+          ...(recipe.defaults.aspectRatio ? { aspectRatio: recipe.defaults.aspectRatio } : {}),
+          ...(recipe.defaults.motionStyle ? { motionStyle: recipe.defaults.motionStyle } : {}),
+          ...(recipe.defaults.pacing ? { pacing: recipe.defaults.pacing } : {}),
+          ...(recipe.defaults.filterPreset ? { filterPreset: recipe.defaults.filterPreset } : {}),
+          ...(recipe.defaults.transitionType ? { transitionType: recipe.defaults.transitionType } : {}),
+        },
+      })
+      const markdown =
+        recipe.guide.trim() ||
+        ['# ' + recipe.name, recipe.summary, ...recipe.rules.map((r) => '- ' + r)]
+          .filter(Boolean)
+          .join('\n\n')
+      const temp = await mkdtemp(join(this.base, '.recipe-'))
+      try {
+        await scaffold(temp)
+        const view = await assemble(temp, meta, markdown, items)
+        await rename(temp, this.dir(meta.id))
+        return view
+      } finally {
+        await rm(temp, { recursive: true, force: true })
       }
     })
   }
@@ -517,7 +644,11 @@ export class Skills {
           signal.throwIfAborted()
           const item = await getItem(temp, id)
           for (const asset of assets(item)) await stat(archiveEntry(temp, asset))
-          if ((await checksum(archiveEntry(temp, item.previewClipPath), signal)) !== item.contentHash)
+          if (
+            item.previewClipPath &&
+            item.contentHash &&
+            (await checksum(archiveEntry(temp, item.previewClipPath), signal)) !== item.contentHash
+          )
             throw Error('凭证媒体校验失败')
           items.push(item)
         }

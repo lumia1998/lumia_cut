@@ -3,18 +3,20 @@ import type { HyperframesPlayer } from '@hyperframes/player'
 import { memo, useEffect, useRef, useState } from 'react'
 import { Scissors, ImagePlus, Layers3 } from 'lucide-react'
 import { SECOND, allClips, fxCatalog, fxTemplate, type Clip, type Effect } from '@lumia/core-schema'
-import { sourceTick,insert } from '@lumia/editor-core'
+import { sourceTick, insert } from '@lumia/editor-core'
 import { Button } from '../../components/ui'
 import { commit, notify, placeSticker, state, useEditor } from './state'
 import { paint } from './graphics'
 import { useAI } from './assistantState'
+
 export const presets = fxCatalog
 export const Motion = memo(function Motion({ clip }: { clip: Extract<Clip, { kind: 'text' }> }) {
   const box = useRef<HTMLDivElement>(null)
   const playerRef = useRef<HyperframesPlayer | null>(null)
   const clipRef = useRef(clip)
   clipRef.current = clip
-  const { id, text, fontSize, bold, color, align, out, start, in: clipIn } = clip
+  const canvasSize = useEditor((s) => s.project.canvas)
+  const { id, text, fontSize, bold, color, hexColor, fontFamily, strokeWidth, strokeColor, align, out, start, in: clipIn } = clip
   const template = clip.effect?.template
   const seed = clip.effect?.seed
   useEffect(() => {
@@ -27,7 +29,7 @@ export const Motion = memo(function Motion({ clip }: { clip: Extract<Clip, { kin
     const player = document.createElement('hyperframes-player') as HyperframesPlayer
     playerRef.current = player
     const canvas = document.createElement('canvas')
-    paint(canvas, current)
+    paint(canvas, current, canvasSize)
     let active = true
     let key = ''
     const sync = () => {
@@ -62,10 +64,11 @@ export const Motion = memo(function Motion({ clip }: { clip: Extract<Clip, { kin
       if (!active) return
       if (!blob) return fallback()
       try {
-        key = await window.lumia.fx(current, {
-          id: current.id,
-          png: new Uint8Array(await blob.arrayBuffer()),
-        })
+        key = await window.lumia.fx(
+          current,
+          { id: current.id, png: new Uint8Array(await blob.arrayBuffer()) },
+          canvasSize,
+        )
         if (!active) {
           void window.lumia.releaseFx(key)
           return
@@ -92,10 +95,16 @@ export const Motion = memo(function Motion({ clip }: { clip: Extract<Clip, { kin
     fontSize,
     bold,
     color,
+    hexColor,
+    fontFamily,
+    strokeWidth,
+    strokeColor,
     align,
     template,
     seed,
     out,
+    canvasSize.width,
+    canvasSize.height,
     clip.effect?.enter,
     clip.effect?.exit,
     clip.effect?.strength,
@@ -103,6 +112,7 @@ export const Motion = memo(function Motion({ clip }: { clip: Extract<Clip, { kin
   ])
   return <div className="motion" ref={box} />
 })
+
 export function addMotion(template: Effect['template']) {
   const { project, tick } = state()
   const ops = insert(project, 'text', tick)
@@ -114,14 +124,44 @@ export function addMotion(template: Effect['template']) {
   last.clip.color = 'amber'
   commit('添加动效', ops, [last.clip.id])
 }
+
 export function EffectTools() {
   const project = useEditor((s) => s.project)
   const selected = useEditor((s) => s.selected)
   const [prompt, edit] = useState('')
   const { status } = useAI()
-  const services = status?.configured.filter((k) => k === 'openai' || k === 'gemini') ?? []
-  const [chosen, select] = useState<'openai' | 'gemini'>()
-  const service = chosen && services.includes(chosen) ? chosen : services[0]
+  const magpieAvailable = Boolean(
+    status?.settings.provider === 'magpie' ||
+      status?.settings.imageProvider === 'magpie' ||
+      status?.magpie?.ok ||
+      status?.configured.includes('magpie'),
+  )
+  const services: ('openai' | 'gemini' | 'magpie')[] = [
+    ...(magpieAvailable ? (['magpie'] as const) : []),
+    ...(status?.configured.filter((k): k is 'openai' | 'gemini' | 'magpie' =>
+      k === 'openai' || k === 'gemini' || k === 'magpie',
+    ) ?? []),
+  ].filter((v, i, a) => a.indexOf(v) === i)
+  const [chosen, select] = useState<'openai' | 'gemini' | 'magpie'>()
+  const [transparent, setTransparent] = useState(true)
+  const [model, setModel] = useState('')
+  const service =
+    chosen && services.includes(chosen)
+      ? chosen
+      : status?.settings.imageProvider && services.includes(status.settings.imageProvider)
+        ? status.settings.imageProvider
+        : services[0]
+  const magpieImageModels = status?.magpie?.imageModels ?? []
+  const imageSuggestions = Array.from(
+    new Set([
+      ...magpieImageModels.map((m) => m.id),
+      'gemini-nano-banana-3',
+      'gemini-2.5-flash-image',
+      'gpt-image-2',
+      'gpt-image-1.5',
+      'gpt-image-1',
+    ]),
+  )
   const target = allClips(project.tracks).find((c) => selected.includes(c.id))
   const image = target && (target.kind === 'image' || target.kind === 'video') ? target : undefined
   return (
@@ -152,33 +192,90 @@ export function EffectTools() {
         主体抠图
       </Button>
       {service && (
-        <>
-          {services.length > 1 && (
+        <div className="flex flex-col gap-2 pt-2 border-t border-[var(--slate-5)]">
+          <div className="flex items-center gap-2">
+            {services.length > 1 && (
+              <select
+                aria-label="绘图模型"
+                value={service}
+                onChange={(e) => select(e.target.value as typeof service)}
+              >
+                {services.map((s) => (
+                  <option key={s} value={s}>
+                    {s === 'gemini' ? 'Gemini (Nano Banana)' : s === 'openai' ? 'OpenAI (GPT Image)' : 'Magpie 网关'}
+                  </option>
+                ))}
+              </select>
+            )}
+            <label className="flex items-center gap-1 text-xs">
+              <input
+                type="checkbox"
+                checked={transparent}
+                onChange={(e) => setTransparent(e.target.checked)}
+              />
+              透明底
+            </label>
+          </div>
+          {service === 'magpie' && magpieImageModels.length > 0 && (
             <select
-              aria-label="绘图模型"
-              value={service}
-              onChange={(e) => select(e.target.value as typeof service)}
+              aria-label="选择 Magpie 生图模型"
+              value={magpieImageModels.some((m) => m.id === (model || status?.settings.imageModel)) ? (model || status?.settings.imageModel || '') : ''}
+              onChange={(e) => setModel(e.target.value)}
             >
-              {services.map((s) => (
-                <option key={s}>{s}</option>
+              <option value="">
+                默认（{status?.settings.imageModel || magpieImageModels[0].id}）
+              </option>
+              {magpieImageModels.map((m) => (
+                <option key={m.id} value={m.id}>
+                  {m.magpieLabel || m.displayName || m.id}
+                  {m.ownedBy ? ` (${m.ownedBy})` : ''}
+                </option>
               ))}
             </select>
           )}
+          <input
+            aria-label="生图模型名"
+            list="lumia-image-models"
+            placeholder={
+              status?.settings.imageModel ||
+              (service === 'magpie' && magpieImageModels[0]
+                ? '默认 ' + magpieImageModels[0].id
+                : service === 'gemini'
+                  ? '默认 gemini-2.5-flash-image / nano-banana'
+                  : '默认 gpt-image-1 / gpt-image-2')
+            }
+            value={model}
+            onChange={(e) => setModel(e.target.value)}
+          />
+          <datalist id="lumia-image-models">
+            {imageSuggestions.map((m) => (
+              <option key={m} value={m} />
+            ))}
+          </datalist>
           <textarea
-            placeholder="描述贴纸、漫画元素或封面图"
+            placeholder="描述特效元素、漫画气泡、闪光粒子或贴纸"
             value={prompt}
             onChange={(e) => edit(e.target.value)}
           />
           <Button
             disabled={!prompt.trim()}
-            onClick={() =>
-              window.lumia.generateImage(service, prompt, project.settings.proxy).catch(notify)
-            }
+            onClick={() => {
+              const effectiveModel =
+                model.trim() ||
+                status?.settings.imageModel?.trim() ||
+                (service === 'magpie' ? magpieImageModels[0]?.id : '')
+              void window.lumia
+                .generateImage(service, prompt, project.settings.proxy, {
+                  transparent,
+                  ...(effectiveModel ? { model: effectiveModel } : {}),
+                })
+                .catch(notify)
+            }}
           >
             <Layers3 />
-            生成图片
+            AI 绘制透明特效/贴纸
           </Button>
-        </>
+        </div>
       )}
     </>
   )

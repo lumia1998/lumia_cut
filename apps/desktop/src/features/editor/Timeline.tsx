@@ -1,8 +1,11 @@
-import { useLayoutEffect, useMemo, useRef, useState, type PointerEvent, type RefObject } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type PointerEvent, type RefObject } from 'react'
 import {
   AudioLines,
   BookmarkPlus,
   Bookmark,
+  Camera,
+  ClipboardCopy,
+  ClipboardPaste,
   Copy,
   Eye,
   EyeOff,
@@ -12,9 +15,12 @@ import {
   LockKeyhole,
   LockKeyholeOpen,
   Magnet,
+  Maximize2,
+  Music2,
   Redo2,
   Scissors,
   Shapes,
+  Sparkles,
   SquareSplitHorizontal,
   StepBack,
   StepForward,
@@ -26,13 +32,35 @@ import {
   ZoomIn,
   ZoomOut,
 } from 'lucide-react'
-import { drag, dropClip, replace, timelineRows, type DropSpot } from '@lumia/editor-core'
+import {
+  detectBeatBookmarks,
+  drag,
+  dropClip,
+  insert,
+  replace,
+  setClipSpeed,
+  sourceTick,
+  splitClipAtSourceTicks,
+  timelineRows,
+  type DropSpot,
+} from '@lumia/editor-core'
 import { clearGuide, dropOnTimeline, gutter, showGuide, spotAt } from './drop'
-import { SECOND, duration, frame, timecode, type Clip, type Project, type Track } from '@lumia/core-schema'
+import {
+  SECOND,
+  duration,
+  filterCatalog,
+  frame,
+  timecode,
+  transitionCatalog,
+  type Clip,
+  type Project,
+  type Track,
+} from '@lumia/core-schema'
 import { Tool, Waveform } from '../../components/ui'
 import { swatches } from './graphics'
-import {Ghost,GhostLanes} from './Assistant'
+import { Ghost, GhostLanes } from './Assistant'
 import { titles } from './Inspector'
+import { addMedia, studio } from '../style-skills/client'
 import {
   add,
   notify,
@@ -40,16 +68,19 @@ import {
   changeHistory,
   choose,
   commit,
+  copyClipAttributes,
   edit,
+  pasteClipAttributes,
   scene,
   seek,
   set,
   state,
+  update,
   useEditor,
 } from './state'
 
 const trackIcons = { video: Film, audio: AudioLines, text: Type, image: Image, shape: Shapes }
-function Toolbar({ p, zoom }: { p: Project; zoom: number }) {
+function Toolbar({ p, zoom, onFit }: { p: Project; zoom: number; onFit: () => void }) {
   const undo = useEditor((s) => s.undo)
   const redo = useEditor((s) => s.redo)
   const disabled = useEditor((s) => !s.selected.length)
@@ -81,6 +112,14 @@ function Toolbar({ p, zoom }: { p: Project; zoom: number }) {
           ))}
           <option value="new">新建场景</option>
         </select>
+        {p.otherScenes.length > 0 && (
+          <Tool
+            icon={Trash2}
+            label="删除当前场景"
+            size={13}
+            onClick={() => commit('删除场景', [{ type: 'deleteScene', id: p.sceneId }], [])}
+          />
+        )}
       </div>
       <div className="grow" />
       <Tool
@@ -96,6 +135,7 @@ function Toolbar({ p, zoom }: { p: Project; zoom: number }) {
         onClick={() => toggle('ripple')}
       />
       <span className="divider" />
+      <Tool icon={Maximize2} label="适配全片视野" onClick={onFit} />
       <Tool icon={ZoomOut} label="缩小时间线" onClick={() => set({ zoom: Math.max(4, zoom / 1.5) })} />
       <input
         className="timeline-zoom"
@@ -301,7 +341,19 @@ function beginDrag(event: PointerEvent<HTMLButtonElement>, item: Clip, lane: Tra
   window.addEventListener('pointerup', finish, { once: true })
   window.addEventListener('pointercancel', finish, { once: true })
 }
-function Segment({ item, lane, p, zoom }: { item: Clip; lane: Track; p: Project; zoom: number }) {
+function Segment({
+  item,
+  lane,
+  p,
+  zoom,
+  onMenu,
+}: {
+  item: Clip
+  lane: Track
+  p: Project
+  zoom: number
+  onMenu: (e: React.MouseEvent, item: Clip, lane: Track) => void
+}) {
   const active = useEditor((s) => s.selected.includes(item.id))
   const ref = useRef<HTMLButtonElement>(null)
   useLayoutEffect(() => {
@@ -311,6 +363,55 @@ function Segment({ item, lane, p, zoom }: { item: Clip; lane: Track; p: Project;
   }, [active, item.id, item.trackId])
   const asset = 'assetId' in item ? p.assets.find((a) => a.id === item.assetId) : undefined
   const name = asset?.name ?? (item.kind === 'text' ? item.text : titles[item.kind])
+  const clipWidth = ((item.end - item.start) / SECOND) * zoom
+  const badges: { text: string; kind: 'speed' | 'fx' | 'filter' | 'blend' }[] = []
+  if ('speed' in item && item.speed && Math.abs(item.speed - 1) > 0.01) {
+    badges.push({ text: `${Number(item.speed.toFixed(2))}x`, kind: 'speed' })
+  }
+  if ('reversed' in item && item.reversed) {
+    badges.push({ text: '倒放', kind: 'speed' })
+  }
+  if ('filter' in item && item.filter) {
+    const f = item.filter
+    const activeFilter =
+      f.preset !== 'none' ||
+      f.brightness !== 0 ||
+      f.contrast !== 1 ||
+      f.saturation !== 1 ||
+      f.temperature !== 0 ||
+      f.vignette > 0
+    if (activeFilter) {
+      badges.push({
+        text: f.preset !== 'none' ? filterCatalog[f.preset].label : '调色',
+        kind: 'filter',
+      })
+    }
+  }
+  if ('blendMode' in item && item.blendMode && item.blendMode !== 'normal') {
+    badges.push({ text: item.blendMode === 'screen' ? '滤色' : item.blendMode, kind: 'blend' })
+  }
+  if ('chromaKey' in item && item.chromaKey?.enabled) {
+    badges.push({ text: '抠像', kind: 'blend' })
+  }
+  if ('mask' in item && item.mask && item.mask.shape !== 'none') {
+    badges.push({ text: '蒙版', kind: 'fx' })
+  }
+  if ('filter' in item && item.filter?.lutPath) {
+    badges.push({ text: 'LUT', kind: 'filter' })
+  }
+  if ('audioFx' in item && (item.audioFx?.denoise || item.audioFx?.loudnorm || (item.audioFx?.voice && item.audioFx.voice !== 'none'))) {
+    badges.push({ text: item.audioFx.voice && item.audioFx.voice !== 'none' ? '变声' : '降噪', kind: 'blend' })
+  }
+  if ('enhance' in item && (item.enhance?.deflicker || item.enhance?.delogo || item.enhance?.slowMoInterpolate)) {
+    badges.push({ text: '增强', kind: 'fx' })
+  }
+  if (item.kind === 'text' && item.effect) {
+    badges.push({ text: '动效', kind: 'fx' })
+  }
+  const trIn = 'transitionIn' in item ? item.transitionIn : undefined
+  const trOut = 'transitionOut' in item ? item.transitionOut : undefined
+  const fadeIn = 'audioFade' in item && item.audioFade?.fadeIn ? item.audioFade.fadeIn : 0
+  const fadeOut = 'audioFade' in item && item.audioFade?.fadeOut ? item.audioFade.fadeOut : 0
   return (
     <button
       ref={ref}
@@ -320,6 +421,7 @@ function Segment({ item, lane, p, zoom }: { item: Clip; lane: Track; p: Project;
       aria-label={name}
       aria-pressed={active}
       onPointerDown={(e) => beginDrag(e, item, lane, zoom)}
+      onContextMenu={(e) => onMenu(e, item, lane)}
       onClick={(e) => {
         if (!e.detail) {
           choose([item.id])
@@ -328,7 +430,7 @@ function Segment({ item, lane, p, zoom }: { item: Clip; lane: Track; p: Project;
       }}
       style={{
         left: (item.start / SECOND) * zoom,
-        width: 'var(--proposed, ' + ((item.end - item.start) / SECOND) * zoom + 'px)',
+        width: 'var(--proposed, ' + clipWidth + 'px)',
       }}
     >
       {asset?.thumbnail && (
@@ -342,22 +444,78 @@ function Segment({ item, lane, p, zoom }: { item: Clip; lane: Track; p: Project;
           )}
         />
       )}
+      {fadeIn > 0 && (
+        <span
+          className="clip-fade in"
+          style={{ width: Math.min(clipWidth * 0.45, (fadeIn / SECOND) * zoom) }}
+          title={`音频淡入 ${(fadeIn / SECOND).toFixed(1)}s`}
+        />
+      )}
+      {fadeOut > 0 && (
+        <span
+          className="clip-fade out"
+          style={{ width: Math.min(clipWidth * 0.45, (fadeOut / SECOND) * zoom) }}
+          title={`音频淡出 ${(fadeOut / SECOND).toFixed(1)}s`}
+        />
+      )}
+      {trIn && (
+        <span
+          className="clip-tr in"
+          style={{ width: Math.max(12, Math.min(clipWidth * 0.45, (trIn.durationTicks / SECOND) * zoom)) }}
+          title={`入场转场: ${transitionCatalog[trIn.type].label}`}
+        >
+          {clipWidth > 72 && transitionCatalog[trIn.type].label}
+        </span>
+      )}
+      {trOut && (
+        <span
+          className="clip-tr out"
+          style={{ width: Math.max(12, Math.min(clipWidth * 0.45, (trOut.durationTicks / SECOND) * zoom)) }}
+          title={`退场转场: ${transitionCatalog[trOut.type].label}`}
+        >
+          {clipWidth > 72 && transitionCatalog[trOut.type].label}
+        </span>
+      )}
       <span className="clip-name truncate">
         {name}
-        {((item.end - item.start) / SECOND) * zoom > 155 && (
+        {clipWidth > 155 && (
           <span className="clip-length">{timecode(item.end - item.start, p.fps).slice(3)}</span>
         )}
       </span>
+      {badges.length > 0 && clipWidth > 44 && (
+        <span className="clip-badges" aria-hidden>
+          {badges.slice(0, 3).map((b, idx) => (
+            <span key={idx} className={'clip-badge ' + b.kind}>
+              {b.text}
+            </span>
+          ))}
+        </span>
+      )}
       <i data-edge="start" />
       <i data-edge="end" />
-      {item.keyframes?.filter(k=>k.at>=item.in&&k.at<item.out).map(k=><span key={k.at} className="key-marker" style={{left:Math.max(8,(k.at-item.in)/SECOND*zoom)}}/>)}
+      {item.keyframes
+        ?.filter((k) => k.at >= item.in && k.at < item.out)
+        .map((k) => (
+          <span
+            key={k.at}
+            className="key-marker"
+            style={{ left: Math.max(8, ((k.at - item.in) / SECOND) * zoom) }}
+          />
+        ))}
     </button>
   )
 }
+type ContextState =
+  | { kind: 'clip'; x: number; y: number; clip: Clip; lane: Track }
+  | { kind: 'track'; x: number; y: number; tick: number }
+  | null
+
 export function Timeline() {
   const p = useEditor((s) => s.project)
   const zoom = useEditor((s) => s.zoom)
   const scroll = useRef<HTMLDivElement>(null)
+  const menuRef = useRef<HTMLDivElement>(null)
+  const [menu, setMenu] = useState<ContextState>(null)
   const [bounds, measure] = useState({ left: 0, width: 1500 })
   const dragging = useEditor((s) => s.draggingAsset)
   useLayoutEffect(() => {
@@ -365,15 +523,67 @@ export function Timeline() {
   }, [dragging])
   useLayoutEffect(() => {
     const el = scroll.current!
-    const update = () => measure({ left: el.scrollLeft, width: el.clientWidth })
-    const observer = new ResizeObserver(update)
+    const updateBounds = () => measure({ left: el.scrollLeft, width: el.clientWidth })
+    const observer = new ResizeObserver(updateBounds)
     observer.observe(el)
-    el.addEventListener('scroll', update)
+    el.addEventListener('scroll', updateBounds)
     return () => {
       observer.disconnect()
-      el.removeEventListener('scroll', update)
+      el.removeEventListener('scroll', updateBounds)
     }
   }, [])
+  useEffect(() => {
+    const el = menuRef.current
+    if (!el) return
+    if (menu) {
+      const w = 220
+      const h = menu.kind === 'clip' ? 310 : 170
+      const left = Math.max(8, Math.min(window.innerWidth - w - 8, menu.x))
+      const top = Math.max(8, Math.min(window.innerHeight - h - 8, menu.y))
+      el.style.left = left + 'px'
+      el.style.top = top + 'px'
+      try {
+        if (!el.matches(':popover-open')) el.showPopover()
+      } catch {
+        // fallback if already open
+      }
+    } else {
+      try {
+        if (el.matches(':popover-open')) el.hidePopover()
+      } catch {
+        // ignore
+      }
+    }
+  }, [menu])
+  const closeMenu = () => setMenu(null)
+  const openClipMenu = (e: React.MouseEvent, item: Clip, lane: Track) => {
+    e.preventDefault()
+    e.stopPropagation()
+    if (!state().selected.includes(item.id)) choose([item.id])
+    set({ playing: false })
+    setMenu({ kind: 'clip', x: e.clientX, y: e.clientY, clip: item, lane })
+  }
+  const openTrackMenu = (e: React.MouseEvent) => {
+    if ((e.target as HTMLElement).closest('[data-clip]')) return
+    e.preventDefault()
+    const el = scroll.current
+    const x = el ? e.clientX - el.getBoundingClientRect().left - gutter + el.scrollLeft : 0
+    const at = Math.max(0, (x / state().zoom) * SECOND)
+    seek(at)
+    setMenu({ kind: 'track', x: e.clientX, y: e.clientY, tick: at })
+  }
+  const fitAll = () => {
+    const el = scroll.current
+    const total = duration(p.tracks)
+    if (!el || !total) {
+      set({ zoom: 84 })
+      return
+    }
+    const avail = Math.max(200, el.clientWidth - gutter - 48)
+    const nextZoom = Math.max(4, Math.min(420, avail / (total / SECOND)))
+    set({ zoom: nextZoom })
+    el.scrollLeft = 0
+  }
   const rows = useMemo(() => {
     const counts = new Map<string, number>()
     const numbered = (lane: Track) => {
@@ -389,13 +599,37 @@ export function Timeline() {
     bounds.width,
     gutter + (Math.max(duration(p.tracks), ...p.bookmarks.map((b) => b.at)) / SECOND) * zoom + 360,
   )
+  const menuClipAsset =
+    menu?.kind === 'clip' && 'assetId' in menu.clip
+      ? p.assets.find((a) => a.id === (menu.clip as Extract<Clip, { assetId: string }>).assetId)
+      : undefined
   return (
     <section className="panel timeline" aria-label="时间线">
-      <Toolbar p={p} zoom={zoom} />
-      <div className="track-scroll" ref={scroll}>
+      <Toolbar p={p} zoom={zoom} onFit={fitAll} />
+      <div
+        className="track-scroll"
+        ref={scroll}
+        onWheel={(e) => {
+          if (e.ctrlKey || e.metaKey) {
+            e.preventDefault()
+            const el = scroll.current!
+            const factor = e.deltaY < 0 ? 1.2 : 1 / 1.2
+            const next = Math.max(4, Math.min(420, zoom * factor))
+            const pointerX = e.clientX - el.getBoundingClientRect().left - gutter
+            const timeAtCursor = (el.scrollLeft + pointerX) / zoom
+            set({ zoom: next })
+            requestAnimationFrame(() => {
+              el.scrollLeft = Math.max(0, timeAtCursor * next - pointerX)
+            })
+          } else if (e.shiftKey && Math.abs(e.deltaY) > 0) {
+            scroll.current!.scrollLeft += e.deltaY
+          }
+        }}
+      >
         <div
           className={'track-inner' + (rows.length >= 4 ? ' compact' : '')}
           style={{ width }}
+          onContextMenu={openTrackMenu}
           onDragOver={(e) => dropOnTimeline(e, false)}
           onDrop={(e) => dropOnTimeline(e, true)}
           onDragLeave={(e) => {
@@ -427,9 +661,9 @@ export function Timeline() {
                 }}
               >
                 {!lane.clips.length && lane === p.tracks.main && (
-                  <span className="track-hint">拖入素材开始剪辑</span>
+                  <span className="track-hint">拖入素材开始剪辑（右键可打开快捷菜单，Ctrl+滚轮缩放）</span>
                 )}
-                <Ghost lane={lane.id} zoom={zoom}/>
+                <Ghost lane={lane.id} zoom={zoom} />
                 {lane.clips
                   .filter(
                     (c) =>
@@ -437,7 +671,7 @@ export function Timeline() {
                       (c.start / SECOND) * zoom < bounds.left + bounds.width + 300,
                   )
                   .map((c) => (
-                    <Segment key={c.id} p={p} lane={lane} item={c} zoom={zoom} />
+                    <Segment key={c.id} p={p} lane={lane} item={c} zoom={zoom} onMenu={openClipMenu} />
                   ))}
               </div>
             </div>
@@ -453,6 +687,188 @@ export function Timeline() {
           <div className="drop-guide" hidden />
           <Playhead scroll={scroll} zoom={zoom} />
         </div>
+      </div>
+      <div
+        ref={menuRef}
+        popover="auto"
+        className="context-menu"
+        role="menu"
+        aria-label="时间线快捷菜单"
+        onToggle={(e) => {
+          if ((e.nativeEvent as ToggleEvent).newState === 'closed') setMenu(null)
+        }}
+      >
+        {menu?.kind === 'clip' && (
+          <>
+            <button type="button" role="menuitem" onClick={() => { edit('split'); closeMenu() }}>
+              <Scissors size={14} /> 分割片段 <kbd>B</kbd>
+            </button>
+            <button type="button" role="menuitem" onClick={() => { edit('left'); closeMenu() }}>
+              <StepBack size={14} /> 裁掉左侧
+            </button>
+            <button type="button" role="menuitem" onClick={() => { edit('right'); closeMenu() }}>
+              <StepForward size={14} /> 裁掉右侧
+            </button>
+            <button type="button" role="menuitem" onClick={() => { edit('copy'); closeMenu() }}>
+              <Copy size={14} /> 复制片段 <kbd>Ctrl+D</kbd>
+            </button>
+            <button type="button" role="menuitem" onClick={() => { copyClipAttributes(menu.clip); closeMenu() }}>
+              <ClipboardCopy size={14} /> 复制样式属性
+            </button>
+            {state().copiedStyle && (
+              <button type="button" role="menuitem" onClick={() => { pasteClipAttributes(menu.clip); closeMenu() }}>
+                <ClipboardPaste size={14} /> 粘贴样式属性
+              </button>
+            )}
+            {menu.clip.kind === 'video' && !menu.lane.locked && (
+              <>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={async () => {
+                    const targetClip = menu.clip
+                    closeMenu()
+                    if (targetClip.kind !== 'video') return
+                    try {
+                      const frozen = await window.lumia.freezeFrame(
+                        targetClip.assetId,
+                        sourceTick(targetClip, state().tick),
+                        p.settings.proxy,
+                      )
+                      const ops = [{ type: 'addAsset' as const, asset: frozen }, ...insert(state().project, frozen, state().tick)]
+                      if (commit('定格画面', ops)) notify('已提取定格画面', 'ok')
+                    } catch (err) {
+                      notify(err)
+                    }
+                  }}
+                >
+                  <Camera size={14} /> 定格当前帧
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={async () => {
+                    const targetClip = menu.clip
+                    closeMenu()
+                    if (targetClip.kind !== 'video') return
+                    try {
+                      const cuts = await window.lumia.detectScenes(targetClip.assetId, 0.32)
+                      const ops = splitClipAtSourceTicks(state().project, targetClip, cuts)
+                      if (commit('智能镜头分割', ops)) notify(`已自动拆分为 ${cuts.length + 1} 个镜头`, 'ok')
+                    } catch (err) {
+                      notify(err)
+                    }
+                  }}
+                >
+                  <Scissors size={14} /> 智能镜头分割
+                </button>
+              </>
+            )}
+            {(menu.clip.kind === 'video' || menu.clip.kind === 'audio') && !menu.lane.locked && (
+              <div className="context-subrow" role="group" aria-label="快捷变速">
+                <span>变速</span>
+                {[0.5, 1, 1.5, 2].map((s) => (
+                  <button
+                    key={s}
+                    type="button"
+                    className={(menu.clip as Extract<Clip, { kind: 'video' | 'audio' }>).speed === s ? 'active' : ''}
+                    onClick={() => {
+                      if (menu.clip.kind !== 'video' && menu.clip.kind !== 'audio') return
+                      try {
+                        commit('调整速度', setClipSpeed(p, menu.clip, s, menu.clip.reversed))
+                      } catch (err) {
+                        notify(err)
+                      }
+                      closeMenu()
+                    }}
+                  >
+                    {s}x
+                  </button>
+                ))}
+              </div>
+            )}
+            {menu.clip.kind !== 'audio' && !menu.lane.locked && (
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  if (menu.clip.kind === 'audio') return
+                  const hasTr = Boolean(menu.clip.transitionIn)
+                  update({
+                    ...menu.clip,
+                    transitionIn: hasTr ? undefined : { type: 'crossfade', durationTicks: Math.round(SECOND * 0.5) },
+                  })
+                  closeMenu()
+                }}
+              >
+                <Sparkles size={14} />
+                {'transitionIn' in menu.clip && menu.clip.transitionIn ? '清除入场转场' : '添加入场叠化 (0.5s)'}
+              </button>
+            )}
+            {(menu.clip.kind === 'video' || menu.clip.kind === 'audio') && menuClipAsset?.waveform && (
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  if (menu.clip.kind !== 'video' && menu.clip.kind !== 'audio') return
+                  try {
+                    const marks = detectBeatBookmarks(p, menu.clip, menuClipAsset)
+                    commit(
+                      '自动打节拍卡点',
+                      marks.map((bm) => ({ type: 'bookmark', bookmark: bm })),
+                    )
+                    notify(`已自动标记 ${marks.length} 个节拍卡点`, 'ok')
+                  } catch (err) {
+                    notify(err)
+                  }
+                  closeMenu()
+                }}
+              >
+                <AudioLines size={14} /> 自动打节拍卡点
+              </button>
+            )}
+            {menu.clip.kind === 'video' && menuClipAsset?.hasAudio && !menu.lane.locked && (
+              <button
+                type="button"
+                role="menuitem"
+                onClick={async () => {
+                  const targetClip = menu.clip
+                  const targetAsset = menuClipAsset
+                  closeMenu()
+                  const res = await studio({ action: 'useSound', assetId: targetAsset.id })
+                  if (res?.media) {
+                    update({ ...targetClip, transform: { ...targetClip.transform, volume: 0 } })
+                    addMedia(res.media)
+                    notify('已分离音频')
+                  }
+                }}
+              >
+                <Music2 size={14} /> 分离音频到音轨
+              </button>
+            )}
+            <hr />
+            <button type="button" role="menuitem" className="danger" onClick={() => { edit('delete'); closeMenu() }}>
+              <Trash2 size={14} /> 删除片段 <kbd>Del</kbd>
+            </button>
+          </>
+        )}
+        {menu?.kind === 'track' && (
+          <>
+            <button type="button" role="menuitem" onClick={() => { add('text', menu.tick); closeMenu() }}>
+              <Type size={14} /> 在此处添加文字
+            </button>
+            <button type="button" role="menuitem" onClick={() => { add('shape', menu.tick); closeMenu() }}>
+              <Shapes size={14} /> 在此处添加图形
+            </button>
+            <button type="button" role="menuitem" onClick={() => { bookmark(); closeMenu() }}>
+              <BookmarkPlus size={14} /> 在此处添加书签 <kbd>M</kbd>
+            </button>
+            <hr />
+            <button type="button" role="menuitem" onClick={() => { fitAll(); closeMenu() }}>
+              <Maximize2 size={14} /> 适配全片视野
+            </button>
+          </>
+        )}
       </div>
     </section>
   )

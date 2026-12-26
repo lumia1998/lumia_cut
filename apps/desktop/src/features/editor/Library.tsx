@@ -1,6 +1,7 @@
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import {
   AudioLines,
+  Blend,
   Captions,
   FileImage,
   FileMusic,
@@ -10,80 +11,134 @@ import {
   Layers3,
   List,
   MessageSquareText,
+  Palette,
   Plus,
   Search,
   Shapes,
   Square,
+  Trash2,
   Type,
   Upload,
   X,
 } from 'lucide-react'
 import { SECOND, type MediaAsset } from '@lumia/core-schema'
 import { Button, MediaArt, Tool, Waveform } from '../../components/ui'
-import { add, importMedia, isBusy, set, useEditor } from './state'
+import { add, commit, importMedia, isBusy, notify, set, useEditor } from './state'
 
 const pages = [
   { name: '素材与抓片', label: '素材', icon: FolderOpen },
   { name: '逐字稿', label: '逐字稿', icon: Captions },
   { name: '音效与 BGM', label: '音频', icon: AudioLines },
   { name: '特效与贴纸', label: '元素', icon: Shapes },
+  { name: '转场', label: '转场', icon: Blend },
+  { name: '滤镜', label: '滤镜', icon: Palette },
   { name: '高能与批注', label: '批注', icon: MessageSquareText },
   { name: '技能资产', label: '技能', icon: Layers3 },
 ]
 const icons = { video: Film, image: FileImage, audio: FileMusic }
 function AssetCard({ asset }: { asset: MediaAsset }) {
   const version = useEditor((s) => s.mediaVersion)
+  const [hoverVideo, setHoverVideo] = useState(false)
+  const hoverTimer = useRef<number | undefined>(undefined)
   const Icon = icons[asset.kind]
   const seconds = Math.ceil(asset.durationTicks / SECOND)
+  const cancelHover = () => {
+    clearTimeout(hoverTimer.current)
+    setHoverVideo(false)
+  }
+  useEffect(() => () => clearTimeout(hoverTimer.current), [])
   return (
-    <button
+    <div
       className={'asset ' + asset.kind}
-      title={asset.name}
-      aria-label={'添加 ' + asset.name}
-      draggable
-      onDragStart={(event) => {
-        event.dataTransfer.effectAllowed = 'copy'
-        event.dataTransfer.setData('application/x-lumia', asset.id)
-        set({ draggingAsset: asset })
+      onPointerEnter={() => {
+        if (asset.kind === 'video') {
+          clearTimeout(hoverTimer.current)
+          hoverTimer.current = window.setTimeout(() => setHoverVideo(true), 350)
+        }
       }}
-      onDragEnd={() => set({ draggingAsset: undefined })}
-      onClick={() => add(asset)}
+      onPointerLeave={cancelHover}
     >
-      <div className="thumb">
-        {asset.thumbnail ? (
-          <img src={'lumia://thumbnail/' + asset.id + '?v=' + version} alt="" draggable={false} />
-        ) : (
-          <Waveform peaks={asset.waveform ?? []} />
-        )}
-        {asset.kind !== 'image' && (
-          <span className="duration">
-            {Math.floor(seconds / 60)}:{String(seconds % 60).padStart(2, '0')}
+      <button
+        type="button"
+        className="asset-main"
+        title={asset.name}
+        aria-label={'添加 ' + asset.name}
+        draggable
+        onDragStart={(event) => {
+          cancelHover()
+          event.dataTransfer.effectAllowed = 'copy'
+          event.dataTransfer.setData('application/x-lumia', asset.id)
+          set({ draggingAsset: asset })
+        }}
+        onDragEnd={() => set({ draggingAsset: undefined })}
+        onClick={() => {
+          cancelHover()
+          add(asset)
+        }}
+      >
+        <div className="thumb">
+          {hoverVideo && asset.kind === 'video' ? (
+            <video
+              src={'lumia://preview/' + asset.id + '?v=' + version}
+              muted
+              autoPlay
+              loop
+              playsInline
+              className="thumb-video"
+            />
+          ) : asset.thumbnail ? (
+            <img src={'lumia://thumbnail/' + asset.id + '?v=' + version} alt="" draggable={false} />
+          ) : (
+            <Waveform peaks={asset.waveform ?? []} />
+          )}
+          {asset.kind !== 'image' && (
+            <span className="duration">
+              {Math.floor(seconds / 60)}:{String(seconds % 60).padStart(2, '0')}
+            </span>
+          )}
+          <span className="asset-plus">
+            <Plus size={14} />
           </span>
-        )}
-        <span className="asset-plus">
-          <Plus size={14} />
-        </span>
-      </div>
-      <div className="asset-name">
-        <Icon size={14} />
-        <span className="truncate">{asset.name}</span>
-      </div>
-    </button>
+        </div>
+        <div className="asset-name">
+          <Icon size={14} />
+          <span className="truncate">{asset.name}</span>
+        </div>
+      </button>
+      <button
+        type="button"
+        className="asset-delete"
+        title="从工程移除素材（可 Ctrl+Z 撤销）"
+        aria-label={'移除 ' + asset.name}
+        onClick={() => {
+          if (commit('移除素材', [{ type: 'removeAsset', id: asset.id }])) {
+            notify(`已移除素材「${asset.name}」（可按 Ctrl+Z 撤销）`, 'ok')
+          }
+        }}
+      >
+        <Trash2 size={12} />
+      </button>
+    </div>
   )
 }
-import {TranscriptPanel} from './Assistant'
-import {EffectTools} from './Effects'
-import {SemanticAudio,SkillAssets} from '../style-skills/Assets'
+import { TranscriptPanel } from './Assistant'
+import { TtsPanel } from './CreatorTools'
+import { EffectTools } from './Effects'
+import { FiltersPanel, SubtitleStylesStrip, TransitionsPanel } from './Presets'
+import { SemanticAudio, SkillAssets } from '../style-skills/Assets'
 export function Library() {
   const [index, change] = useState(0)
   const [list, toggle] = useState(false)
   const [query, search] = useState('')
+  const [kindFilter, setKindFilter] = useState<'all' | 'video' | 'image' | 'audio'>('all')
   const [showSearch, setSearch] = useState(false)
   const [over, drop] = useState(false)
   const p = useEditor((s) => s.project)
   const busy = useEditor((s) => isBusy(s.job))
   const assets = p.assets.filter(
-    (a) => (index !== 2 || a.kind === 'audio') && a.name.toLowerCase().includes(query.toLowerCase()),
+    (a) =>
+      (index !== 2 ? kindFilter === 'all' || a.kind === kindFilter : a.kind === 'audio') &&
+      a.name.toLowerCase().includes(query.toLowerCase()),
   )
   const browsing = index === 0 || index === 2
   return (
@@ -156,7 +211,7 @@ export function Library() {
           )}
         </div>
         {index===1&&<TranscriptPanel/>}
-        {index===2&&<SemanticAudio/>}
+        {index===2&&<><TtsPanel/><SemanticAudio/></>}
         {browsing&&<Button className="secondary mx-3 mb-3" onClick={()=>set({modal:'online'})}>在线素材</Button>}
         {browsing && (
           <div className={'shelf ' + (over ? 'over' : '')}>
@@ -171,7 +226,7 @@ export function Library() {
               </div>
             ) : (
               <>
-                <div className="flex items-center justify-between mb-3">
+                <div className="flex items-center justify-between gap-2 mb-2">
                   <Button
                     className="small primary"
                     disabled={busy}
@@ -182,6 +237,27 @@ export function Library() {
                   </Button>
                   <span>{assets.length} 项</span>
                 </div>
+                {index === 0 && p.assets.length > 0 && (
+                  <div className="asset-filters" role="group" aria-label="按类型筛选素材">
+                    {(
+                      [
+                        ['all', '全部'],
+                        ['video', '视频'],
+                        ['image', '图片'],
+                        ['audio', '音频'],
+                      ] as const
+                    ).map(([k, label]) => (
+                      <button
+                        key={k}
+                        type="button"
+                        className={kindFilter === k ? 'active' : ''}
+                        onClick={() => setKindFilter(k)}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                )}
                 <div className={'assets ' + (list ? 'list' : '')}>
                   {assets.map((a) => (
                     <AssetCard key={a.id} asset={a} />
@@ -194,18 +270,23 @@ export function Library() {
         )}
         {index === 3 && (
           <div className="tool-library">
-            <Button onClick={() => add('text')}>
-              <Type />
-              添加文字
-            </Button>
-            <Button onClick={() => add('shape')}>
-              <Square />
-              添加图形
-            </Button>
-            <EffectTools/>
+            <div className="flex gap-2">
+              <Button className="grow" onClick={() => add('text')}>
+                <Type size={16} />
+                添加文字
+              </Button>
+              <Button className="grow" onClick={() => add('shape')}>
+                <Square size={16} />
+                添加图形
+              </Button>
+            </div>
+            <SubtitleStylesStrip />
+            <EffectTools />
           </div>
         )}
-        {index === 4 && (
+        {index === 4 && <TransitionsPanel />}
+        {index === 5 && <FiltersPanel />}
+        {index === 6 && (
           <div className="notes">
             <Button className="secondary" onClick={() => set({ modal: 'bookmark', bookmarkId: undefined })}>
               <Plus size={16} />
@@ -222,7 +303,7 @@ export function Library() {
             ))}
           </div>
         )}
-        {index === 5 && <SkillAssets/>}
+        {index === 7 && <SkillAssets />}
       </div>
     </section>
   )

@@ -112,7 +112,7 @@ test('HyperFrames over footage matches preview color, position, alpha and subsec
     }
     const file = join(dir, 'composite.mp4')
     await selectOutput(app, file)
-    await button(page, 'Export').click()
+    await button(page, '导出').click()
     await page.getByLabel('帧率').selectOption('30')
     await page.getByLabel('硬件加速').uncheck()
     await button(page, '开始导出').click()

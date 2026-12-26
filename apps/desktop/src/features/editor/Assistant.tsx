@@ -1,196 +1,1746 @@
-import {useEffect,useRef,useState} from 'react'
-import {ArrowUp,Check,CloudDownload,LoaderCircle,Mic,RotateCcw,Settings2,Square} from 'lucide-react'
-import {allClips,snapFrame,timecode,type AssistantSettings,type OnlineMedia,type Transcript,type AiJob} from '@lumia/core-schema'
-import {assistantPatch,captions,proposalGroups,replace} from '@lumia/editor-core'
-import {Button,Tool,Modal} from '../../components/ui'
-import {commit,notify,seek,set,state,useEditor} from './state'
-import {aiSet,analyze,ask,changes,decide,enqueue,propose,record,refresh,revert,useAI} from './assistantState'
+import { useEffect, useMemo, useRef, useState } from 'react'
+import {
+  ArrowUp,
+  Check,
+  CloudDownload,
+  LoaderCircle,
+  Mic,
+  PlugZap,
+  RotateCcw,
+  Search,
+  Settings2,
+  Sparkles,
+  Square,
+  Trash2,
+  Wand2,
+} from 'lucide-react'
+import {
+  allClips,
+  filterCatalog,
+  snapFrame,
+  timecode,
+  transitionCatalog,
+  type AiJob,
+  type ApiProtocol,
+  type AssistantSettings,
+  type Clip,
+  type DiscoveredModel,
+  type ImageApiProtocol,
+  type OnlineMedia,
+  type ProviderProbe,
+  type ServiceName,
+  type Transcript,
+  type WorkshopChatContext,
+} from '@lumia/core-schema'
+import {
+  assistantPatch,
+  buildRoughCutProposal,
+  captions,
+  importSubtitlesOps,
+  parseSubtitleFile,
+  proposalGroups,
+  removeSilenceGaps,
+  replace,
+  splitShortCaptions,
+} from '@lumia/editor-core'
+import { Button, Tool, Modal } from '../../components/ui'
+import { commit, notify, seek, set, state, useEditor } from './state'
+import { useStudio } from '../style-skills/client'
+import {
+  aiSet,
+  analyze,
+  ask,
+  changes,
+  clearChat,
+  decide,
+  enqueue,
+  propose,
+  record,
+  refresh,
+  revert,
+  useAI,
+} from './assistantState'
 
-function Progress({job}:{job:AiJob}){
-  return <div className="ai-progress"><div className="grow"><p>{job.stage}</p><progress value={job.progress} max={1}/></div>
-    <Tool icon={Square} label="取消任务" size={13} onClick={()=>window.lumia.stopAi(job.id)}/></div>
-}
-export function Copilot(){
-  const {messages,pending,confirmed,recording,jobs,status,undoRevision,region}=useAI()
-  const [text,edit]=useState('')
-  const bottom=useRef<HTMLDivElement>(null)
-  const project=useEditor(s=>s.project)
-  const selected=useEditor(s=>s.selected)
-  const conflict=pending && pending.baseRevision!==project.revision
-  useEffect(()=>{bottom.current?.scrollIntoView({block:'nearest'})},[messages,pending])
-  const action=(index:number)=> <div className="review-actions">
-    <Button onClick={()=>decide(index,false)}>{index===-1?'全部拒绝':'拒绝'}</Button>
-    <Button disabled={!!conflict} className="primary small" onClick={()=>decide(index,true)}><Check size={14}/>{confirmed===index?'确认修改':index===-1?'全部接受':'接受'}</Button>
-  </div>
-  return <div className="copilot">
-    <div className="ai-scroll">
-      {!messages.length&&!pending&&<div className="ai-welcome"><h3>{selected.length?'编辑选中片段':'常用操作'}</h3>
-        {['在这里添加书签','分割当前片段','把当前片段后面两秒删掉'].map((command,i)=>
-          <Button className="suggestion" key={command} disabled={i>0 && !selected.length && !project.tracks.main.clips.length} onClick={()=>ask(command)}>{command}</Button>)}
-      </div>}
-      {messages.map((m,i)=><div key={i} className={'bubble '+m.role}>{m.text}{m.source&&<p>{m.source}</p>}</div>)}
-      {pending&&<div className="review"><h3>{pending.summary}</h3>
-        {conflict&&<p className="conflict">工程已更新，请拒绝后重新提交</p>}
-        {proposalGroups(pending).map((ops,i)=><div className="review-op" key={i}>
-          {ops.map((op,n)=>{
-            if(op.type==='addTrack')return null
-            if(op.type==='generateSticker')return <p key={n}>{op.provider} / {op.prompt} / {timecode(op.at,project.fps)}</p>
-            const item=op.type==='insert'||op.type==='replace'?op.clip:op.type==='remove'?allClips(project.tracks).find(c=>c.id===op.id):undefined
-            return <p key={n}>{op.type==='remove'?'− 删除':op.type==='replace'?'修改':'+ 新增'} {item?timecode(item.start,project.fps)+' → '+timecode(item.end,project.fps):pending.intent}</p>
-          })}{action(i)}
-        </div>)}
-        {proposalGroups(pending).length>1&&action(-1)}
-      </div>}
-      {undoRevision===project.revision&&<Tool label="撤销本次修改" icon={RotateCcw} onClick={revert}>撤销本次修改</Tool>}
-      <div ref={bottom}/>
-    </div>
-    {jobs.map(job=><Progress key={job.id} job={job}/>)}
-    <form className="chatbox" onSubmit={e=>{e.preventDefault();ask(text);edit('')}}>
-      {region&&<Button type="button" title="移除圈选" onClick={()=>aiSet({region:undefined})}><img src={region.thumbnail} height={30} width={50} alt="圈选截图"/>{timecode(region.tick,project.fps)} ×</Button>}
-      <textarea aria-label="剪辑指令" placeholder={recording?'正在听…':'输入剪辑指令'} value={text} maxLength={5000} onChange={e=>edit(e.target.value)}
-        onKeyDown={e=>{if(e.key==='Enter'&&!e.shiftKey&&!e.nativeEvent.isComposing){e.preventDefault();e.currentTarget.form?.requestSubmit()}}}/>
-      <div className="flex items-center gap-1">
-        <Tool icon={Settings2} label="AI 设置" onClick={()=>set({modal:'ai'})}/>
-        <Tool icon={Mic} label="按住说话" aria-pressed={recording}
-          onPointerDown={e=>{e.currentTarget.setPointerCapture(e.pointerId);void record(true)}}
-          onLostPointerCapture={()=>record(false)} onKeyDown={e=>{if(e.key===' ')void record(true)}} onKeyUp={e=>{if(e.key===' ')void record(false)}}>
-          {recording?'正在听':status?.settings.hotkey??'F8'}</Tool>
-        <div className="grow"/>
-        <Button type="submit" className="primary small" disabled={!text.trim()||!!pending} aria-label="发送"><ArrowUp size={16}/></Button>
+function Progress({ job }: { job: AiJob }) {
+  return (
+    <div className="ai-progress-card">
+      <div className="ai-progress">
+        <div className="grow min-w-0">
+          <p className="truncate">{job.stage}</p>
+          <progress value={job.progress} max={1} />
+        </div>
+        <Tool icon={Square} label="取消任务" size={13} onClick={() => window.lumia.stopAi(job.id)} />
       </div>
-    </form>
-  </div>
-}
-export function Ghost({lane,zoom}:{lane:string,zoom:number}){
-  const pending=useAI(s=>s.pending)
-  if(!pending)return null
-  return changes(pending).filter(c=>c.clip.trackId===lane).map(({clip,label,type})=>
-    <div key={clip.id} className={'ghost '+type} style={{left:clip.start/120000*zoom,width:(clip.end-clip.start)/120000*zoom}}>{label}</div>)
-}
-export function GhostLanes({side,zoom}:{side:'overlay'|'audio',zoom:number}){
-  const pending=useAI(s=>s.pending)
-  if(!pending)return null
-  const added=pending.operations.flatMap(op=>
-    op.type==='addTrack' && ((side==='audio')===(op.track.kind==='audio')) ? [op.track] : []
+      {job.trace && job.trace.length > 0 && (
+        <ul className="ai-trace" aria-label="AI 执行步骤">
+          {job.trace.map((step, i) => (
+            <li key={i}>{step}</li>
+          ))}
+        </ul>
+      )}
+    </div>
   )
-  if(!added.length)return null
-  return <>
-    {added.map(lane=><div key={lane.id} className={'lane ghost-lane '+lane.kind} data-ghost-lane={lane.id}>
-      <div className="lane-name"><span className="track-label">+ 新轨</span></div>
-      <div className="track"><Ghost lane={lane.id} zoom={zoom}/></div>
-    </div>)}
-  </>
 }
-function Notes({record}:{record:Transcript}){
-  const a=record.analysis
-  if(!a)return null
-  const update=(summary:string,tags:string[])=>commit('编辑摘要',[{type:'transcript',record:{...record,analysis:{...a,summary,tags}}}])
-  return <details open><summary>摘要和标签</summary><p>{a.source}</p>
-    <textarea key={a.summary} aria-label="内容摘要" defaultValue={a.summary} onBlur={e=>{if(e.target.value!==a.summary)update(e.target.value,a.tags)}}/>
-    <input key={a.tags.join()} aria-label="标签" defaultValue={a.tags.join('，')} onBlur={e=>{if(e.target.value!==a.tags.join('，'))update(a.summary,e.target.value.split(/[，,]/).filter(Boolean))}}/>
-    {a.chapters.map((c,i)=><Button key={i} onClick={()=>seek(c.at)}>{c.title}</Button>)}
-  </details>
+
+function summarizeClipDiff(clip: Clip, prev?: Clip): string[] {
+  const tags: string[] = []
+  if (clip.kind === 'text') {
+    tags.push(`文字「${clip.text.slice(0, 14)}${clip.text.length > 14 ? '…' : ''}」`)
+    if (clip.effect) tags.push('花字动效')
+  }
+  if ('transitionIn' in clip && clip.transitionIn && clip.transitionIn.type !== (prev && 'transitionIn' in prev ? prev.transitionIn?.type : undefined)) {
+    tags.push(`入场:${transitionCatalog[clip.transitionIn.type].label}`)
+  }
+  if ('transitionOut' in clip && clip.transitionOut && clip.transitionOut.type !== (prev && 'transitionOut' in prev ? prev.transitionOut?.type : undefined)) {
+    tags.push(`退场:${transitionCatalog[clip.transitionOut.type].label}`)
+  }
+  if ('filter' in clip && clip.filter && clip.filter.preset !== 'none' && clip.filter.preset !== (prev && 'filter' in prev ? prev.filter?.preset : undefined)) {
+    tags.push(`滤镜:${filterCatalog[clip.filter.preset].label}`)
+  }
+  if ('speed' in clip && clip.speed && clip.speed !== 1 && clip.speed !== (prev && 'speed' in prev ? prev.speed : 1)) {
+    tags.push(`变速:${Number(clip.speed.toFixed(2))}x`)
+  }
+  if ('reversed' in clip && clip.reversed && !(prev && 'reversed' in prev && prev.reversed)) {
+    tags.push('倒放')
+  }
+  if ('audioFade' in clip && clip.audioFade && (clip.audioFade.fadeIn || clip.audioFade.fadeOut)) {
+    tags.push('音频淡入淡出')
+  }
+  return tags
 }
-export function TranscriptPanel(){
-  const p=useEditor(s=>s.project)
-  const selected=useEditor(s=>s.selected)
-  const {jobs,assetId,autoTags}=useAI()
-  const [language,change]=useState<'zh'|'en'|'auto'>('zh')
-  const sources=p.assets.filter(a=>a.hasAudio)
-  const id=sources.find(a=>a.id===assetId)?.id??sources[0]?.id
-  const record=p.transcripts.find(t=>t.assetId===id)
-  const job=jobs.find(j=>j.kind==='transcribe'||j.kind==='analyze')
-  const linked=allClips(p.tracks).filter(c=>'assetId' in c&&c.assetId===id)
-  const item=linked.find(c=>selected.includes(c.id))??linked[0]
-  const offset=item?item.start-item.in:0
-  const save=(format:'srt'|'ass')=>window.lumia.subtitles(format,p,id).then(ok=>{if(ok)notify('字幕已导出')}).catch(notify)
-  if(!id)return <div className="empty"><p>选择带音频的素材</p><Button className="secondary" onClick={()=>set({modal:'import'})}>导入素材</Button></div>
-  return <div className="transcript">
-    <select aria-label="转写素材" value={id} onChange={e=>aiSet({assetId:e.target.value})}>{sources.map(a=><option key={a.id} value={a.id}>{a.name}</option>)}</select>
-    <div className="flex gap-2 items-center">
-      <select aria-label="转写语言" value={language} onChange={e=>change(e.target.value as typeof language)}><option value="zh">中文</option><option value="en">英语</option><option value="auto">自动识别</option></select>
-      <Button className="small primary" disabled={!!job} onClick={()=>enqueue({type:'transcribe',assetId:id,language})}>{record?'重新转写':'开始转写'}</Button>
+
+export function Copilot({
+  scope = 'editor',
+  workshop,
+}: {
+  scope?: 'editor' | 'workshop'
+  workshop?: WorkshopChatContext
+}) {
+  const { messages, workshopMessages, pending, confirmed, recording, jobs, status, undoRevision, region } =
+    useAI()
+  const list = scope === 'workshop' ? workshopMessages : messages
+  const [text, edit] = useState('')
+  const bottom = useRef<HTMLDivElement>(null)
+  const project = useEditor((s) => s.project)
+  const selected = useEditor((s) => s.selected)
+  const mountedSkill = useStudio((s) => s.active)
+  const streamingJob = jobs.find((j) => j.kind === 'chat' && j.partial)
+  const conflict = scope === 'editor' && pending && pending.baseRevision !== project.revision
+  useEffect(() => {
+    bottom.current?.scrollIntoView({ block: 'nearest' })
+  }, [list, pending, streamingJob?.partial])
+  const action = (index: number) => (
+    <div className="review-actions">
+      <Button onClick={() => decide(index, false)}>{index === -1 ? '全部拒绝' : '拒绝'}</Button>
+      <Button disabled={!!conflict} className="primary small" onClick={() => decide(index, true)}>
+        <Check size={14} />
+        {confirmed === index ? '确认修改' : index === -1 ? '全部接受' : '接受'}
+      </Button>
     </div>
-    <label className="flex items-center gap-2"><input type="checkbox" checked={autoTags} onChange={e=>aiSet({autoTags:e.target.checked})}/>自动生成摘要和标签</label>
-    {job&&<Progress job={job}/>}
-    {record&&<>
-      <div className="flex flex-wrap gap-1"><Button className="secondary" onClick={()=>{try {commit('生成字幕',captions(p,record,selected))}catch(e){notify(e)}}}>生成字幕</Button>
-        <Button onClick={()=>save('srt')}>SRT</Button><Button onClick={()=>save('ass')}>ASS</Button>
-        <Button disabled={!!job} onClick={()=>analyze(record)}>提取摘要</Button></div>
-      <p>{record.source}</p><Notes key={id} record={record}/>
-      {record.segments.map((s,i)=><div className="utterance" key={id+'-'+i+'-'+s.text}>
-        <button className="time" onClick={()=>seek(s.start+offset)}>{timecode(s.start,p.fps)}</button>
-        <textarea aria-label={'第'+(i+1)+'段'} defaultValue={s.text} maxLength={500} onBlur={e=>{
-          const text=e.target.value.trim()
-          if(!text){e.target.value=s.text;return}
-          if(text===s.text)return
-          const segments=record.segments.map((segment,index)=>index===i?{...segment,text,words:[]}:segment)
-          const edits=allClips(p.tracks).flatMap(c=>c.kind==='text'&&c.caption?.assetId===id&&c.caption.segment===i&&c.text===s.text?[replace({...c,text})]:[])
-          commit('修订逐字稿',[{type:'transcript',record:{...record,segments}},...edits])
-        }}/>
-        {s.words.length>0&&<details><summary>字级时间</summary>{s.words.map((word,n)=><button key={n} title={timecode(word.start,p.fps)} onClick={()=>seek(word.start+offset)}>{word.text}</button>)}</details>}
-        {item&&s.start>=item.in&&s.end<=item.out&&<Button onClick={()=>{
-          try{const at=snapFrame(s.start+offset,p.fps)
-            if(at<=item.start||at>=item.end)throw Error('该段已位于片段边界')
-            const start={...item,end:at,out:item.in+at-item.start}
-            const end={...item,id:crypto.randomUUID(),start:at,in:start.out}
-            propose(assistantPatch(p,'分割片段',[replace(start),{type:'insert',clip:end}]))
-          }catch(error){notify(error)}
-        }}>在此分割</Button>}
-      </div>)}
-    </>}
-  </div>
-}
-const providers={local:'本地 Qwen',ollama:'Ollama',openai:'OpenAI 兼容',gemini:'Gemini',anthropic:'Anthropic'}
-const sources={freesound:'Freesound 音效',pixabay:'Pixabay 图片',pexels:'Pexels 视频'}
-type Service=keyof typeof sources
-function Key({name}:{name:Service|'openai'|'gemini'|'anthropic'}){
-  const configured=useAI(s=>s.status?.configured.includes(name))
-  return <Button className="secondary" onClick={async()=>{try{await window.lumia.serviceKey(name);await refresh()}catch(error){notify(error)}}}>{configured?'管理密钥':'配置密钥'}</Button>
-}
-function Preferences({initial}:{initial:AssistantSettings}){
-  const [config,change]=useState(initial)
-  const status=useAI(s=>s.status)
-  const setValue=(v:Partial<AssistantSettings>)=>change({...config,...v})
-  const {provider}=config
-  return <Modal title="AI 设置">
-    <div className="config-list">
-      <label>对话模型<select value={provider} onChange={e=>setValue({provider:e.target.value as typeof provider,model:''})}>{Object.entries(providers).map(([id,name])=><option key={id} value={id}>{name}</option>)}</select></label>
-      {provider!=='local'&&<label>模型名称<input value={config.model} onChange={e=>setValue({model:e.target.value})}/></label>}
-      {provider==='openai'&&<label>接口地址<input placeholder="https://api.openai.com/v1" value={config.endpoint} onChange={e=>setValue({endpoint:e.target.value})}/></label>}
-      {provider!=='local'&&provider!=='ollama'&&<><div className="flex items-center justify-between"><p>对话内容将发送给 {providers[provider]}</p><Key name={provider}/></div>
-      <label>允许发送逐字稿<input type="checkbox" checked={config.shareTranscript} onChange={e=>setValue({shareTranscript:e.target.checked})}/></label>
-      <label>允许发送技能总纲和命中凭证文字<input type="checkbox" checked={config.shareSkill??false} onChange={e=>setValue({shareSkill:e.target.checked})}/></label></>}
-      <label>按住说话<select value={config.hotkey} onChange={e=>setValue({hotkey:e.target.value as typeof config.hotkey})}>{['F8','F9','F10'].map(key=><option key={key}>{key}</option>)}</select></label>
-      <label>最长录音（秒）<input type="number" min={3} max={60} value={config.maxSeconds} onChange={e=>setValue({maxSeconds:+e.target.value})}/></label>
-      <label>本地 MCP 服务<input type="checkbox" checked={config.mcp} onChange={e=>setValue({mcp:e.target.checked})}/></label>
-      {status?.mcpPort&&<p>127.0.0.1:{status.mcpPort} / mcp</p>}
-      {status?.models.map(m=><div key={m.name} className="flex justify-between"><span>{m.name}</span><p>{m.ready?'已安装':Math.ceil(m.bytes/1048576)+' MB，首次使用时下载'}</p></div>)}
+  )
+  const suggestions =
+    scope === 'workshop'
+      ? [
+          '查看当前参考视频的高光和切点信息',
+          '把 00:00 到 00:08 这段的快切与转场技巧学下来保存为凭证',
+          '结合已有凭证，帮我总结三条可直接执行的剪辑规则写入总纲',
+        ]
+      : ['在这里添加书签', '分割当前片段', '把当前片段后面两秒删掉', '按挂载的风格技能给当前画面加转场和滤镜']
+
+  const settings = status?.settings
+  const magpieProbe = status?.magpie
+  const magpieModels = magpieProbe?.ok ? (magpieProbe.discovered ?? []) : []
+  const activeDiscovered = settings
+    ? magpieModels.find((m) => m.id === settings.model)
+    : undefined
+  const activeRouteProto: ApiProtocol | undefined = settings
+    ? ((settings.model ? settings.routeProtocols?.[magpieRouteKey(settings.model)] : undefined) ??
+        settings.protocol ??
+        'auto')
+    : undefined
+  const effectiveProtoBadge =
+    activeRouteProto && activeRouteProto !== 'auto'
+      ? protocolShortLabels[activeRouteProto]
+      : activeDiscovered?.recommendedProtocol
+        ? protocolShortLabels[activeDiscovered.recommendedProtocol]
+        : undefined
+
+  const quickSwitchModel = async (nextModelId: string) => {
+    if (!settings) return
+    const target = magpieModels.find((m) => m.id === nextModelId)
+    const routeProto = settings.routeProtocols?.[magpieRouteKey(nextModelId)] ?? 'auto'
+    const nextReasoning = target?.supportedReasoningLevels?.length
+      ? settings.reasoningLevel && target.supportedReasoningLevels.includes(settings.reasoningLevel)
+        ? settings.reasoningLevel
+        : target.defaultReasoningLevel
+      : undefined
+    const nextSettings: AssistantSettings = {
+      ...settings,
+      provider: 'magpie',
+      endpoint: settings.endpoint || magpieProbe?.endpoint || 'http://127.0.0.1:3425',
+      model: nextModelId,
+      protocol: routeProto,
+      ...(nextReasoning ? { reasoningLevel: nextReasoning } : { reasoningLevel: undefined }),
+    }
+    try {
+      aiSet({ status: await window.lumia.preferences(nextSettings) })
+    } catch (error) {
+      notify(error)
+    }
+  }
+
+  return (
+    <div className="copilot">
+      {settings && (
+        <div className="ai-model-bar">
+          {settings.provider === 'magpie' && magpieModels.length > 0 ? (
+            <>
+              <span className="ai-chip magpie" title={magpieProbe?.endpoint}>
+                <PlugZap size={12} />
+                Magpie
+              </span>
+              <select
+                aria-label="当前 AI 模型"
+                className="ai-quick-select grow"
+                value={settings.model}
+                onChange={(e) => void quickSwitchModel(e.target.value)}
+              >
+                {!magpieModels.some((m) => m.id === settings.model) && settings.model && (
+                  <option value={settings.model}>{settings.model}</option>
+                )}
+                {magpieModels.map((m) => (
+                  <option key={m.id} value={m.id}>
+                    {m.magpieLabel || m.displayName || m.id}
+                    {m.ownedBy && !(m.magpieLabel || '').includes(m.ownedBy) ? ` (${m.ownedBy})` : ''}
+                  </option>
+                ))}
+              </select>
+              {effectiveProtoBadge && <span className="ai-chip proto">{effectiveProtoBadge}</span>}
+            </>
+          ) : (
+            <>
+              <span className="ai-chip">
+                {providers[settings.provider]}
+                {settings.provider !== 'local' && settings.model ? ` · ${settings.model}` : ''}
+              </span>
+              {effectiveProtoBadge && settings.provider !== 'local' && (
+                <span className="ai-chip proto">{effectiveProtoBadge}</span>
+              )}
+              {settings.provider !== 'magpie' && magpieProbe?.ok && (
+                <button
+                  type="button"
+                  className="ai-chip magpie action"
+                  onClick={() => set({ modal: 'ai' })}
+                  title={`已检测到 Magpie 网关 (${magpieProbe.endpoint})，点击一键接入`}
+                >
+                  <Sparkles size={12} />
+                  检测到 Magpie{magpieProbe.models.length > 0 ? ` (${magpieProbe.models.length})` : ''}
+                </button>
+              )}
+            </>
+          )}
+          {list.length > 0 && (
+            <Tool
+              icon={Trash2}
+              label="清空对话"
+              size={13}
+              onClick={() => clearChat(scope)}
+            />
+          )}
+        </div>
+      )}
+      {scope === 'editor' && (
+        <div className="flex gap-1 shrink-0">
+          {mountedSkill && (
+            <Button
+              className="style-apply-cta grow"
+              disabled={!project.tracks.main.clips.length || !!pending || jobs.some((j) => j.kind === 'chat')}
+              onClick={() =>
+                ask(
+                  `请先读取已挂载的「${mountedSkill.name}」风格总纲与全部凭证配方，再结合当前时间线上的片段与逐字稿，自动为画面编排转场、滤镜调色、花字字幕和合适的内置 CC0 音效，生成一个完整待审核剪辑方案。`,
+                  `一键风格套用 · ${mountedSkill.name}`,
+                  'editor',
+                )
+              }
+              title={project.tracks.main.clips.length ? '调用 AI 按博主风格自动编排完整剪辑提案' : '先拖入视频素材到时间线即可使用'}
+            >
+              <Wand2 size={14} />
+              <span className="truncate">按「{mountedSkill.name}」一键剪辑</span>
+            </Button>
+          )}
+          <Button
+            className="secondary small shrink-0"
+            title="输入主题或口播文案，AI 自动拆镜 + 配音 + 同步字幕一键生成成片"
+            onClick={() => set({ modal: 'script2video', playing: false })}
+          >
+            <Sparkles size={13} />
+            AI 文案成片
+          </Button>
+        </div>
+      )}
+      <div className="ai-scroll">
+        {!list.length && !(scope === 'editor' && pending) && (
+          <div className="ai-welcome">
+            <h3>
+              {scope === 'workshop'
+                ? '自然语言风格学习（与手动打标平行）'
+                : selected.length
+                  ? '编辑选中片段'
+                  : '常用操作'}
+            </h3>
+            {suggestions.map((command, i) => (
+              <Button
+                className="suggestion"
+                key={command}
+                disabled={
+                  scope === 'editor' && i > 0 && i < 3 && !selected.length && !project.tracks.main.clips.length
+                }
+                onClick={() => ask(command, undefined, scope, workshop)}
+              >
+                {command}
+              </Button>
+            ))}
+          </div>
+        )}
+        {list.map((m, i) => (
+          <div key={i} className={'bubble ' + m.role}>
+            {m.text}
+            {m.source && <p>{m.source}</p>}
+          </div>
+        ))}
+        {streamingJob?.partial && (
+          <div className="bubble assistant streaming">
+            {streamingJob.partial}
+            <p>正在生成…</p>
+          </div>
+        )}
+        {scope === 'editor' && pending && (
+          <div className="review">
+            <h3>{pending.summary}</h3>
+            {conflict && <p className="conflict">工程已更新，请拒绝后重新提交</p>}
+            {proposalGroups(pending).map((ops, i) => (
+              <div className="review-op" key={i}>
+                {ops.map((op, n) => {
+                  if (op.type === 'addTrack') return null
+                  if (op.type === 'generateSticker')
+                    return (
+                      <div key={n} className="review-line">
+                        <span className="review-pill fx">AI 贴纸</span>
+                        <span>
+                          {op.provider}
+                          {op.model ? ' · ' + op.model : ''} / {op.prompt} / {timecode(op.at, project.fps)}
+                        </span>
+                      </div>
+                    )
+                  const existing =
+                    op.type === 'replace' || op.type === 'remove'
+                      ? allClips(project.tracks).find(
+                          (c) => c.id === (op.type === 'remove' ? op.id : op.clip.id),
+                        )
+                      : undefined
+                  const item = op.type === 'insert' || op.type === 'replace' ? op.clip : existing
+                  const tags = item && op.type !== 'remove' ? summarizeClipDiff(item, existing) : []
+                  return (
+                    <div key={n} className="review-line">
+                      <span
+                        className={
+                          'review-pill ' +
+                          (op.type === 'remove' ? 'del' : op.type === 'insert' ? 'add' : 'mod')
+                        }
+                      >
+                        {op.type === 'remove' ? '− 删除' : op.type === 'replace' ? '修改' : '+ 新增'}
+                      </span>
+                      <span>
+                        {item
+                          ? timecode(item.start, project.fps) + ' → ' + timecode(item.end, project.fps)
+                          : pending.intent}
+                      </span>
+                      {tags.map((tag, ti) => (
+                        <span key={ti} className="review-tag">
+                          {tag}
+                        </span>
+                      ))}
+                    </div>
+                  )
+                })}
+                {action(i)}
+              </div>
+            ))}
+            {proposalGroups(pending).length > 1 && action(-1)}
+          </div>
+        )}
+        {scope === 'editor' && undoRevision === project.revision && (
+          <Tool label="撤销本次修改" icon={RotateCcw} onClick={revert}>
+            撤销本次修改
+          </Tool>
+        )}
+        <div ref={bottom} />
+      </div>
+      {jobs.map((job) => (
+        <Progress key={job.id} job={job} />
+      ))}
+      <form
+        className="chatbox"
+        onSubmit={(e) => {
+          e.preventDefault()
+          ask(text, undefined, scope, workshop)
+          edit('')
+        }}
+      >
+        {scope === 'editor' && region && (
+          <Button type="button" title="移除圈选" onClick={() => aiSet({ region: undefined })}>
+            <img src={region.thumbnail} height={30} width={50} alt="圈选截图" />
+            {timecode(region.tick, project.fps)} ×
+          </Button>
+        )}
+        <textarea
+          aria-label={scope === 'workshop' ? '风格学习指令' : '剪辑指令'}
+          placeholder={
+            recording
+              ? '正在听…'
+              : scope === 'workshop'
+                ? '用自然语言描述视频哪一段值得学，如：把 12-20 秒的闪白卡点存成凭证…'
+                : '输入剪辑指令（支持多步编排与风格模仿）'
+          }
+          value={text}
+          maxLength={5000}
+          onChange={(e) => edit(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+              e.preventDefault()
+              e.currentTarget.form?.requestSubmit()
+            }
+          }}
+        />
+        <div className="flex items-center gap-1">
+          <Tool icon={Settings2} label="AI 设置" onClick={() => set({ modal: 'ai' })} />
+          {scope === 'editor' && (
+            <Tool
+              icon={Mic}
+              label="按住说话"
+              aria-pressed={recording}
+              onPointerDown={(e) => {
+                e.currentTarget.setPointerCapture(e.pointerId)
+                void record(true)
+              }}
+              onLostPointerCapture={() => record(false)}
+              onKeyDown={(e) => {
+                if (e.key === ' ') void record(true)
+              }}
+              onKeyUp={(e) => {
+                if (e.key === ' ') void record(false)
+              }}
+            >
+              {recording ? '正在听' : (status?.settings.hotkey ?? 'F8')}
+            </Tool>
+          )}
+          <div className="grow" />
+          <Button
+            type="submit"
+            className="primary small"
+            disabled={!text.trim() || (scope === 'editor' && !!pending)}
+            aria-label="发送"
+          >
+            <ArrowUp size={16} />
+          </Button>
+        </div>
+      </form>
     </div>
-    <footer><Button onClick={()=>refresh(true)}>{status?.state==='ready'?'刷新模型状态':'启动本地服务'}</Button>
-      <Button className="primary" onClick={async()=>{try{aiSet({status:await window.lumia.preferences(config)});set({modal:null})}catch(error){notify(error)}}}>保存设置</Button></footer>
-  </Modal>
+  )
 }
-function Resources(){
-  const [provider,change]=useState<Service>('freesound')
-  const [items,show]=useState<OnlineMedia[]>([])
-  const [term,search]=useState('')
-  const [busy,wait]=useState(false)
-  const configured=useAI(s=>s.status?.configured.includes(provider))
-  return <Modal title="在线素材">
-    <div className="flex items-center gap-1">{Object.entries(sources).map(([key,name])=><Button key={key} aria-pressed={provider===key} onClick={()=>{change(key as Service);show([])}}>{name}</Button>)}<Key name={provider}/></div>
-    {configured&&<form className="flex gap-2" onSubmit={e=>{e.preventDefault();wait(true);void window.lumia.online(provider,term).then(show).catch(notify).finally(()=>wait(false))}}>
-      <input aria-label="搜索在线素材" className="grow" placeholder="搜索素材" value={term} onChange={e=>search(e.target.value)}/>
-      <Button className="primary" disabled={busy||!term.trim()}>{busy?<LoaderCircle/>:'搜索'}</Button></form>}
-    <div className="config-list">{items.map(item=><div key={item.id}><h3>{item.title}</h3><p>{item.author} / {item.license}</p><p className="url">{item.url}</p>
-      <Tool label="下载并导入" icon={CloudDownload} onClick={()=>{set({modal:null});void window.lumia.cacheMedia(item.id,state().project.settings.proxy).catch(notify)}}>下载并导入</Tool></div>)}</div>
-  </Modal>
+export function Ghost({ lane, zoom }: { lane: string; zoom: number }) {
+  const pending = useAI((s) => s.pending)
+  if (!pending) return null
+  return changes(pending)
+    .filter((c) => c.clip.trackId === lane)
+    .map(({ clip, label, type }) => (
+      <div
+        key={clip.id}
+        className={'ghost ' + type}
+        style={{ left: (clip.start / 120000) * zoom, width: ((clip.end - clip.start) / 120000) * zoom }}
+      >
+        {label}
+      </div>
+    ))
 }
-export function AssistantDialogs(){
-  const modal=useEditor(s=>s.modal)
-  const status=useAI(s=>s.status)
-  useEffect(()=>{if(modal==='ai'||modal==='online')void refresh()},[modal])
-  if(modal==='ai'&&status)return <Preferences initial={status.settings}/>
-  if(modal==='online')return <Resources/>
+export function GhostLanes({ side, zoom }: { side: 'overlay' | 'audio'; zoom: number }) {
+  const pending = useAI((s) => s.pending)
+  if (!pending) return null
+  const added = pending.operations.flatMap((op) =>
+    op.type === 'addTrack' && (side === 'audio') === (op.track.kind === 'audio') ? [op.track] : [],
+  )
+  if (!added.length) return null
+  return (
+    <>
+      {added.map((lane) => (
+        <div key={lane.id} className={'lane ghost-lane ' + lane.kind} data-ghost-lane={lane.id}>
+          <div className="lane-name">
+            <span className="track-label">+ 新轨</span>
+          </div>
+          <div className="track">
+            <Ghost lane={lane.id} zoom={zoom} />
+          </div>
+        </div>
+      ))}
+    </>
+  )
+}
+function Notes({ record }: { record: Transcript }) {
+  const a = record.analysis
+  if (!a) return null
+  const update = (summary: string, tags: string[]) =>
+    commit('编辑摘要', [{ type: 'transcript', record: { ...record, analysis: { ...a, summary, tags } } }])
+  return (
+    <details open>
+      <summary>摘要和标签</summary>
+      <p>{a.source}</p>
+      <textarea
+        key={a.summary}
+        aria-label="内容摘要"
+        defaultValue={a.summary}
+        onBlur={(e) => {
+          if (e.target.value !== a.summary) update(e.target.value, a.tags)
+        }}
+      />
+      <input
+        key={a.tags.join()}
+        aria-label="标签"
+        defaultValue={a.tags.join('，')}
+        onBlur={(e) => {
+          if (e.target.value !== a.tags.join('，'))
+            update(a.summary, e.target.value.split(/[，,]/).filter(Boolean))
+        }}
+      />
+      {a.chapters.map((c, i) => (
+        <Button key={i} onClick={() => seek(c.at)}>
+          {c.title}
+        </Button>
+      ))}
+    </details>
+  )
+}
+export function TranscriptPanel() {
+  const p = useEditor((s) => s.project)
+  const selected = useEditor((s) => s.selected)
+  const { jobs, assetId, autoTags } = useAI()
+  const [language, change] = useState<'zh' | 'en' | 'auto'>('zh')
+  const [karaokeOn, setKaraokeOn] = useState(false)
+  const [bilingualLang, setBilingualLang] = useState('英语')
+  const [busyAiTool, setBusyAiTool] = useState(false)
+  const sources = p.assets.filter((a) => a.hasAudio)
+  const id = sources.find((a) => a.id === assetId)?.id ?? sources[0]?.id
+  const record = p.transcripts.find((t) => t.assetId === id)
+  const job = jobs.find((j) => j.kind === 'transcribe' || j.kind === 'analyze')
+  const linked = allClips(p.tracks).filter((c) => 'assetId' in c && c.assetId === id)
+  const item = linked.find((c) => selected.includes(c.id)) ?? linked[0]
+  const offset = item ? item.start - item.in : 0
+  const save = (format: 'srt' | 'ass') =>
+    window.lumia
+      .subtitles(format, p, id)
+      .then((ok) => {
+        if (ok) notify('字幕已导出')
+      })
+      .catch(notify)
+  const importLocalSubtitles = async () => {
+    try {
+      const picked = await window.lumia.pickSubtitles()
+      if (!picked) return
+      const entries = parseSubtitleFile(picked.content)
+      const ops = importSubtitlesOps(state().project, entries)
+      if (commit('导入字幕 ' + picked.name, ops)) {
+        notify(`已导入 ${entries.length} 条字幕（${picked.name}）`, 'ok')
+      }
+    } catch (error) {
+      notify(error)
+    }
+  }
+  const splitShorts = () => {
+    try {
+      const ops = splitShortCaptions(state().project, 14)
+      if (commit('拆分为短字幕', ops)) notify('已自动将长字幕拆分为短视频短句', 'ok')
+    } catch (error) {
+      notify(error)
+    }
+  }
+  if (!id)
+    return (
+      <div className="empty">
+        <p>选择带音频的素材，或直接导入本地 SRT/LRC 字幕</p>
+        <div className="flex gap-2">
+          <Button className="secondary" onClick={() => set({ modal: 'import' })}>
+            导入素材
+          </Button>
+          <Button className="secondary" onClick={() => void importLocalSubtitles()}>
+            导入 SRT/LRC
+          </Button>
+        </div>
+      </div>
+    )
+  return (
+    <div className="transcript">
+      <div className="flex flex-wrap gap-1">
+        <Button className="small secondary" onClick={() => void importLocalSubtitles()}>
+          导入 SRT/LRC
+        </Button>
+        <Button className="small secondary" onClick={splitShorts} title="按标点与14字上限拆分长字幕">
+          一键拆短句
+        </Button>
+      </div>
+      <select aria-label="转写素材" value={id} onChange={(e) => aiSet({ assetId: e.target.value })}>
+        {sources.map((a) => (
+          <option key={a.id} value={a.id}>
+            {a.name}
+          </option>
+        ))}
+      </select>
+      <div className="flex gap-2 items-center">
+        <select
+          aria-label="转写语言"
+          value={language}
+          onChange={(e) => change(e.target.value as typeof language)}
+        >
+          <option value="zh">中文</option>
+          <option value="en">英语</option>
+          <option value="auto">自动识别</option>
+        </select>
+        <Button
+          className="small primary"
+          disabled={!!job}
+          onClick={() => enqueue({ type: 'transcribe', assetId: id, language })}
+        >
+          {record ? '重新转写' : '开始转写'}
+        </Button>
+      </div>
+      <label className="flex items-center gap-2">
+        <input
+          type="checkbox"
+          checked={autoTags}
+          onChange={(e) => aiSet({ autoTags: e.target.checked })}
+        />
+        自动生成摘要和标签
+      </label>
+      {job && <Progress job={job} />}
+      {record && (
+        <>
+          <div className="flex flex-wrap gap-1">
+            <label className="flex items-center gap-1 text-xs w-full">
+              <input
+                type="checkbox"
+                checked={karaokeOn}
+                onChange={(e) => setKaraokeOn(e.target.checked)}
+              />
+              生成卡拉 OK 逐字高亮字幕
+            </label>
+            <Button
+              className="secondary"
+              onClick={() => {
+                try {
+                  commit('生成字幕', captions(p, record, selected, { karaoke: karaokeOn }))
+                } catch (e) {
+                  notify(e)
+                }
+              }}
+            >
+              生成字幕
+            </Button>
+            <Button
+              className="secondary"
+              title="自动检测超过 0.65 秒的静音/气口停顿并生成剪辑提案"
+              onClick={() => {
+                try {
+                  propose(removeSilenceGaps(p, record, selected))
+                } catch (e) {
+                  notify(e)
+                }
+              }}
+            >
+              一键去气口
+            </Button>
+            <Button
+              className="secondary"
+              disabled={busyAiTool}
+              title="识别口播中重复重录的废句与口头禅，生成待审核粗剪提案"
+              onClick={async () => {
+                setBusyAiTool(true)
+                try {
+                  const res = await window.lumia.smartRoughCut(record)
+                  if (!res.removeIndices.length) {
+                    notify(res.summary || '未发现明显口误或废话', 'ok')
+                    return
+                  }
+                  propose(buildRoughCutProposal(p, record, res.removeIndices, selected, res.summary))
+                } catch (e) {
+                  notify(e)
+                } finally {
+                  setBusyAiTool(false)
+                }
+              }}
+            >
+              {busyAiTool ? '分析中…' : 'AI 删口误粗剪'}
+            </Button>
+            <Button onClick={() => save('srt')}>SRT</Button>
+            <Button onClick={() => save('ass')}>ASS</Button>
+            <Button disabled={!!job} onClick={() => analyze(record)}>
+              提取摘要
+            </Button>
+          </div>
+          <div className="flex items-center gap-1">
+            <select
+              aria-label="双语翻译目标语言"
+              value={bilingualLang}
+              onChange={(e) => setBilingualLang(e.target.value)}
+            >
+              {['英语', '日语', '韩语', '简体中文', '繁体中文', '西班牙语', '法语'].map((lang) => (
+                <option key={lang} value={lang}>
+                  译为{lang}
+                </option>
+              ))}
+            </select>
+            <Button
+              className="secondary small grow"
+              disabled={busyAiTool}
+              onClick={async () => {
+                setBusyAiTool(true)
+                try {
+                  const rawLines = record.segments.map((s) => s.text)
+                  const translated = await window.lumia.translateSubtitles(rawLines, bilingualLang)
+                  const entries = record.segments.map((s, idx) => ({
+                    start: s.start + offset,
+                    end: s.end + offset,
+                    text: translated[idx] || s.text,
+                  }))
+                  const ops = importSubtitlesOps(state().project, entries, {
+                    y: 0.43,
+                    fontSize: 40,
+                    hexColor: '#FDE68A',
+                    strokeWidth: 2,
+                    strokeColor: '#000000',
+                  })
+                  if (commit(`AI 双语字幕 (${bilingualLang})`, ops)) {
+                    notify(`已生成 ${entries.length} 条${bilingualLang}副字幕`, 'ok')
+                  }
+                } catch (e) {
+                  notify(e)
+                } finally {
+                  setBusyAiTool(false)
+                }
+              }}
+            >
+              AI 双语字幕
+            </Button>
+          </div>
+          <p>{record.source}</p>
+          <Notes key={id} record={record} />
+          {record.segments.map((s, i) => (
+            <div className="utterance" key={id + '-' + i + '-' + s.text}>
+              <button className="time" onClick={() => seek(s.start + offset)}>
+                {timecode(s.start, p.fps)}
+              </button>
+              <textarea
+                aria-label={'第' + (i + 1) + '段'}
+                defaultValue={s.text}
+                maxLength={500}
+                onBlur={(e) => {
+                  const text = e.target.value.trim()
+                  if (!text) {
+                    e.target.value = s.text
+                    return
+                  }
+                  if (text === s.text) return
+                  const segments = record.segments.map((segment, index) =>
+                    index === i ? { ...segment, text, words: [] } : segment,
+                  )
+                  const edits = allClips(p.tracks).flatMap((c) =>
+                    c.kind === 'text' && c.caption?.assetId === id && c.caption.segment === i && c.text === s.text
+                      ? [replace({ ...c, text })]
+                      : [],
+                  )
+                  commit('修订逐字稿', [{ type: 'transcript', record: { ...record, segments } }, ...edits])
+                }}
+              />
+              {s.words.length > 0 && (
+                <details>
+                  <summary>字级时间</summary>
+                  {s.words.map((word, n) => (
+                    <button key={n} title={timecode(word.start, p.fps)} onClick={() => seek(word.start + offset)}>
+                      {word.text}
+                    </button>
+                  ))}
+                </details>
+              )}
+              {item && s.start >= item.in && s.end <= item.out && (
+                <Button
+                  onClick={() => {
+                    try {
+                      const at = snapFrame(s.start + offset, p.fps)
+                      if (at <= item.start || at >= item.end) throw Error('该段已位于片段边界')
+                      const start = { ...item, end: at, out: item.in + at - item.start }
+                      const end = { ...item, id: crypto.randomUUID(), start: at, in: start.out }
+                      propose(assistantPatch(p, '分割片段', [replace(start), { type: 'insert', clip: end }]))
+                    } catch (error) {
+                      notify(error)
+                    }
+                  }}
+                >
+                  在此分割
+                </Button>
+              )}
+            </div>
+          ))}
+        </>
+      )}
+    </div>
+  )
+}
+
+const providers: Record<AssistantSettings['provider'], string> = {
+  local: '本地 Qwen (离线)',
+  magpie: 'Magpie 聚合网关 (原生推荐)',
+  ollama: 'Ollama (本地)',
+  openai: 'OpenAI 兼容',
+  gemini: 'Google Gemini (v1beta)',
+  anthropic: 'Anthropic Claude (Messages)',
+}
+const protocolLabels: Record<ApiProtocol, string> = {
+  auto: '自动匹配协议 (推荐)',
+  responses: 'OpenAI Responses (/v1/responses)',
+  'chat-completions': 'OpenAI Chat Completions (/v1/chat/completions)',
+  messages: 'Anthropic Messages (/v1/messages)',
+  'gemini-v1beta': 'Google Gemini v1beta (:generateContent)',
+}
+const protocolShortLabels: Record<Exclude<ApiProtocol, 'auto'>, string> = {
+  responses: 'Responses',
+  'chat-completions': 'Chat',
+  messages: 'Messages',
+  'gemini-v1beta': 'Gemini v1beta',
+}
+function magpieRouteKey(modelId: string): string {
+  return JSON.stringify(['magpie-route', modelId])
+}
+function formatTokenPrice(raw?: string): string | undefined {
+  if (!raw) return undefined
+  const num = Number(raw)
+  if (!Number.isFinite(num)) return raw
+  if (num === 0) return '0'
+  // Per-token price (e.g. "0.000003") -> show per-1M tokens for readability
+  if (num > 0 && num < 0.01) {
+    const perM = num * 1_000_000
+    return `${perM >= 10 ? perM.toFixed(1) : perM.toFixed(2)}/1M`
+  }
+  return raw
+}
+const imageProtocolLabels: Record<ImageApiProtocol, string> = {
+  auto: '自动（Magpie 优先 /v1/images/generations，Gemini 自动兼容 v1beta）',
+  'images-generations': 'OpenAI / Magpie Images (/v1/images/generations)',
+  'gemini-v1beta': 'Google Gemini v1beta (:generateContent)',
+}
+const sources = { freesound: 'Freesound 音效', pixabay: 'Pixabay 图片', pexels: 'Pexels 视频' }
+type Service = keyof typeof sources
+
+function KeyEditor({ name }: { name: ServiceName }) {
+  const configured = useAI((s) => s.status?.configured.includes(name))
+  const [raw, setRaw] = useState('')
+  const [busy, setBusy] = useState(false)
+  const saveKey = async () => {
+    setBusy(true)
+    try {
+      const next = await window.lumia.setServiceKey(name, raw)
+      aiSet({ status: next })
+      setRaw('')
+      notify(raw.trim() ? '密钥已保存' : '已清除密钥', 'ok')
+    } catch (error) {
+      notify(error)
+    } finally {
+      setBusy(false)
+    }
+  }
+  return (
+    <div className="flex items-center gap-1">
+      <input
+        type="password"
+        aria-label={name + ' API 密钥'}
+        placeholder={configured ? '已加密保存（输入新密钥可覆盖）' : '直接粘贴 API Key'}
+        value={raw}
+        onChange={(e) => setRaw(e.target.value)}
+        className="grow"
+      />
+      <Button className="secondary small" disabled={busy || !raw.trim()} onClick={() => void saveKey()}>
+        保存密钥
+      </Button>
+      {configured && (
+        <Button
+          className="small"
+          disabled={busy}
+          onClick={async () => {
+            setBusy(true)
+            try {
+              aiSet({ status: await window.lumia.setServiceKey(name, '') })
+              notify('已清除密钥', 'ok')
+            } catch (error) {
+              notify(error)
+            } finally {
+              setBusy(false)
+            }
+          }}
+        >
+          清除
+        </Button>
+      )}
+      <Button
+        className="small"
+        title="从单行文本文件导入"
+        onClick={async () => {
+          try {
+            await window.lumia.serviceKey(name)
+            await refresh()
+          } catch (error) {
+            notify(error)
+          }
+        }}
+      >
+        文件
+      </Button>
+    </div>
+  )
+}
+
+function Preferences({ initial }: { initial: AssistantSettings }) {
+  const [config, change] = useState<AssistantSettings>(initial)
+  const status = useAI((s) => s.status)
+  const [probe, setProbe] = useState<ProviderProbe | undefined>(
+    initial.provider === 'magpie' ? status?.magpie : undefined,
+  )
+  const [imageProbe, setImageProbe] = useState<ProviderProbe | undefined>(
+    (initial.imageProvider ?? 'gemini') === 'magpie' ? status?.magpie : undefined,
+  )
+  const [probing, setProbing] = useState(false)
+  const [probingImage, setProbingImage] = useState(false)
+  const [modelQuery, setModelQuery] = useState('')
+  const [aiTab, setAiTab] = useState<'all' | 'chat' | 'image' | 'local'>('all')
+  const tabIds = ['all', 'chat', 'image', 'local'] as const
+  const tabLabels: Record<(typeof tabIds)[number], string> = {
+    all: '全部概览',
+    chat: '对话与 Magpie',
+    image: '生图特效',
+    local: '网络与本地 MCP',
+  }
+  const setValue = (v: Partial<AssistantSettings>) => change((prev) => ({ ...prev, ...v }))
+  const { provider } = config
+  const imageProvider = config.imageProvider ?? 'gemini'
+
+  // Sync live background-detected Magpie status when modal opens or refreshes
+  useEffect(() => {
+    if (provider === 'magpie' && !probe && !config.endpoint.trim() && status?.magpie) {
+      setProbe(status.magpie)
+    }
+    if (
+      imageProvider === 'magpie' &&
+      !imageProbe &&
+      !config.imageEndpoint?.trim() &&
+      !(provider === 'magpie' && (probe || config.endpoint.trim())) &&
+      status?.magpie
+    ) {
+      setImageProbe(status.magpie)
+    }
+  }, [provider, probe, config.endpoint, config.imageEndpoint, imageProvider, imageProbe, status?.magpie])
+
+  const discoveredList: DiscoveredModel[] = useMemo(() => {
+    if (probe?.discovered?.length) return probe.discovered
+    if (provider === 'magpie' && status?.magpie?.discovered?.length) return status.magpie.discovered
+    return []
+  }, [probe?.discovered, provider, status?.magpie?.discovered])
+
+  const isMagpieCatalog = Boolean(
+    probe?.isMagpie || (provider === 'magpie' && status?.magpie?.isMagpie),
+  )
+
+  const filteredModels = useMemo(() => {
+    const q = modelQuery.trim().toLowerCase()
+    if (!q) return discoveredList
+    return discoveredList.filter(
+      (m) =>
+        m.id.toLowerCase().includes(q) ||
+        (m.magpieLabel ?? '').toLowerCase().includes(q) ||
+        (m.displayName ?? '').toLowerCase().includes(q) ||
+        (m.ownedBy ?? '').toLowerCase().includes(q),
+    )
+  }, [discoveredList, modelQuery])
+
+  const selectedDiscovered = useMemo(
+    () => discoveredList.find((m) => m.id === config.model),
+    [discoveredList, config.model],
+  )
+
+  const currentProtocol: ApiProtocol =
+    (config.model ? config.routeProtocols?.[magpieRouteKey(config.model)] : undefined) ??
+    config.protocol ??
+    'auto'
+
+  const selectDiscoveredModel = (m: DiscoveredModel) => {
+    const savedRouteProto = config.routeProtocols?.[magpieRouteKey(m.id)] ?? 'auto'
+    const nextReasoning = m.supportedReasoningLevels?.length
+      ? config.reasoningLevel && m.supportedReasoningLevels.includes(config.reasoningLevel)
+        ? config.reasoningLevel
+        : m.defaultReasoningLevel
+      : undefined
+    setValue({
+      model: m.id,
+      protocol: savedRouteProto,
+      reasoningLevel: nextReasoning || undefined,
+    })
+  }
+
+  const updateProtocol = (nextProto: ApiProtocol) => {
+    const trimmedModel = config.model.trim()
+    if (trimmedModel && (provider === 'magpie' || isMagpieCatalog)) {
+      setValue({
+        protocol: nextProto,
+        routeProtocols: {
+          ...(config.routeProtocols ?? {}),
+          [magpieRouteKey(trimmedModel)]: nextProto,
+        },
+      })
+    } else {
+      setValue({ protocol: nextProto })
+    }
+  }
+
+  const adoptDetectedMagpie = () => {
+    const detected = status?.magpie
+    if (!detected) return
+    const first = detected.discovered?.[0]
+    const firstId = first?.id ?? detected.models[0] ?? ''
+    const firstImage = detected.imageModels?.[0]
+    const savedRouteProto = firstId ? (config.routeProtocols?.[magpieRouteKey(firstId)] ?? 'auto') : 'auto'
+    setProbe(detected)
+    setImageProbe(detected)
+    setModelQuery('')
+    setValue({
+      provider: 'magpie',
+      endpoint: detected.endpoint || 'http://127.0.0.1:3425',
+      model: firstId,
+      protocol: savedRouteProto,
+      reasoningLevel: first?.defaultReasoningLevel || undefined,
+      ...(firstImage && !config.imageModel
+        ? { imageProvider: 'magpie' as const, imageProtocol: 'auto' as const, imageModel: firstImage.id }
+        : {}),
+    })
+  }
+
+  const doProbe = async () => {
+    if (provider === 'local') return
+    setProbing(true)
+    try {
+      const res = await window.lumia.probeProvider(provider, config.endpoint || undefined)
+      setProbe(res)
+      if (provider === imageProvider && !config.imageEndpoint?.trim()) setImageProbe(res)
+      if (res.ok) {
+        const patchSettings: Partial<AssistantSettings> = {}
+        if (res.endpoint && !config.endpoint) patchSettings.endpoint = res.endpoint
+        if (res.models.length && !config.model) {
+          const first = res.discovered?.[0]
+          patchSettings.model = first?.id ?? res.models[0]
+          if (first?.defaultReasoningLevel) patchSettings.reasoningLevel = first.defaultReasoningLevel
+        }
+        if (res.imageModels?.length && !config.imageModel && provider === imageProvider) {
+          patchSettings.imageModel = res.imageModels[0].id
+        }
+        if (Object.keys(patchSettings).length) setValue(patchSettings)
+      } else if (res.message) {
+        notify(res.message)
+      }
+    } catch (error) {
+      notify(error)
+    } finally {
+      setProbing(false)
+    }
+  }
+
+  const doProbeImage = async () => {
+    setProbingImage(true)
+    try {
+      const endpoint =
+        config.imageEndpoint?.trim() ||
+        (provider === imageProvider ? config.endpoint?.trim() : '') ||
+        undefined
+      const res = await window.lumia.probeProvider(imageProvider, endpoint)
+      setImageProbe(res)
+      if (res.ok) {
+        const firstImg = res.imageModels?.[0]
+        if (firstImg && !config.imageModel) setValue({ imageModel: firstImg.id })
+        else if (!res.imageModels?.length && res.ok) {
+          notify(
+            res.magpieEmpty
+              ? '已连接 Magpie，但尚未配置画图模型'
+              : '已连通网关，但未发现标记为画图 (kind=image) 的模型，可直接手动输入模型路由 ID',
+          )
+        }
+      } else if (res.message) {
+        notify(res.message)
+      }
+    } catch (error) {
+      notify(error)
+    } finally {
+      setProbingImage(false)
+    }
+  }
+
+  const discoveredImageModels: DiscoveredModel[] = useMemo(() => {
+    if (imageProbe?.imageModels?.length) return imageProbe.imageModels
+    if (imageProvider === provider && !config.imageEndpoint?.trim() && probe?.imageModels?.length) {
+      return probe.imageModels
+    }
+    if (
+      imageProvider === 'magpie' &&
+      !config.imageEndpoint?.trim() &&
+      !(provider === 'magpie' && probe) &&
+      status?.magpie?.imageModels?.length
+    ) {
+      return status.magpie.imageModels
+    }
+    return []
+  }, [
+    imageProbe?.imageModels,
+    imageProvider,
+    provider,
+    config.imageEndpoint,
+    probe,
+    status?.magpie?.imageModels,
+  ])
+
+  const imageModelSuggestions = useMemo(() => {
+    const base = [
+      'gemini-nano-banana-3',
+      'gemini-2.5-flash-image',
+      'gpt-image-2',
+      'gpt-image-1.5',
+      'gpt-image-1',
+    ]
+    const extras = [
+      ...discoveredImageModels.map((m) => m.id),
+      ...(probe?.discovered ?? status?.magpie?.discovered ?? []).map((m) => m.id),
+    ]
+    return Array.from(new Set([...base, ...extras]))
+  }, [discoveredImageModels, probe?.discovered, status?.magpie?.discovered])
+
+  const showChat = aiTab === 'all' || aiTab === 'chat'
+  const showImage = aiTab === 'all' || aiTab === 'image'
+  const showLocal = aiTab === 'all' || aiTab === 'local'
+
+  return (
+    <Modal title="AI、Magpie 网关与生图设置" className="modal-ai">
+      <div
+        className="ai-tabs"
+        role="tablist"
+        aria-label="AI 设置分类"
+        onKeyDown={(e) => {
+          const i = tabIds.indexOf(aiTab)
+          let next: number | undefined
+          if (e.key === 'ArrowRight') next = (i + 1) % tabIds.length
+          else if (e.key === 'ArrowLeft') next = (i - 1 + tabIds.length) % tabIds.length
+          else if (e.key === 'Home') next = 0
+          else if (e.key === 'End') next = tabIds.length - 1
+          if (next !== undefined) {
+            e.preventDefault()
+            setAiTab(tabIds[next])
+            const buttons = e.currentTarget.querySelectorAll<HTMLButtonElement>('[role="tab"]')
+            buttons[next]?.focus()
+          }
+        }}
+      >
+        {tabIds.map((id) => (
+          <button
+            key={id}
+            type="button"
+            role="tab"
+            aria-selected={aiTab === id}
+            tabIndex={aiTab === id ? 0 : -1}
+            className="ai-tab"
+            onClick={() => setAiTab(id)}
+          >
+            {tabLabels[id]}
+          </button>
+        ))}
+      </div>
+      <div className={'config-list ai-config-grid' + (aiTab === 'all' ? ' two-col' : ' single-col')}>
+        {showChat && (
+          <div className="ai-config-col" role="tabpanel" aria-label="对话与 Magpie 设置">
+            <h3>对话引擎与网关</h3>
+            {provider !== 'magpie' && status?.magpie?.ok && (
+              <div className="magpie-banner">
+                <div className="grow">
+                  <strong>已检测到 Magpie 网关</strong>
+                  <p>
+                    {status.magpie.endpoint} ·{' '}
+                    {status.magpie.magpieEmpty
+                      ? '已连通但模型目录为空'
+                      : `发现 ${status.magpie.models.length} 个对话模型` +
+                        (status.magpie.imageModels?.length
+                          ? `、${status.magpie.imageModels.length} 个画图模型`
+                          : '') +
+                        '（支持多协议与画图路由）'}
+                  </p>
+                </div>
+                <Button className="primary small" onClick={adoptDetectedMagpie}>
+                  <PlugZap size={14} />
+                  一键接入 Magpie
+                </Button>
+              </div>
+            )}
+            <label>
+              对话引擎
+              <select
+                value={provider}
+                onChange={(e) => {
+                  const next = e.target.value as typeof provider
+                  const cachedMagpie = next === 'magpie' ? status?.magpie : undefined
+                  setProbe(cachedMagpie)
+                  setModelQuery('')
+                  const firstMagpie = cachedMagpie?.discovered?.[0]
+                  setValue({
+                    provider: next,
+                    model: firstMagpie?.id ?? cachedMagpie?.models[0] ?? '',
+                endpoint:
+                  next === 'magpie'
+                    ? cachedMagpie?.endpoint || 'http://127.0.0.1:3425'
+                    : '',
+                protocol: 'auto',
+                reasoningLevel: firstMagpie?.defaultReasoningLevel || undefined,
+              })
+            }}
+          >
+            {Object.entries(providers).map(([id, name]) => (
+              <option key={id} value={id}>
+                {name}
+              </option>
+            ))}
+          </select>
+        </label>
+        {provider !== 'local' && (
+          <>
+            <label>
+              接口地址
+              <input
+                placeholder={
+                  provider === 'magpie'
+                    ? '支持本机/局域网 IP/HTTPS，如 http://192.168.1.10:3425 或 https://...'
+                    : provider === 'ollama'
+                      ? 'http://127.0.0.1:11434 或局域网/远程地址'
+                      : provider === 'gemini'
+                        ? 'https://generativelanguage.googleapis.com 或自建网关'
+                        : provider === 'anthropic'
+                          ? 'https://api.anthropic.com 或自建网关'
+                          : 'https://api.openai.com/v1 或自定义 HTTP/HTTPS 网关'
+                }
+                value={config.endpoint}
+                onChange={(e) => setValue({ endpoint: e.target.value })}
+              />
+            </label>
+            <div className="flex items-center gap-2">
+              <label className="grow">
+                模型路由 ID
+                <input
+                  list="lumia-probe-models"
+                  placeholder="选择下方发现的模型或手动输入完整路由 ID"
+                  value={config.model}
+                  onChange={(e) => {
+                    const nextModel = e.target.value
+                    const routeProto = nextModel
+                      ? config.routeProtocols?.[magpieRouteKey(nextModel)]
+                      : undefined
+                    setValue({
+                      model: nextModel,
+                      ...(routeProto ? { protocol: routeProto } : {}),
+                    })
+                  }}
+                />
+              </label>
+              <datalist id="lumia-probe-models">
+                {(probe?.models ?? []).map((m) => (
+                  <option key={m} value={m} />
+                ))}
+              </datalist>
+              <Button className="secondary small" disabled={probing} onClick={() => void doProbe()}>
+                <PlugZap size={14} />
+                {probing ? '探测中' : '探测/拉模型'}
+              </Button>
+            </div>
+            {probe && (
+              <p className={probe.ok ? 'probe-status ok' : 'probe-status err'}>
+                {probe.ok
+                  ? probe.magpieEmpty
+                    ? `已连接 Magpie（${probe.endpoint}），当前模型目录为空（已通过 /api/hello 校验）`
+                    : `已连接 ${probe.isMagpie ? 'Magpie 原生网关' : (probe.name ?? provider)}（${probe.endpoint}），发现 ${probe.models.length} 个对话模型` +
+                      (probe.imageModels?.length ? ` + ${probe.imageModels.length} 个画图模型` : '') +
+                      (probe.isMagpie ? ' · 已启用多渠道独立路由与 Session Affinity' : '')
+                  : probe.message || '连接失败'}
+              </p>
+            )}
+            {probe?.magpieEmpty && (
+              <div className="magpie-empty">
+                <p>
+                  本机 Magpie 已运行但尚未配置上游模型（<code>GET /v1/models</code> 返回空列表）。请先在 Magpie
+                  中添加渠道或订阅后，点击右侧「探测/拉模型」刷新。
+                </p>
+              </div>
+            )}
+            {discoveredList.length > 0 && (
+              <div className="model-catalog-wrap">
+                <div className="model-catalog-head">
+                  <span>
+                    {isMagpieCatalog ? 'Magpie 本地发现模型（按完整路由 ID 区分渠道）' : '已发现模型列表'}
+                  </span>
+                  <span className="muted-count">
+                    {filteredModels.length}/{discoveredList.length}
+                  </span>
+                </div>
+                {discoveredList.length > 5 && (
+                  <div className="model-search">
+                    <Search size={13} />
+                    <input
+                      aria-label="筛选发现的模型"
+                      placeholder="按名称、渠道 (owned_by) 或模型 ID 筛选…"
+                      value={modelQuery}
+                      onChange={(e) => setModelQuery(e.target.value)}
+                    />
+                  </div>
+                )}
+                <div className="model-catalog" role="listbox" aria-label="发现的模型">
+                  {filteredModels.map((m) => {
+                    const active = config.model === m.id
+                    const routeProto = config.routeProtocols?.[magpieRouteKey(m.id)]
+                    const protoToShow =
+                      routeProto && routeProto !== 'auto' ? routeProto : m.recommendedProtocol
+                    const inPrice = formatTokenPrice(m.pricing?.prompt)
+                    const outPrice = formatTokenPrice(m.pricing?.completion)
+                    return (
+                      <button
+                        type="button"
+                        key={m.id}
+                        role="option"
+                        aria-selected={active}
+                        className={'model-item' + (active ? ' selected' : '')}
+                        onClick={() => selectDiscoveredModel(m)}
+                      >
+                        <div className="model-item-top">
+                          <span className="model-title">
+                            {m.magpieLabel || m.displayName || m.id}
+                          </span>
+                          <span className="model-badges">
+                            {m.ownedBy && <span className="model-tag channel">{m.ownedBy}</span>}
+                            {protoToShow && (
+                              <span className="model-tag proto">
+                                {isMagpieCatalog ? '原生 ' : ''}
+                                {protocolShortLabels[protoToShow]}
+                              </span>
+                            )}
+                          </span>
+                        </div>
+                        <div className="model-item-sub">
+                          <code className="model-id" title="完整透传路由 ID，不同渠道同名模型不会合并">
+                            {m.id}
+                          </code>
+                          {(inPrice || outPrice) && (
+                            <span className="model-meta">
+                              {inPrice ? `in ${inPrice}` : ''}
+                              {inPrice && outPrice ? ' · ' : ''}
+                              {outPrice ? `out ${outPrice}` : ''}
+                            </span>
+                          )}
+                          {m.supportedReasoningLevels?.length ? (
+                            <span className="model-meta">
+                              推理: {m.supportedReasoningLevels.join('/')}
+                            </span>
+                          ) : null}
+                        </div>
+                      </button>
+                    )
+                  })}
+                  {filteredModels.length === 0 && <p className="model-empty">无匹配模型</p>}
+                </div>
+              </div>
+            )}
+            <label>
+              {isMagpieCatalog && config.model ? '当前路由协议格式' : '接口协议格式'}
+              <select
+                value={currentProtocol}
+                onChange={(e) => updateProtocol(e.target.value as ApiProtocol)}
+              >
+                {Object.entries(protocolLabels).map(([id, name]) => (
+                  <option key={id} value={id}>
+                    {name}
+                  </option>
+                ))}
+              </select>
+            </label>
+            {currentProtocol === 'auto' && selectedDiscovered?.recommendedProtocol && (
+              <p className="route-hint">
+                自动路由至 {protocolLabels[selectedDiscovered.recommendedProtocol]}
+                {isMagpieCatalog ? '（按当前路由 ID 独立保存协议偏好）' : ''}
+              </p>
+            )}
+            {selectedDiscovered?.supportedReasoningLevels?.length ? (
+              <label>
+                推理强度 (Reasoning)
+                <select
+                  value={config.reasoningLevel ?? ''}
+                  onChange={(e) => setValue({ reasoningLevel: e.target.value || undefined })}
+                >
+                  <option value="">
+                    默认
+                    {selectedDiscovered.defaultReasoningLevel
+                      ? ` (${selectedDiscovered.defaultReasoningLevel})`
+                      : ''}
+                  </option>
+                  {selectedDiscovered.supportedReasoningLevels.map((lvl) => (
+                    <option key={lvl} value={lvl}>
+                      {lvl}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            ) : null}
+            {provider !== 'ollama' && (
+              <>
+                <p>
+                  {provider === 'magpie'
+                    ? 'Magpie 本地网关默认可免密或使用 Magpie API Key（保存后以 Bearer / x-api-key 发送）：'
+                    : `API 密钥（Windows safeStorage 加密保存，不落明文）：`}
+                </p>
+                <KeyEditor name={provider} />
+              </>
+            )}
+            {provider !== 'ollama' && provider !== 'magpie' && (
+              <>
+                <label>
+                  允许发送逐字稿
+                  <input
+                    type="checkbox"
+                    checked={config.shareTranscript}
+                    onChange={(e) => setValue({ shareTranscript: e.target.checked })}
+                  />
+                </label>
+                <label>
+                  允许发送技能总纲和命中凭证文字
+                  <input
+                    type="checkbox"
+                    checked={config.shareSkill ?? true}
+                    onChange={(e) => setValue({ shareSkill: e.target.checked })}
+                  />
+                </label>
+              </>
+            )}
+          </>
+        )}
+          </div>
+        )}
+
+        {(showImage || showLocal) && (
+          <div className="ai-config-col" role="tabpanel" aria-label="生图与本地服务设置">
+            {showImage && (
+              <>
+                <h3>生图特效 API（透明背景 PNG · 支持 Magpie 画图模型）</h3>
+        <label>
+          默认绘图接口
+          <select
+            value={imageProvider}
+            onChange={(e) => {
+              const next = e.target.value as NonNullable<AssistantSettings['imageProvider']>
+              if (next === provider && !config.imageEndpoint?.trim() && probe) {
+                setImageProbe(probe)
+              } else if (next === 'magpie' && !config.imageEndpoint?.trim() && !(provider === 'magpie' && config.endpoint.trim())) {
+                setImageProbe(status?.magpie)
+              } else {
+                setImageProbe(undefined)
+              }
+              setValue({ imageProvider: next })
+            }}
+          >
+            <option value="gemini">Google Gemini (Nano Banana / v1beta)</option>
+            <option value="openai">OpenAI 兼容 (GPT Image 1/1.5/2)</option>
+            <option value="magpie">Magpie 聚合网关（自动探测 kind=image 模型）</option>
+          </select>
+        </label>
+        <label>
+          生图协议格式
+          <select
+            value={config.imageProtocol ?? 'auto'}
+            onChange={(e) => setValue({ imageProtocol: e.target.value as ImageApiProtocol })}
+          >
+            {Object.entries(imageProtocolLabels).map(([id, name]) => (
+              <option key={id} value={id}>
+                {name}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label>
+          自定义生图网关地址（可选，支持本机/局域网 IP/HTTPS）
+          <input
+            placeholder="留空则沿用上方接口地址（如 http://192.168.1.10:3425 或 https://...）"
+            value={config.imageEndpoint ?? ''}
+            onChange={(e) => setValue({ imageEndpoint: e.target.value })}
+          />
+        </label>
+        <div className="flex items-center gap-2">
+          <label className="grow">
+            生图模型名
+            <input
+              list="lumia-image-pref-models"
+              placeholder="选择下方发现的画图模型，或填如 gemini-nano-banana-3 / gpt-image-2"
+              value={config.imageModel ?? ''}
+              onChange={(e) => setValue({ imageModel: e.target.value })}
+            />
+            <datalist id="lumia-image-pref-models">
+              {imageModelSuggestions.map((m) => (
+                <option key={m} value={m} />
+              ))}
+            </datalist>
+          </label>
+          <Button className="secondary small" disabled={probingImage} onClick={() => void doProbeImage()}>
+            <PlugZap size={14} />
+            {probingImage ? '探测中' : '探测生图模型'}
+          </Button>
+        </div>
+        {imageProbe && (
+          <p className={imageProbe.ok ? 'probe-status ok' : 'probe-status err'}>
+            {imageProbe.ok
+              ? `生图网关 ${imageProbe.endpoint}：发现 ${imageProbe.imageModels?.length ?? 0} 个画图模型`
+              : imageProbe.message || '生图网关探测失败'}
+          </p>
+        )}
+        {discoveredImageModels.length > 0 && (
+          <div className="model-catalog-wrap">
+            <div className="model-catalog-head">
+              <span>已发现画图模型（/v1/models?kind=image）</span>
+              <span className="muted-count">{discoveredImageModels.length}</span>
+            </div>
+            <div className="model-catalog" role="listbox" aria-label="发现的生图模型">
+              {discoveredImageModels.map((m) => {
+                const active = (config.imageModel ?? '') === m.id
+                const inPrice = formatTokenPrice(m.pricing?.prompt)
+                const outPrice = formatTokenPrice(m.pricing?.completion)
+                return (
+                  <button
+                    type="button"
+                    key={m.id}
+                    role="option"
+                    aria-selected={active}
+                    className={'model-item' + (active ? ' selected' : '')}
+                    onClick={() => setValue({ imageModel: m.id })}
+                  >
+                    <div className="model-item-top">
+                      <span className="model-title">
+                        {m.magpieLabel || m.displayName || m.id}
+                      </span>
+                      <span className="model-badges">
+                        {m.ownedBy && <span className="model-tag channel">{m.ownedBy}</span>}
+                        <span className="model-tag proto">画图</span>
+                      </span>
+                    </div>
+                    <div className="model-item-sub">
+                      <code className="model-id">{m.id}</code>
+                      {(inPrice || outPrice) && (
+                        <span className="model-meta">
+                          {inPrice ? `in ${inPrice}` : ''}
+                          {inPrice && outPrice ? ' · ' : ''}
+                          {outPrice ? `out ${outPrice}` : ''}
+                        </span>
+                      )}
+                    </div>
+                  </button>
+                )
+              })}
+            </div>
+          </div>
+        )}
+        {imageProvider === 'magpie' && provider !== 'magpie' && (
+          <>
+            <p>Magpie 网关密钥（若远程或带鉴权网关需要 API Key，可在此保存）：</p>
+            <KeyEditor name="magpie" />
+          </>
+        )}
+        <label>
+          默认生成透明背景（不支持时自动 BiRefNet 抠底）
+          <input
+            type="checkbox"
+            checked={config.imageTransparent ?? true}
+            onChange={(e) => setValue({ imageTransparent: e.target.checked })}
+          />
+        </label>
+              </>
+            )}
+
+            {showLocal && (
+              <>
+                <h3>国内网络与本地模型加速</h3>
+        <div className="flex items-center gap-2">
+          <label className="grow">
+            HuggingFace 镜像
+            <input
+              placeholder="如 https://hf-mirror.com"
+              value={config.hfMirror ?? ''}
+              onChange={(e) => setValue({ hfMirror: e.target.value })}
+            />
+          </label>
+          <Button
+            className="small"
+            onClick={() => setValue({ hfMirror: 'https://hf-mirror.com' })}
+          >
+            填国内镜像
+          </Button>
+        </div>
+        <label>
+          HTTP/SOCKS 代理（用于 yt-dlp 与模型下载）
+          <input
+            placeholder="如 http://127.0.0.1:7890"
+            value={config.proxyUrl ?? ''}
+            onChange={(e) => setValue({ proxyUrl: e.target.value })}
+          />
+        </label>
+
+        <h3>语音与 MCP</h3>
+        <label>
+          按住说话
+          <select
+            value={config.hotkey}
+            onChange={(e) => setValue({ hotkey: e.target.value as typeof config.hotkey })}
+          >
+            {['F8', 'F9', 'F10'].map((key) => (
+              <option key={key}>{key}</option>
+            ))}
+          </select>
+        </label>
+        <label>
+          最长录音（秒）
+          <input
+            type="number"
+            min={3}
+            max={60}
+            value={config.maxSeconds}
+            onChange={(e) => setValue({ maxSeconds: +e.target.value })}
+          />
+        </label>
+        <label>
+          本地 MCP 服务
+          <input
+            type="checkbox"
+            checked={config.mcp}
+            onChange={(e) => setValue({ mcp: e.target.checked })}
+          />
+        </label>
+        {status?.mcpPort && <p>127.0.0.1:{status.mcpPort} / mcp</p>}
+        {status?.models.map((m) => (
+          <div key={m.name} className="flex justify-between">
+            <span>{m.name}</span>
+            <p>{m.ready ? '已安装' : Math.ceil(m.bytes / 1048576) + ' MB，首次使用时下载'}</p>
+          </div>
+        ))}
+              </>
+            )}
+          </div>
+        )}
+      </div>
+      <footer>
+        <Button onClick={() => refresh(true)}>
+          {status?.state === 'ready' ? '刷新模型状态' : '启动本地服务'}
+        </Button>
+        <Button
+          className="primary"
+          onClick={async () => {
+            try {
+              aiSet({ status: await window.lumia.preferences(config) })
+              set({ modal: null })
+            } catch (error) {
+              notify(error)
+            }
+          }}
+        >
+          保存设置
+        </Button>
+      </footer>
+    </Modal>
+  )
+}
+function Resources() {
+  const [provider, change] = useState<Service>('freesound')
+  const [items, show] = useState<OnlineMedia[]>([])
+  const [term, search] = useState('')
+  const [busy, wait] = useState(false)
+  const configured = useAI((s) => s.status?.configured.includes(provider))
+  return (
+    <Modal title="在线素材（CC0 / 免版税）">
+      <div className="flex items-center gap-1">
+        {Object.entries(sources).map(([key, name]) => (
+          <Button
+            key={key}
+            aria-pressed={provider === key}
+            onClick={() => {
+              change(key as Service)
+              show([])
+            }}
+          >
+            {name}
+          </Button>
+        ))}
+      </div>
+      <KeyEditor name={provider} />
+      {configured && (
+        <form
+          className="flex gap-2"
+          onSubmit={(e) => {
+            e.preventDefault()
+            wait(true)
+            void window.lumia
+              .online(provider, term)
+              .then(show)
+              .catch(notify)
+              .finally(() => wait(false))
+          }}
+        >
+          <input
+            aria-label="搜索在线素材"
+            className="grow"
+            placeholder="搜索素材"
+            value={term}
+            onChange={(e) => search(e.target.value)}
+          />
+          <Button className="primary" disabled={busy || !term.trim()}>
+            {busy ? <LoaderCircle /> : '搜索'}
+          </Button>
+        </form>
+      )}
+      <div className="config-list">
+        {items.map((item) => (
+          <div key={item.id}>
+            <h3>{item.title}</h3>
+            <p>
+              {item.author} / {item.license}
+            </p>
+            <p className="url">{item.url}</p>
+            <Tool
+              label="下载并导入"
+              icon={CloudDownload}
+              onClick={() => {
+                set({ modal: null })
+                void window.lumia.cacheMedia(item.id, state().project.settings.proxy).catch(notify)
+              }}
+            >
+              下载并导入
+            </Tool>
+          </div>
+        ))}
+      </div>
+    </Modal>
+  )
+}
+export function AssistantDialogs() {
+  const modal = useEditor((s) => s.modal)
+  const status = useAI((s) => s.status)
+  useEffect(() => {
+    if (modal === 'ai' || modal === 'online') void refresh()
+  }, [modal])
+  if (modal === 'ai' && status) return <Preferences initial={status.settings} />
+  if (modal === 'online') return <Resources />
   return null
 }

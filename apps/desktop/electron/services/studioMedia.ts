@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { copyFile, mkdir, rename, rm, stat } from 'node:fs/promises'
+import { copyFile, mkdir, readFile, rename, rm, stat } from 'node:fs/promises'
 import { join } from 'node:path'
 import { z } from 'zod'
 import {
@@ -11,6 +11,7 @@ import {
   type MediaAsset,
   type Reference,
   type StudioCommand,
+  type TechniqueAnnotation,
   type Transcript,
 } from '@lumia/core-schema'
 import { checksum, type MediaTools } from './tools'
@@ -18,6 +19,8 @@ import { inputFile, seconds, withTemp, importOne, waveform, type Progress } from
 import { Links } from './links'
 import type { Sidecar } from './sidecar'
 import { archiveEntry, Skills } from './skills'
+import type { Online } from './online'
+import { vlmAnalysisResult } from './agent'
 
 interface Heat {
   start_time: number
@@ -93,14 +96,32 @@ export class StudioMedia {
     readonly directory: () => string,
     readonly media: Map<string, MediaAsset>,
     readonly transcripts: () => Transcript[],
+    readonly online?: Online,
   ) {
-    this.links = new Links(() => ai.python(), tools.folder)
+    this.links = new Links(
+      () => ai.python(),
+      tools.folder,
+      () => online?.settings.proxyUrl,
+    )
   }
   get cache() {
     return join(this.directory(), 'cache')
   }
   getFile(key: string) {
     return this.previews.get(key)
+  }
+  getReference(id: string): Reference | undefined {
+    const v = this.videos.get(id)
+    if (!v) return undefined
+    return {
+      id: v.id,
+      name: v.name,
+      offset: v.offset,
+      duration: v.duration,
+      preview: v.preview,
+      url: v.url,
+      candidates: v.candidates,
+    }
   }
   async close() {
     this.previews.clear()
@@ -170,6 +191,12 @@ export class StudioMedia {
       candidates: v.candidates,
     }
   }
+  async playlist(url: string, cookie: string | undefined, task: Task) {
+    return withTemp(this.cache, async (dir) => {
+      task.report(0.15, '读取作者/合集视频列表')
+      return this.links.playlist(dir, url, cookie, task.signal)
+    })
+  }
   async local(file: string, task: Task, asset?: MediaAsset) {
     const { signal, report } = task
     report(0.05, '读取本地视频')
@@ -237,7 +264,7 @@ export class StudioMedia {
   async capture(command: Extract<StudioCommand, { action: 'capture' }>, task: Task) {
     const { signal, report } = task
     const video = this.videos.get(command.referenceId)
-    const { startTicks, endTicks, skillId, revision, title, tags, note } = command
+    const { startTicks, endTicks, skillId, revision, title, tags, note, annotations } = command
     if (!video || endTicks > video.duration) throw Error('参考视频或区间无效')
     const id = randomUUID()
     return withTemp(this.cache, async (dir) => {
@@ -274,6 +301,7 @@ export class StudioMedia {
         analysisPath: 'evidences/' + id + '.md',
         extractedAssets: { sfx: [], fx: [], stickers: [] },
         contentHash: await checksum(clip, signal),
+        annotations: annotations ?? [],
       })
       if (hasAudio) {
         const path = 'sfx/' + id + '-original.wav'
@@ -307,7 +335,7 @@ export class StudioMedia {
       const meta = await this.links.metadata(dir, url, cookie, task.signal, false)
       if (end > meta.duration) throw Error('区间超出视频长度，请调整起点或时长')
       task.report(0.2, '下载选定区间')
-      const input = await this.links.download(dir, url, cookie, from, end, meta.duration, task.signal)
+      const input = await this.links.download(dir, url, cookie, from, end, meta.duration, task.signal, 610)
       const output = join(this.directory(), 'media', randomUUID() + '.mp4')
       try {
         await this.clip(input.file, output, input.trim, end - from, task.signal)
@@ -326,6 +354,48 @@ export class StudioMedia {
         throw error
       }
     })
+  }
+  private async sampleFrames(
+    file: string,
+    dir: string,
+    lengthTicks: number,
+    cuts: number[],
+    signal: AbortSignal,
+  ): Promise<{ timestamps: number[]; images: string[] }> {
+    const durationSec = Math.max(1, lengthTicks / SECOND)
+    const points = new Set<number>()
+    const count = Math.min(6, Math.max(4, Math.round(durationSec / 2)))
+    for (let i = 0; i < count; i++) {
+      points.add(Math.round(((i + 0.5) * durationSec * 100) / count) / 100)
+    }
+    for (const c of cuts.slice(0, 2)) {
+      points.add(Math.min(durationSec - 0.05, Math.max(0.05, Math.round((c / SECOND) * 100) / 100)))
+    }
+    const timestamps = [...points].sort((a, b) => a - b).slice(0, 6)
+    const images: string[] = []
+    for (let i = 0; i < timestamps.length; i++) {
+      const out = join(dir, 'vlm-' + i + '.jpg')
+      await this.tools.ffmpeg(
+        [
+          '-v',
+          'error',
+          '-ss',
+          timestamps[i].toFixed(3),
+          ...inputFile(file),
+          '-frames:v',
+          '1',
+          '-vf',
+          "scale='min(iw,640)':'min(ih,640)':force_original_aspect_ratio=decrease",
+          '-q:v',
+          '5',
+          out,
+        ],
+        { signal },
+      )
+      const buf = await readFile(out).catch(() => null)
+      if (buf?.length) images.push('data:image/jpeg;base64,' + buf.toString('base64'))
+    }
+    return { timestamps, images }
   }
   private async shots(file: string, dir: string, signal: AbortSignal, report: Progress, at = 0, max = 15) {
     const path = join(dir, 'shots.rgb')
@@ -471,9 +541,16 @@ export class StudioMedia {
       }
     })
   }
-  async analysis(skillId: string, id: string, revision: number, task: Task) {
+  async analysis(
+    skillId: string,
+    id: string,
+    revision: number,
+    task: Task,
+    mode: 'all' | 'local' | 'vlm' = 'all',
+  ) {
     const { signal, report } = task
     const item = await this.skills.get(skillId, id)
+    if (!item.previewClipPath) throw Error('纯配方凭证没有本地视频切片，可直接手动编辑技巧标注')
     const clip = archiveEntry(this.skills.dir(skillId), item.previewClipPath)
     return withTemp(this.cache, async (dir) => {
       const warnings: string[] = []
@@ -490,52 +567,108 @@ export class StudioMedia {
       const tags = [...item.tags]
       const observation: string[] = []
       let separated = false
-      const results = await optional('镜头分析', () => this.shots(clip, dir, signal, step(task, 0, 0.2)))
-      if (results) {
-        item.cuts = results.cuts
-        item.transitions = results.transitions
-        observation.push(
-          'TransNetV2 检测到 ' + item.cuts.length + ' 个切点、' + item.transitions.length + ' 处转场候选',
-        )
-        const pace = (item.cuts.length * SECOND) / length >= 0.5 ? '快速切换' : '长镜头'
-        if (!tags.includes(pace) && tags.length < 50) tags.push(pace)
-      }
-      if (hasAudio) {
-        const transcript = await optional('语音转写', () =>
-          this.transcript(clip, dir, length, signal, step(task, 0.2, 0.4)),
-        )
-        if (transcript) {
-          item.speech = transcript.segments
-            .map((s) => s.text)
-            .join(' ')
-            .slice(0, 8000)
-          const summary = await optional('内容摘要', () =>
-            this.ai.process(
-              { type: 'analyze', text: transcript.segments.map((s) => s.start + ' ' + s.text).join('\n') },
-              signal,
-              step(task, 0.4, 0.55),
-            ),
+
+      if (mode !== 'vlm') {
+        const results = await optional('镜头分析', () => this.shots(clip, dir, signal, step(task, 0, 0.18)))
+        if (results) {
+          item.cuts = results.cuts
+          item.transitions = results.transitions
+          observation.push(
+            'TransNetV2 检测到 ' + item.cuts.length + ' 个切点、' + item.transitions.length + ' 处转场候选',
           )
-          if (summary) {
-            observation.push('Qwen / ' + summary.summary)
-            for (const tag of summary.tags)
-              if (tag && tags.length < 50 && !tags.includes(tag)) tags.push(tag)
+          const pace = (item.cuts.length * SECOND) / length >= 0.5 ? '快速切换' : '长镜头'
+          if (!tags.includes(pace) && tags.length < 50) tags.push(pace)
+        }
+        if (hasAudio) {
+          const transcript = await optional('语音转写', () =>
+            this.transcript(clip, dir, length, signal, step(task, 0.18, 0.35)),
+          )
+          if (transcript) {
+            item.speech = transcript.segments
+              .map((s) => s.text)
+              .join(' ')
+              .slice(0, 8000)
+            const summary = await optional('内容摘要', () =>
+              this.ai.process(
+                { type: 'analyze', text: transcript.segments.map((s) => s.start + ' ' + s.text).join('\n') },
+                signal,
+                step(task, 0.35, 0.48),
+              ),
+            )
+            if (summary) {
+              observation.push('Qwen / ' + summary.summary)
+              for (const tag of summary.tags)
+                if (tag && tags.length < 50 && !tags.includes(tag)) tags.push(tag)
+            }
           }
+          const original = join(dir, 'mix.wav')
+          await copyFile(archiveEntry(this.skills.dir(skillId), 'sfx/' + id + '-original.wav'), original)
+          separated = !!(await optional('音轨分离', () =>
+            this.ai.process({ type: 'separate-audio', path: original }, signal, step(task, 0.48, 0.7)),
+          ))
+          if (separated) {
+            item.extractedAssets.sfx = ['original', ...stems].map((name) => 'sfx/' + id + '-' + name + '.wav')
+            observation.push('Demucs 已分离四条音轨')
+          }
+          await optional('声音索引', async () => {
+            await this.index(original, id, item.title, task, skillId, 'sfx/' + id + '-original.wav', 0.7)
+            item.embeddingModel = 'laion/clap-htsat-unfused'
+          })
         }
-        const original = join(dir, 'mix.wav')
-        await copyFile(archiveEntry(this.skills.dir(skillId), 'sfx/' + id + '-original.wav'), original)
-        separated = !!(await optional('音轨分离', () =>
-          this.ai.process({ type: 'separate-audio', path: original }, signal, step(task, 0.55, 0.82)),
-        ))
-        if (separated) {
-          item.extractedAssets.sfx = ['original', ...stems].map((name) => 'sfx/' + id + '-' + name + '.wav')
-          observation.push('Demucs 已分离四条音轨')
-        }
-        await optional('声音索引', async () => {
-          await this.index(original, id, item.title, task, skillId, 'sfx/' + id + '-original.wav', 0.82)
-          item.embeddingModel = 'laion/clap-htsat-unfused'
-        })
       }
+
+      // Parallel VLM Multimodal Style Distillation (uses configured Magpie/Gemini/OpenAI/Anthropic/Ollama vision model)
+      if (mode !== 'local') {
+        if (this.online?.canUseRemoteLlm()) {
+          await optional('AI 视觉风格蒸馏', async () => {
+            report(0.76, '抽取关键帧进行视觉风格分析')
+            const { timestamps, images } = await this.sampleFrames(clip, dir, length, item.cuts, signal)
+            if (!images.length) throw Error('未能抽取关键帧')
+            report(0.82, '调用视觉模型提取剪辑技巧')
+            const prompt =
+              '你是一名顶级视频剪辑师与审美拆解专家。以下是来自一段 ' +
+              (length / SECOND).toFixed(1) +
+              ' 秒参考视频的关键帧（时间点：' +
+              timestamps.map((t) => t + 's').join(', ') +
+              '；已检测到切点：' +
+              item.cuts.map((c) => (c / SECOND).toFixed(2) + 's').join(', ') +
+              '；口播文字：' +
+              (item.speech || '无') +
+              '）。\n' +
+              '请严格输出一个 JSON 对象，包含：\n' +
+              '{"visualSummary":"用中文总结画面节奏、转场、运镜、文字排版、调色和音效配合规律","tags":["关键词1","关键词2"],"techniques":[{"atSeconds":1.5,"category":"cut|transition|motion|text|sfx|color|pacing|other","technique":"具体技巧名","note":"简明可执行说明"}]}'
+            const raw = await this.online!.complete(
+              '仅输出合法 JSON，不要附带额外解释。',
+              prompt,
+              signal,
+              images,
+            )
+            const jsonText = raw.slice(raw.indexOf('{'), raw.lastIndexOf('}') + 1)
+            const parsed = vlmAnalysisResult.parse(JSON.parse(jsonText))
+            item.visualSummary = parsed.visualSummary
+            for (const tag of parsed.tags)
+              if (tag && tags.length < 50 && !tags.includes(tag)) tags.push(tag)
+            // Keep all manual & agent annotations intact; replace only previous 'ai' annotations
+            const kept = (item.annotations ?? []).filter((a) => a.source !== 'ai')
+            const aiAnns: TechniqueAnnotation[] = parsed.techniques.map((t) => ({
+              id: randomUUID(),
+              atTicks: Math.min(length, Math.max(0, Math.round(t.atSeconds * SECOND))),
+              ...(t.endSeconds !== undefined
+                ? { endTicks: Math.min(length, Math.max(0, Math.round(t.endSeconds * SECOND))) }
+                : {}),
+              category: t.category,
+              technique: t.technique,
+              note: t.note,
+              source: 'ai',
+            }))
+            item.annotations = [...kept, ...aiAnns].slice(0, 200)
+            observation.push('视觉蒸馏提取 ' + aiAnns.length + ' 条技巧')
+          })
+        } else if (mode === 'vlm') {
+          throw Error('请先在 AI 设置中配置支持视觉的模型（如 Magpie / Gemini / OpenAI / Anthropic）')
+        }
+      }
+
       item.tags = tags
       if (observation.length) item.notes.aiObservation = observation.join('。')
       item.notes.updatedAt = new Date().toISOString()

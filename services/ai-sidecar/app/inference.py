@@ -232,6 +232,13 @@ def local_text(job,payload):
     return dict(summary=summary,tags=tags,chapters=chapters,source='Qwen2.5-0.5B / 本地逐字稿')
 
 
+def onnx_providers():
+    import onnxruntime as ort
+    avail = set(ort.get_available_providers())
+    ordered = [p for p in ('CUDAExecutionProvider', 'DmlExecutionProvider', 'CPUExecutionProvider') if p in avail]
+    return ordered or ['CPUExecutionProvider']
+
+
 def cutout(job,payload):
     import onnxruntime as ort
     from PIL import Image,ImageOps
@@ -243,7 +250,7 @@ def cutout(job,payload):
     def factory(folder):
         config=ort.SessionOptions()
         config.intra_op_num_threads=6
-        return ort.InferenceSession(str(folder/'onnx/model.onnx'),config,providers=['CPUExecutionProvider'])
+        return ort.InferenceSession(str(folder/'onnx/model.onnx'),config,providers=onnx_providers())
     model=pool.load('birefnet',factory,lambda p,s:job.report(p*.6,s),job.check)
     job.report(.68,'分离主体')
     with Image.open(path) as original:
@@ -270,6 +277,9 @@ def run(job,payload):
     if payload['type'] in ('analyze-shot','separate-audio','semantic-index','semantic-search'):
         from .studio import dispatch
         return dispatch(job,payload)
+    if payload['type'] in ('auto-reframe','track-object','video-matting','inpaint-frame'):
+        from .vision import dispatch_vision
+        return dispatch_vision(job,payload)
     if payload['type']=='cutout':
         return cutout(job,payload)
     if payload['type']=='voice':

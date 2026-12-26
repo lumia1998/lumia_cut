@@ -123,7 +123,7 @@ test('local edit, crash recovery, deterministic export, cancellation and synchro
     for (const [i, resolution] of [1080, 1080, 720].entries()) {
       const file = join(dir, 'cut-' + i + '.mp4')
       await selectOutput(app, file)
-      await button(page, 'Export').click()
+      await button(page, '导出').click()
       await page.getByLabel('硬件加速').setChecked(false)
       await page.getByLabel('分辨率').selectOption(String(resolution))
       await button(page, '开始导出').click()
@@ -141,7 +141,7 @@ test('local edit, crash recovery, deterministic export, cancellation and synchro
     console.log('decoded', hashes[0])
     const partial = join(dir, 'cancelled.mp4')
     await selectOutput(app, partial)
-    await button(page, 'Export').click()
+    await button(page, '导出').click()
     await page.getByLabel('硬件加速').setChecked(false)
     await button(page, '开始导出').click()
     await button(page, '取消').click()

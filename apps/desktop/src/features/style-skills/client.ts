@@ -7,6 +7,7 @@ import type {
   SkillManifest,
   Reference,
   MediaAsset,
+  PlaylistEntry,
 } from '@lumia/core-schema'
 import { commit, notify, state, add } from '../editor/state'
 import { insert } from '@lumia/editor-core'
@@ -16,16 +17,38 @@ interface StudioState {
   active: SkillManifest | null
   view?: SkillView
   source?: Reference
+  playlist: PlaylistEntry[]
   task?: StudioEvent
   failure?: string
   draft?: string
   note?: { id: string; title?: string; tags?: string; body?: string }
 }
-export const useStudio = create<StudioState>(() => ({ skills: [], active: null }))
+export const useStudio = create<StudioState>(() => ({ skills: [], active: null, playlist: [] }))
 export const change = useStudio.setState
 export const studioState = useStudio.getState
 export const fileUrl = (id: string, path: string) => 'lumia://skill/' + id + '/' + path
+
+// Listen for background agent-triggered skill updates so Workshop UI refreshes immediately
+let agentSyncBound = false
+export function bindAgentSync() {
+  if (agentSyncBound) return
+  agentSyncBound = true
+  window.lumia.onStudio((e) => {
+    if (!e.id.startsWith('agent-sync-') || e.status !== 'succeeded' || !e.result) return
+    const result = e.result
+    if (result.skill) {
+      const view = result.skill
+      change((s) => ({
+        view: !s.view || s.view.manifest.id === view.manifest.id ? view : s.view,
+        skills: [view.manifest, ...s.skills.filter((m) => m.id !== view.manifest.id)],
+        ...(result.attached !== undefined ? { active: result.attached } : {}),
+      }))
+    }
+  })
+}
+
 export function invokeStudio(command: StudioCommand, file?: File, quiet = false) {
+  bindAgentSync()
   return new Promise<StudioResult>((resolve, reject) => {
     const id = crypto.randomUUID()
     if (!quiet && studioState().task) {
@@ -56,26 +79,42 @@ export function invokeStudio(command: StudioCommand, file?: File, quiet = false)
       const result = e.result ?? {}
       if (result.notice) notify(result.notice)
       if (result.attached !== undefined && command.action !== 'assets') change({ active: result.attached })
-      if (result.skills) change({ skills: result.skills })
+      if (result.skills) {
+        change((s) => ({
+          skills: result.skills!,
+          view:
+            command.action === 'delete' && s.view?.manifest.id === command.skillId
+              ? undefined
+              : s.view,
+        }))
+      }
       if (result.skill) {
         const view = result.skill
         change((s) => ({
           view,
           skills: [view.manifest, ...s.skills.filter((m) => m.id !== view.manifest.id)],
           draft: undefined,
-          note: command.action === 'note' || s.view?.manifest.id !== view.manifest.id ? undefined : s.note,
+          note:
+            command.action === 'note' ||
+            command.action === 'deleteEvidence' ||
+            s.view?.manifest.id !== view.manifest.id
+              ? undefined
+              : s.note,
         }))
       }
       if (result.reference) change({ source: result.reference })
+      if (result.playlist) change({ playlist: result.playlist })
       if (result.candidates && studioState().source)
         change({ source: { ...studioState().source!, candidates: result.candidates } })
       resolve(result)
     })
     Promise.resolve()
       .then(() =>
-        command.action==='writeTimeline'?window.lumia.exportTimeline(id,state().project,command.format):file
-          ? window.lumia.studioFile(id, file, command.action === 'frame' ? 'cover' : 'reference')
-          : window.lumia.studio(id, command),
+        command.action === 'writeTimeline'
+          ? window.lumia.exportTimeline(id, state().project, command.format)
+          : file
+            ? window.lumia.studioFile(id, file, command.action === 'frame' ? 'cover' : 'reference')
+            : window.lumia.studio(id, command),
       )
       .catch((error) => {
         cleanup()

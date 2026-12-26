@@ -16,18 +16,20 @@ TOKEN=os.environ.get('LUMIA_TOKEN','')
 ORIGIN='lumia://desktop'
 PRIORITY={'voice':0,'transcribe':2,'chat':1,'analyze':3,'cutout':1}
 PRIORITY.update({'analyze-shot':3,'separate-audio':3,'semantic-index':3,'semantic-search':2})
+PRIORITY.update({'auto-reframe':2,'track-object':2,'video-matting':3,'inpaint-frame':2})
 pending=queue.PriorityQueue(maxsize=32)
 jobs={}
 
 
 class Payload(BaseModel):
     model_config=ConfigDict(extra='forbid')
-    type:Literal['voice','transcribe','analyze','chat','cutout','analyze-shot','separate-audio','semantic-index','semantic-search']
+    type:Literal['voice','transcribe','analyze','chat','cutout','analyze-shot','separate-audio','semantic-index','semantic-search','auto-reframe','track-object','video-matting','inpaint-frame']
     item:str=Field(default='',max_length=80)
     name:str=Field(default='',max_length=180)
     skill:str=Field(default='',max_length=80)
     file:str=Field(default='',max_length=180)
     output:str=Field(default='',max_length=32767)
+    ffmpeg:str=Field(default='',max_length=32767)
     pcm:str=Field(default='',max_length=2560000)
     path:str=Field(default='',max_length=32767)
     duration:int=Field(default=0,ge=0,le=10368000000)

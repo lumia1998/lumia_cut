@@ -1,7 +1,46 @@
 {
   "family": "OPPO Sans",
-  "fallback": "Microsoft YaHei UI, sans-serif",
+  "fallback": "sans-serif",
   "file": "oppo-sans/OPPO Sans 4.0.ttf",
   "license": "oppo-sans/OPPO Sans 4.0 License Notice.txt",
-  "sha256": "4f58dbaeaea78ebe9dafaadd2bec60f50983ef15de31605beff55aac94420dd2"
+  "sha256": "4f58dbaeaea78ebe9dafaadd2bec60f50983ef15de31605beff55aac94420dd2",
+  "catalog": [
+    {
+      "id": "oppo-sans",
+      "family": "OPPO Sans",
+      "label": "OPPO Sans 4.0（默认免费商用）",
+      "license": "OPPO Sans Fonts License Agreement（免费商用，需保留显著声明）",
+      "file": "oppo-sans/OPPO Sans 4.0.ttf",
+      "licenseFile": "oppo-sans/OPPO Sans 4.0 License Notice.txt",
+      "bundled": true
+    },
+    {
+      "id": "noto-sans-cjk",
+      "family": "Noto Sans CJK SC",
+      "label": "思源黑体 Noto Sans CJK SC（SIL OFL 1.1，可选安装）",
+      "license": "SIL Open Font License 1.1",
+      "bundled": false
+    },
+    {
+      "id": "noto-serif-cjk",
+      "family": "Noto Serif CJK SC",
+      "label": "思源宋体 Noto Serif CJK SC（SIL OFL 1.1，可选安装）",
+      "license": "SIL Open Font License 1.1",
+      "bundled": false
+    },
+    {
+      "id": "smiley-sans",
+      "family": "Smiley Sans",
+      "label": "得意黑 Smiley Sans（SIL OFL 1.1，可选安装）",
+      "license": "SIL Open Font License 1.1",
+      "bundled": false
+    },
+    {
+      "id": "lxgw-wenkai",
+      "family": "LXGW WenKai",
+      "label": "霞鹜文楷 LXGW WenKai（SIL OFL 1.1，可选安装）",
+      "license": "SIL Open Font License 1.1",
+      "bundled": false
+    }
+  ]
 }

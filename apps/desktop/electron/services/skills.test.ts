@@ -78,7 +78,7 @@ test('30 entries read only matching records and analysis, keep references, and s
       async (items, temp) => {
         for (let i = 0; i < 30; i++) {
           const item = sample(i)
-          await writeFile(join(temp, item.previewClipPath), clip)
+          await writeFile(join(temp, item.previewClipPath!), clip)
           items.push(item)
         }
       },
@@ -236,4 +236,58 @@ test('recommendations combine viewer heat, actual speech and shot boundaries', (
   })
   expect(result[0]).toEqual({ at: 2 * SECOND, reason: '观看热度 / 语音峰值 / 镜头切换' })
   expect(highlights(6 * SECOND, [], [5 * SECOND])[0].at).toBe(SECOND)
+})
+
+test('YAML/JSON copyright-clean recipe round-trip, technique annotations, rename and delete skill', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'lumia-recipe-'))
+  try {
+    const s = new Skills(root)
+    await s.init()
+    const created = await s.create('目标博主风格')
+    const id = created.manifest.id
+    await s.update(
+      id,
+      created.manifest.revision,
+      async (items, temp) => {
+        const item = sample(1)
+        item.annotations = [
+          {
+            id: 'ann1',
+            atTicks: Math.round(2.5 * SECOND),
+            category: 'transition',
+            technique: 'fade-white',
+            note: '重音闪白卡点',
+            source: 'manual',
+          },
+        ]
+        await writeFile(join(temp, item.previewClipPath!), clip)
+        items.push(item)
+      },
+      '# 博主剪辑规范\n\n- 每 2 秒切一次镜头并配 Whoosh 音效',
+    )
+    const renamed = await s.rename(id, 2, '极速快切风')
+    expect(renamed.manifest.name).toBe('极速快切风')
+    const matched = await s.search(id, 'fade-white', 5)
+    expect(matched).toHaveLength(1)
+
+    const yamlText = await s.exportRecipe(id, 'yaml')
+    expect(yamlText).toContain('kind: lumia-style-recipe')
+    expect(yamlText).toContain('fade-white')
+    expect(yamlText).not.toContain('clips/clip1.mp4')
+
+    const importedYaml = await s.importRecipe(yamlText, 'yaml')
+    expect(importedYaml.manifest.name).toBe('极速快切风')
+    expect(importedYaml.index).toHaveLength(1)
+    expect(importedYaml.index[0].previewClipPath).toBeUndefined()
+    expect(importedYaml.index[0].annotations[0].technique).toBe('fade-white')
+
+    const jsonText = await s.exportRecipe(importedYaml.manifest.id, 'json')
+    const importedJson = await s.importRecipe(jsonText, 'json')
+    expect(importedJson.index[0].annotations[0].note).toBe('重音闪白卡点')
+
+    await s.remove(importedJson.manifest.id)
+    expect((await s.list()).some((m) => m.id === importedJson.manifest.id)).toBe(false)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
 })

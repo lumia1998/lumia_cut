@@ -77,7 +77,7 @@ test('keyframe editor matches encoded position, alpha, scale and rotation', asyn
     await page.screenshot({ path: info.outputPath('keyframes.png') })
     const file = join(dir, 'keys.mp4')
     await selectOutput(app, file)
-    await button(page, 'Export').click()
+    await button(page, '导出').click()
     await page.getByLabel('分辨率').selectOption('720')
     await page.getByLabel('帧率').selectOption('24')
     await page.getByLabel('硬件加速').uncheck()

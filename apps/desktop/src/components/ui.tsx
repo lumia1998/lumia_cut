@@ -30,7 +30,15 @@ export function Tool({
     </Button>
   )
 }
-export function Modal({ title, children }: { title: string; children: ReactNode }) {
+export function Modal({
+  title,
+  className = '',
+  children,
+}: {
+  title: string
+  className?: string
+  children: ReactNode
+}) {
   return (
     <Dialog.Root
       open
@@ -40,7 +48,7 @@ export function Modal({ title, children }: { title: string; children: ReactNode 
     >
       <Dialog.Portal>
         <Dialog.Overlay className="scrim" />
-        <Dialog.Content className="modal" aria-describedby={undefined}>
+        <Dialog.Content className={className ? 'modal ' + className : 'modal'} aria-describedby={undefined}>
           <div className="flex items-center justify-between">
             <Dialog.Title>{title}</Dialog.Title>
             <Dialog.Close asChild>

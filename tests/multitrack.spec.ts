@@ -107,7 +107,7 @@ test('two video layers, two synchronized audio tracks, independent visibility an
     const render = async (name: string) => {
       const file = join(dir, name + '.mp4')
       await selectOutput(app, file)
-      await button(page, 'Export').click()
+      await button(page, '导出').click()
       await page.getByLabel('硬件加速').uncheck()
       await page.getByLabel('分辨率').selectOption('720')
       await button(page, '开始导出').click()

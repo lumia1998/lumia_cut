@@ -5,6 +5,7 @@ import { stat, rename } from 'node:fs/promises'
 import { dialog, type BrowserWindow } from 'electron'
 import { z } from 'zod'
 import {
+  canvas,
   duration,
   lanes,
   initialTransform,
@@ -14,6 +15,7 @@ import {
   importedTimeline,
   timelinePreview,
   project,
+  type CanvasSize,
   type Project,
   type MediaAsset,
   type ExchangeFormat,
@@ -28,7 +30,9 @@ import type { Task } from './studioMedia'
 const parsed = z.object({
   name: z.string().nullish(),
   rate: z.number().positive(),
-  height: z.number(),
+  width: z.number().positive().optional(),
+  height: z.number().positive(),
+  warnings: z.array(z.string()).default([]),
   marks: z.array(z.object({ at: ticks, duration: ticks, note: z.string().max(500) })),
   tracks: z
     .array(
@@ -43,6 +47,8 @@ const parsed = z.object({
               start: ticks,
               duration: ticks.positive(),
               in: ticks,
+              speed: z.number().min(0.1).max(8).optional(),
+              reversed: z.boolean().optional(),
               transform: transform.partial().default({}),
             }),
           )
@@ -61,6 +67,22 @@ interface Host {
 async function available(path: string) {
   return (await stat(path).catch(() => null))?.isFile() ?? false
 }
+function matchCanvas(width: number | undefined, height: number): CanvasSize {
+  const w = width ?? Math.round((height * 16) / 9)
+  const exact = canvas.safeParse({ width: w, height })
+  if (exact.success) return exact.data
+  if (height > w) {
+    if (w >= 2000) return { width: 2160, height: 3840 }
+    if (w >= 1000) return { width: 1080, height: 1920 }
+    return { width: 720, height: 1280 }
+  }
+  if (Math.abs(w - height) < 20) return { width: 1080, height: 1080 }
+  if (Math.abs(w / height - 4 / 3) < 0.08) return { width: 1440, height: 1080 }
+  if (height >= 2000) return { width: 3840, height: 2160 }
+  if (height >= 1000) return { width: 1920, height: 1080 }
+  return { width: 1280, height: 720 }
+}
+
 export class Exchange {
   private pending?: { preview: TimelinePreview; data: z.infer<typeof parsed>; paths: string[] }
   constructor(private host: Host) {}
@@ -126,6 +148,9 @@ export class Exchange {
               start: c.start,
               in: c.in,
               duration: c.end - c.start,
+              sourceDuration: c.out - c.in,
+              speed: 'speed' in c && c.speed ? c.speed : 1,
+              reversed: 'reversed' in c ? !!c.reversed : false,
               transform: c.transform,
             }
           })
@@ -136,6 +161,7 @@ export class Exchange {
     const data = {
       name: p.sceneName,
       rate: p.fps.num / p.fps.den,
+      width: p.canvas.width,
       height: p.canvas.height,
       duration: duration(p.tracks),
       marks: p.bookmarks,
@@ -197,19 +223,27 @@ export class Exchange {
         formats.includes(extname(path).slice(1).toLowerCase())
       sources.push({ path, name: basename(path), missing: !local || !(await available(path)) })
     }
-    const fps = rates.find((r) => Math.abs(r.num / r.den - data.rate) < 0.001)
-    if (!fps || ![720, 1080, 2160].includes(data.height)) throw Error('时间线画布或帧率不受支持')
+    const fps =
+      rates.find((r) => Math.abs(r.num / r.den - data.rate) < 0.05) ??
+      rates.reduce((best, r) =>
+        Math.abs(r.num / r.den - data.rate) < Math.abs(best.num / best.den - data.rate) ? r : best,
+      )
+    const matchedCanvas = matchCanvas(data.width, data.height)
+    const warnings = [
+      '仅导入普通媒体剪辑，外部特效和复杂调整需复核',
+      ...data.warnings,
+    ]
     const preview = timelinePreview.parse({
       token: randomUUID(),
       format,
       name: data.name || basename(file),
       fps,
-      canvas: { height: data.height, width: (data.height * 16) / 9 },
+      canvas: matchedCanvas,
       trackCount: data.tracks.length,
       clipCount: clips.length,
       duration: Math.max(...clips.map((c) => c.start + c.duration)),
       sources,
-      warnings: ['仅导入普通媒体剪辑，外部特效和复杂调整需复核'],
+      warnings,
     })
     this.pending = { preview, data, paths }
     return { preview }
@@ -260,6 +294,8 @@ export class Exchange {
         const asset = media.get(c.path)!
         if ((asset.kind === 'audio') !== (lane.kind === 'audio'))
           throw Error('轨道与源文件类型不匹配，请检查 ' + asset.name)
+        const spd = c.speed && c.speed !== 1 ? c.speed : undefined
+        const sourceLen = spd ? Math.min(asset.durationTicks - c.in, Math.round(c.duration * spd)) : c.duration
         track.clips.push({
           kind: asset.kind,
           id: randomUUID(),
@@ -268,8 +304,10 @@ export class Exchange {
           start: c.start,
           end: c.start + c.duration,
           in: c.in,
-          out: c.in + c.duration,
+          out: Math.min(asset.kind === 'image' ? c.in + c.duration : asset.durationTicks, c.in + sourceLen),
           transform: { ...initialTransform, ...c.transform },
+          ...(asset.kind !== 'image' && spd ? { speed: spd } : {}),
+          ...(asset.kind !== 'image' && c.reversed ? { reversed: true } : {}),
         })
       }
       track.clips.sort((a, b) => a.start - b.start)

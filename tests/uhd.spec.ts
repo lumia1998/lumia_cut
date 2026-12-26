@@ -65,7 +65,7 @@ for (const rate of [30, 60])
         const codec = mode.split('-')[0]
         const file = join(dir, mode + '.mp4')
         await selectOutput(app, file)
-        await button(page, 'Export').click()
+        await button(page, '导出').click()
         await expect(page.getByLabel('分辨率')).toHaveValue('2160')
         await page.getByLabel('编码格式').selectOption(codec)
         await page.getByLabel('硬件加速').setChecked(!mode.endsWith('software'))
