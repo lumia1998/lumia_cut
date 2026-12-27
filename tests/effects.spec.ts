@@ -1,7 +1,6 @@
 import {test,expect} from '@playwright/test'
-import {mkdir,symlink} from 'node:fs/promises'
 import {join} from 'node:path'
-import {launch,button,fixtures,loadAssets,selectOutput,verifyExport,media} from './helpers'
+import {launch,button,fixtures,loadAssets,selectOutput,useInstalledModels,verifyExport,media} from './helpers'
 
 test('opaque HyperFrames title, region, transparent render and timed export',async ({},info)=>{
   const dir=info.outputPath('fx')
@@ -58,8 +57,7 @@ test('BiRefNet returns a transparent PNG from a local frame',async ({},info)=>{
   test.skip(!process.env.LUMIA_MODELS,'Set LUMIA_MODELS to enable model tests')
   const dir=info.outputPath('images')
   const profile=join(dir,'profile')
-  await mkdir(join(profile,'lumiacut'),{recursive:true})
-  await symlink(join(process.env.APPDATA!,'LumiaCut/lumiacut/models'),join(profile,'lumiacut/models'),'junction')
+  await useInstalledModels(profile)
   const [video]=await fixtures(dir,2,720)
   const {app,page}=await launch(profile)
   try{

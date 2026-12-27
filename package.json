@@ -1,7 +1,7 @@
 {
   "name": "lumiacut",
   "private": true,
-  "version": "0.1.0",
+  "version": "9.0.0",
   "packageManager": "pnpm@11.25.0",
   "scripts": {
     "sidecar:setup":"uv sync --project services/ai-sidecar --frozen",
@@ -10,10 +10,11 @@
     "dev": "pnpm --filter @lumia/desktop dev",
     "build": "pnpm --filter @lumia/desktop build",
     "start": "electron apps/desktop",
-    "package:win": "pnpm setup:media && pnpm build && node scripts/package-win.mjs",
+    "package:win": "pnpm setup:media && pnpm test:ui && node scripts/package-win.mjs",
     "typecheck": "tsc --noEmit",
-    "lint": "eslint apps/desktop/src apps/desktop/electron packages tests scripts",
+    "lint": "eslint apps/desktop/src apps/desktop/electron apps/desktop/shared packages tests scripts",
     "test": "vitest run",
+    "test:ui": "pnpm build && playwright test tests/ui-layout.spec.ts tests/ui-interaction.spec.ts tests/ui-responsive.spec.ts tests/ui-visual.spec.ts",
     "test:e2e": "pnpm build && playwright test",
     "bench": "pnpm build && playwright test --config scripts/bench/playwright.config.ts"
   },

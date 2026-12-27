@@ -243,6 +243,7 @@ export const studioCommand = z
     z.strictObject({ action: z.literal('playlist'), url: sourceUrl, cookies: z.boolean() }),
     z.strictObject({ action: z.literal('link'), url: sourceUrl, cookies: z.boolean(), at: ticks }),
     z.strictObject({ action: z.literal('importRange'), url: sourceUrl, cookies: z.boolean(), ...startEnd }),
+    z.strictObject({ action: z.literal('importFull'), url: sourceUrl, cookies: z.boolean() }),
     z.strictObject({
       action: z.literal('capture'),
       ...revision,

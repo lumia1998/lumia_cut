@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { Film, LoaderCircle, Mic, Sparkles, Volume2, Wand2 } from 'lucide-react'
 import {
   SECOND,
@@ -24,26 +24,46 @@ export function TtsPanel() {
   const p = useEditor((s) => s.project)
   const [text, setText] = useState('')
   const [provider, setProvider] = useState<'local' | 'magpie' | 'openai'>(
-    status?.settings.provider === 'magpie' ? 'magpie' : 'local',
+    status?.settings.provider === 'magpie' && status.magpie?.speechModels?.length ? 'magpie' : 'local',
   )
+  const [localVoices, setLocalVoices] = useState<string[]>(['默认系统语音'])
   const [voice, setVoice] = useState('alloy')
+  const [localVoice, setLocalVoice] = useState('默认系统语音')
   const [speed, setSpeed] = useState(1)
+  const [volume, setVolume] = useState(100)
   const [busy, setBusy] = useState(false)
+
+  useEffect(() => {
+    void window.lumia
+      .localVoices()
+      .then((voices) => {
+        if (voices.length) {
+          setLocalVoices(voices)
+          setLocalVoice(voices[0])
+        }
+      })
+      .catch(() => {})
+  }, [])
 
   const runTts = async () => {
     if (!text.trim()) return
+    const at = state().tick
     setBusy(true)
     try {
       const asset = await window.lumia.synthesizeSpeech(
         text.trim(),
         {
           provider,
-          voice: provider === 'local' ? undefined : voice,
+          voice: provider === 'local' ? (localVoice === '默认系统语音' ? undefined : localVoice) : voice,
           speed,
         },
         p.settings.proxy,
       )
-      const ops = [{ type: 'addAsset' as const, asset }, ...insert(state().project, asset, state().tick)]
+      if (state().project.id !== p.id || state().project.sceneId !== p.sceneId) throw Error('工程或场景已切换，配音已保存在原工程')
+      const inserted = insert(state().project, asset, at)
+      const last = inserted.at(-1)
+      if (last?.type === 'insert') last.clip.transform.volume = volume / 100
+      const ops = [{ type: 'addAsset' as const, asset }, ...inserted]
       if (commit('文本朗读配音', ops)) {
         notify('已生成配音并添加到音轨', 'ok')
         setText('')
@@ -69,9 +89,11 @@ export function TtsPanel() {
             value={provider}
             onChange={(e) => setProvider(e.target.value as typeof provider)}
           >
-            <option value="local">本机免费离线配音 (Windows SAPI)</option>
-            <option value="magpie">Magpie 网关 (/v1/audio/speech)</option>
-            <option value="openai">OpenAI TTS (/v1/audio/speech)</option>
+            <option value="local">本机离线</option>
+            <option value="magpie" disabled={status?.magpie?.speechModels?.length === 0}>
+              {status?.magpie?.speechModels?.length === 0 ? 'Magpie · 未启用语音' : 'Magpie'}
+            </option>
+            <option value="openai">OpenAI</option>
           </select>
           <select
             aria-label="配音语速"
@@ -86,7 +108,20 @@ export function TtsPanel() {
             ))}
           </select>
         </div>
-        {provider !== 'local' && (
+        {provider === 'local' ? (
+          <select
+            aria-label="本机角色音色"
+            className="text-xs"
+            value={localVoice}
+            onChange={(e) => setLocalVoice(e.target.value)}
+          >
+            {localVoices.map((v) => (
+              <option key={v} value={v}>
+                角色：{v}
+              </option>
+            ))}
+          </select>
+        ) : (
           <select
             aria-label="配音音色"
             className="text-xs"
@@ -100,6 +135,19 @@ export function TtsPanel() {
             ))}
           </select>
         )}
+        <label className="flex items-center gap-2 text-xs whitespace-nowrap text-[var(--muted)]">
+          <span>音量</span>
+          <input
+            type="range"
+            aria-label="配音音量"
+            className="min-w-0 flex-1"
+            min={0}
+            max={200}
+            value={volume}
+            onChange={(e) => setVolume(+e.target.value)}
+          />
+          <span>{volume}%</span>
+        </label>
         <textarea
           aria-label="朗读文本"
           placeholder="输入要合成为旁白配音的口播文案…"
@@ -107,10 +155,18 @@ export function TtsPanel() {
           maxLength={2000}
           onChange={(e) => setText(e.target.value)}
         />
-        <Button className="primary small" disabled={busy || !text.trim()} onClick={() => void runTts()}>
-          {busy ? <LoaderCircle size={14} className="animate-spin" /> : <Mic size={14} />}
-          {busy ? '合成中…' : '生成配音并入轨'}
-        </Button>
+        <div className="tts-actions">
+          <Button className="primary small grow" disabled={busy || !text.trim()} onClick={() => void runTts()}>
+            {busy ? <LoaderCircle size={14} className="animate-spin" /> : <Mic size={14} />}
+            {busy ? '合成中…' : '生成配音并入轨'}
+          </Button>
+          <Button
+            className="secondary small"
+            onClick={() => set({ modal: 'production', productionTab: 'dubbing', playing: false })}
+          >
+            字幕批量配音
+          </Button>
+        </div>
       </div>
     </details>
   )
@@ -131,7 +187,7 @@ export function ScriptToVideoModal() {
   const [script, setScript] = useState('')
   const [scenes, setScenes] = useState<StoryScene[]>([])
   const [ttsMode, setTtsMode] = useState<'local' | 'magpie' | 'openai' | 'none'>(
-    status?.settings.provider === 'magpie' ? 'magpie' : 'local',
+    status?.settings.provider === 'magpie' && status.magpie?.speechModels?.length ? 'magpie' : 'local',
   )
   const [karaoke, setKaraoke] = useState(true)
   const [busy, setBusy] = useState(false)
@@ -163,14 +219,17 @@ export function ScriptToVideoModal() {
       const visualAssets = state().project.assets.filter((a) => a.kind === 'video' || a.kind === 'image')
       const audioLane = makeTrack('audio')
       const captionLane = makeTrack('text')
+      const backdropLane = visualAssets.length === 0 ? makeTrack('shape') : undefined
       const ops: Op[] = []
       if (ttsMode !== 'none') ops.push({ type: 'addTrack', track: audioLane })
+      if (backdropLane) ops.push({ type: 'addTrack', track: backdropLane })
       ops.push({ type: 'addTrack', track: captionLane })
 
       let cursor = state().project.tracks.main.clips.reduce((m, c) => Math.max(m, c.end), 0)
       const fps = state().project.fps
 
       for (let i = 0; i < scenes.length; i++) {
+        if (state().project !== p) throw Error('工程已变化，已停止分镜配音')
         const sc = scenes[i]
         let audioAsset: MediaAsset | undefined
         let durTicks = snapFrame(Math.max(2, sc.durationSeconds) * SECOND, fps)
@@ -255,7 +314,7 @@ export function ScriptToVideoModal() {
               version: 1,
               shape: 'rectangle',
               color: paletteList[i % paletteList.length],
-              trackId: state().project.tracks.main.id,
+              trackId: backdropLane!.id,
               start: cursor,
               end: cursor + durTicks,
               in: 0,
@@ -274,6 +333,7 @@ export function ScriptToVideoModal() {
               id: uid(),
               kind: 'text',
               version: 1,
+              subtitle: true,
               trackId: captionLane.id,
               start: cursor,
               end: cursor + durTicks,
@@ -337,7 +397,9 @@ export function ScriptToVideoModal() {
             配音：
             <select value={ttsMode} onChange={(e) => setTtsMode(e.target.value as typeof ttsMode)}>
               <option value="local">本机免费离线配音</option>
-              <option value="magpie">Magpie TTS</option>
+              <option value="magpie" disabled={status?.magpie?.speechModels?.length === 0}>
+                {status?.magpie?.speechModels?.length === 0 ? 'Magpie · 未启用语音' : 'Magpie TTS'}
+              </option>
               <option value="openai">OpenAI TTS</option>
               <option value="none">不自动配音</option>
             </select>

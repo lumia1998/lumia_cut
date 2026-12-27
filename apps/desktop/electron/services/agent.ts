@@ -499,12 +499,35 @@ export async function probeProviderEndpoint(
     const json = (await modelsRes.json()) as { data?: unknown[]; models?: unknown[] }
     const rawList = Array.isArray(json.data) ? json.data : Array.isArray(json.models) ? json.models : []
     const { models: discovered, magpieCatalog } = parseDiscoveredModels(rawList, provider)
+    let speechModels: DiscoveredModel[] | undefined
+    let speechError: string | undefined
+    const discoverSpeech = async () => {
+      try {
+        const response = await fetch(modelsEndpointUrl(base, 'speech'), {
+          headers, signal: AbortSignal.timeout(Math.min(timeoutMs, 4000)), redirect: 'error',
+        })
+        if (!response.ok) throw Error(String(response.status))
+        const body = await response.json() as { data?: unknown[]; models?: unknown[] }
+        const list = body.data ?? body.models
+        if (!Array.isArray(list)) throw Error('invalid catalog')
+        // Older gateways may ignore kind and return the unfiltered chat catalog.
+        const voices = list.filter((row) => {
+          if (!row || typeof row !== 'object' || !('id' in row)) return false
+          if ('kind' in row) return row.kind === 'speech' || row.kind === 'tts' || row.kind === 'audio'
+          return !discovered.some((model) => model.id === row.id)
+        })
+        speechModels = parseDiscoveredModels(voices, 'magpie').models.map((m) => ({ ...m, kind: 'audio' }))
+      } catch {
+        speechError = '语音模型目录暂时无法读取'
+      }
+    }
 
     // Query Magpie's dedicated image model catalog (`GET /v1/models?kind=image`) when probing Magpie
     // or when custom-URL models carry Magpie metadata (magpie_label + owned_by).
     let rawImageModels: DiscoveredModel[] = []
     let imageMagpieCatalog = false
-    if (provider === 'magpie' || magpieCatalog) {
+    let imageError: string | undefined
+    const discoverImages = async () => {
       try {
         const imgRes = await fetch(modelsEndpointUrl(base, 'image'), {
           headers,
@@ -521,10 +544,16 @@ export async function probeProviderEndpoint(
           const parsedImgs = parseDiscoveredModels(imgRaw, 'magpie', 'image')
           rawImageModels = parsedImgs.models
           imageMagpieCatalog = parsedImgs.magpieCatalog
+        } else if (imgRes.status !== 404 && imgRes.status !== 405) {
+          imageError = '获取绘图模型失败（HTTP ' + imgRes.status + '）'
         }
       } catch {
-        // Older gateways may not implement ?kind=image; fall back gracefully
+        imageError = '绘图模型列表暂时无法加载'
       }
+    }
+
+    if (provider === 'magpie' || magpieCatalog) {
+      await Promise.all([discoverImages(), discoverSpeech()])
     }
 
     // Merge image-capable entries from both ?kind=image and the main /v1/models response without collapsing channels
@@ -536,9 +565,10 @@ export async function probeProviderEndpoint(
       }
     }
     const imageModels = [...imageMap.values()]
+    if (imageModels.length) imageError = undefined
 
     // Empty catalog recognition (reference section 七.1): verify GET /api/hello for Magpie identity
-    if (discovered.length === 0 && imageModels.length === 0) {
+    if (discovered.length === 0 && imageModels.length === 0 && !speechModels?.length) {
       const hello = await checkMagpieHello(base, headers, Math.min(timeoutMs, 4000))
       if (hello.isMagpie) {
         return {
@@ -546,6 +576,9 @@ export async function probeProviderEndpoint(
           name: 'magpie',
           isMagpie: true,
           magpieEmpty: true,
+          speechModels,
+          speechError,
+          imageError,
           endpoint: base,
           models: [],
           discovered: [],
@@ -562,6 +595,9 @@ export async function probeProviderEndpoint(
         discovered: [],
         imageModels: [],
         message: '接口可连通，但未返回任何模型',
+        speechModels,
+        speechError,
+        imageError,
       }
     }
 
@@ -583,6 +619,9 @@ export async function probeProviderEndpoint(
       models: discovered.map((m) => m.id),
       discovered: markOpaque(discovered),
       imageModels: markOpaque(imageModels),
+      speechModels: speechModels && markOpaque(speechModels),
+      speechError,
+      imageError,
     }
   } catch (error) {
     return {

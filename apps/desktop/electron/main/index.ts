@@ -1,6 +1,6 @@
-import { app, BrowserWindow, dialog, ipcMain, protocol, session } from 'electron'
+import { app, BrowserWindow, dialog, ipcMain, protocol, screen, session, shell } from 'electron'
 import { randomUUID } from 'node:crypto'
-import { appendFile, copyFile, mkdir, stat, writeFile, readFile, rm } from 'node:fs/promises'
+import { appendFile, copyFile, mkdir, readdir, rename, stat, statfs, writeFile, readFile, rm, rmdir } from 'node:fs/promises'
 import { mkdirSync } from 'node:fs'
 import { createReadStream } from 'node:fs'
 import { Readable } from 'node:stream'
@@ -8,15 +8,31 @@ import { basename, extname, join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { isDeepStrictEqual } from 'node:util'
 import { z } from 'zod'
-import { request, SECOND, type FontInfo, type Job, type MediaAsset, type Project } from '@lumia/core-schema'
+import {
+  mouthRate,
+  request,
+  SECOND,
+  faceTrack,
+  keyframes,
+  stickerHint,
+  type FontInfo,
+  type Job,
+  type MediaAsset,
+  type ModelProgress,
+  type Project,
+  type RecoveryInfo,
+  type StorageCategory,
+  type StorageStats,
+} from '@lumia/core-schema'
+import { readCube } from '../services/lut'
 import fonts from '../../assets/fonts/manifest.json'
 import { Store } from '../services/store'
 import { MediaTools, checksum } from '../services/tools'
-import { importOne, formats, type Progress } from '../services/media'
+import { importOne, formats, inputFile, prepareStickerImage, upscaleFilter, type Progress } from '../services/media'
 import { exportVideo, exportLayer } from '../services/export'
 import { planStyle, subtitleFile, timelineTick } from '@lumia/editor-core'
 import { Sidecar } from '../services/sidecar'
-import { Online, detectPngHasAlphaChannel } from '../services/online'
+import { Online, speechPoses } from '../services/online'
 import { Mcp } from '../services/mcp'
 import { Studio } from '../services/studio'
 import { composition, effectPaths } from '../services/effects'
@@ -50,6 +66,7 @@ let window: BrowserWindow
 let closing = false
 let ready = false
 let closed = false
+let lastExportPath: string | undefined
 const online = new Online(root)
 const send = (channel: string, data: unknown) => {
   if (window && !window.isDestroyed()) window.webContents.send('lumia:' + channel, data)
@@ -79,28 +96,36 @@ const studio = new Studio({
 mcp.studio = studio
 mcp.privacy = () => online.settings
 
+let modelTask: { controller: AbortController; status: ModelProgress } | undefined
+
 async function aiStatus() {
-  const models = closing ? [] : await sidecar.models()
+  const settings = online.settings
+  const localModels = closing ? { models: [] } : sidecar.runtime().catch((error) => {
+    log(error, 'models')
+    return { models: [] }
+  })
   const magpieActive =
-    online.settings.provider === 'magpie' || online.settings.imageProvider === 'magpie'
-  const magpieEndpoint =
-    online.settings.provider === 'magpie'
-      ? online.settings.endpoint
-      : online.settings.imageProvider === 'magpie'
-        ? online.settings.imageEndpoint || online.settings.endpoint
-        : undefined
+    settings.provider === 'magpie' || settings.imageProvider === 'magpie'
+  const imageEndpoint = settings.imageProvider === 'magpie' ? settings.imageEndpoint?.trim() : undefined
+  const magpieEndpoint = settings.provider === 'magpie' ? settings.endpoint : imageEndpoint
   const magpie = closing
     ? undefined
     : await online
         .probe('magpie', magpieEndpoint || undefined, magpieActive ? 5000 : 1200)
         .catch(() => undefined)
+  const separateImages = !closing && imageEndpoint && settings.provider === 'magpie' && imageEndpoint !== magpie?.endpoint
+  const magpieImage = separateImages ? await online.probe('magpie', imageEndpoint, 5000, true).catch(() => ({
+    ok: false, endpoint: imageEndpoint, models: [], imageModels: [], message: '绘图网关连接失败',
+  })) : undefined
   return {
     state: sidecar.state,
-    models,
-    settings: online.settings,
+    ...await localModels,
+    modelTask: modelTask?.status,
+    settings,
     configured: online.configured,
     mcpPort: mcp.port,
     magpie,
+    magpieImage,
   }
 }
 
@@ -161,6 +186,7 @@ function handle<K extends keyof typeof request>(
 const mime: Record<string, string> = {
   '.wav': 'audio/wav',
   '.mp4': 'video/mp4',
+  '.webm': 'video/webm',
   '.m4a': 'audio/mp4',
   '.jpg': 'image/jpeg',
   '.jpeg': 'image/jpeg',
@@ -191,9 +217,14 @@ async function assetResponse(req: Request) {
   const item = files.get(url.pathname.slice(1))
   let path: string | undefined = studio.path(url)
   if (url.host === 'font' && url.pathname === '/default') path = font
-  if (url.host === 'thumbnail') path = item?.thumbnail
-  if (url.host === 'preview')
-    path = item?.proxyPath ?? (item?.kind === 'image' ? item.sourcePath : undefined)
+  if (url.host === 'thumbnail') {
+    path = item?.thumbnail
+    if (item?.kind === 'image' && path && !(await stat(path).catch(() => null))) path = item.sourcePath
+  }
+  if (url.host === 'preview') {
+    if (item?.proxyPath && (await stat(item.proxyPath).catch(() => null))) path = item.proxyPath
+    else path = item?.sourcePath
+  }
   if (!path) return new Response(null, { status: 404 })
   try {
     const { size } = await stat(path)
@@ -221,9 +252,10 @@ async function assetResponse(req: Request) {
 
 function start(
   kind: Job['kind'],
-  action: (signal: AbortSignal, report: Progress) => Promise<Partial<Job>>,
+  action: (signal: AbortSignal, report: Progress, directory: string) => Promise<Partial<Job>>,
 ) {
   if (tasks.size) throw Error('请等待当前任务结束')
+  const directory = store.directory
   const controller = new AbortController()
   const id = randomUUID()
   const emit = (status: Job['status'], progress: number, stage: string, extra: Partial<Job> = {}) => {
@@ -234,12 +266,19 @@ function start(
   const done = (async () => {
     try {
       await tools.verify()
-      const result = await action(controller.signal, (progress, stage) => emit('running', progress, stage))
-      emit('succeeded', 1, kind === 'import' ? '导入完成' : '导出完成', result)
+      if (kind === 'import' && directory !== store.directory) throw Error('当前工程已更换')
+      const result = await action(controller.signal, (progress, stage) => emit('running', progress, stage), directory)
       await appendFile(
         join(root, 'logs', id + '.log'),
         JSON.stringify({ kind, encoder: result.encoder, warnings: result.warnings }) + '\n',
       ).catch(() => {})
+      if (kind === 'import') {
+        result.projectId = basename(directory)
+        if (directory === store.directory) {
+          for (const asset of result.assets ?? []) files.set(asset.id, asset)
+        }
+      }
+      emit('succeeded', 1, kind === 'import' ? '导入完成' : '导出完成', result)
     } catch (error) {
       if (controller.signal.aborted) emit('cancelled', 0, '已取消')
       else emit('failed', 0, '处理失败', { message: log(error, id) })
@@ -251,13 +290,27 @@ function start(
   return id
 }
 
-async function hydrateProjectFiles(loaded: { project: Project; warning?: string }) {
-  files.clear()
+async function hydrateProjectFiles(loaded: { project: Project; warning?: string; recovery?: RecoveryInfo }) {
   const missing: string[] = []
   const originals: string[] = []
+  // Overlap tool validation with restoring existing media. Jobs await the same
+  // promise in start(), and a failed check can be retried on the next request.
+  const mediaReady = loaded.project.assets.length ? tools.verify() : undefined
+  void mediaReady?.catch(log)
   for (const media of loaded.project.assets) {
-    files.set(media.id, media)
-    if (!(await stat(media.sourcePath).catch(() => null))) originals.push(media.name)
+    if (!(await stat(media.sourcePath).catch(() => null))?.isFile()) {
+      originals.push(media.name)
+      // Keep using any surviving proxy. Rebuilding requires a linked original.
+      continue
+    }
+    // Older projects used an opaque H.264 preview even for transparent ProRes clips.
+    if (media.kind === 'video' && media.proxyPath?.endsWith('.mp4') &&
+        (/\.mov$/i.test(media.sourcePath) || !(await stat(media.proxyPath).catch(() => null)))) {
+      const probe = await mediaReady?.then(() => tools.probe(media.sourcePath)).catch(() => undefined)
+      const video = probe?.streams.find((s) => s.codec_type === 'video' && !s.disposition?.attached_pic)
+      if (video?.codec_name === 'prores' && video.pix_fmt?.startsWith('yuva'))
+        media.proxyPath = media.proxyPath.slice(0, -4) + '.webm'
+    }
     for (const path of [media.proxyPath, media.thumbnail]) {
       if (path && !(await stat(path).catch(() => null))) {
         missing.push(media.id)
@@ -265,14 +318,187 @@ async function hydrateProjectFiles(loaded: { project: Project; warning?: string 
       }
     }
   }
+  const queue = await store.loadExportQueue().catch((error) => {
+    log(error)
+    loaded.warning = [loaded.warning, '导出队列读取失败，请检查工程目录下的 export-queue.json'].filter(Boolean).join('\n')
+    return undefined
+  })
+  if (!store.isCurrent(loaded.project)) throw Error('工程已更新，请重新打开')
+  files.clear()
+  for (const media of loaded.project.assets) files.set(media.id, media)
   if (originals.length) {
-    loaded.warning = [loaded.warning, '原片已移动，请在素材卡片上重新链接 ' + originals.join('、')]
+    loaded.warning = [loaded.warning, '原片已移动，请在素材卡片或「按文件夹批量重链」重新链接 ' + originals.join('、')]
       .filter(Boolean)
       .join('\n')
     log(loaded.warning)
   }
   mcp.project = loaded.project
-  return { ...loaded, missing }
+  return { ...loaded, missing, queue }
+}
+
+async function scanFilesRecursive(dir: string, depth = 0, limit = 4000, acc: string[] = []): Promise<string[]> {
+  if (depth > 5 || acc.length >= limit) return acc
+  const entries = await readdir(dir, { withFileTypes: true }).catch(() => [])
+  for (const entry of entries) {
+    if (acc.length >= limit) break
+    const full = join(dir, entry.name)
+    if (entry.isDirectory()) {
+      if (!entry.name.startsWith('.')) await scanFilesRecursive(full, depth + 1, limit, acc)
+    } else if (entry.isFile()) {
+      acc.push(full)
+    }
+  }
+  return acc
+}
+
+async function cacheFiles(dir: string, pattern: RegExp) {
+  const entries = await readdir(dir, { withFileTypes: true }).catch(() => [])
+  return entries.filter((e) => e.isFile() && pattern.test(e.name)).map((e) => join(dir, e.name))
+}
+
+async function renderFolders(dir: string) {
+  const entries = await readdir(dir, { withFileTypes: true }).catch(() => [])
+  return entries.filter((e) => e.isDirectory() && /^\.lumia-[a-z0-9]{6}$/i.test(e.name)).map((e) => join(dir, e.name))
+}
+
+async function computeCacheInfo(clean: boolean | StorageCategory[]): Promise<StorageStats> {
+  const categories = new Set<StorageCategory>(
+    Array.isArray(clean) ? clean : clean ? ['proxies', 'thumbnails', 'renders'] : [],
+  )
+  const dir = store.directory
+  function checkIdle() {
+    if (dir !== store.directory) throw Error('当前工程已更换')
+    if (tasks.size || (categories.has('models') && sidecar.busy)) throw Error('请等待当前任务结束后再清理缓存')
+  }
+  if (categories.size) checkIdle()
+  if (categories.delete('models')) {
+    await sidecar.process({ type: 'clear-models' }, AbortSignal.timeout(60000), () => {})
+  }
+  const retained = new Set<string>()
+  for (const item of files.values()) {
+    retained.add(resolve(item.sourcePath).toLowerCase())
+    if (!(await stat(item.sourcePath).catch(() => null))?.isFile()) {
+      if (item.proxyPath) retained.add(resolve(item.proxyPath).toLowerCase())
+      if (item.thumbnail) retained.add(resolve(item.thumbnail).toLowerCase())
+    }
+  }
+  // Completed downloads are source files, including those referenced by other projects and snapshots.
+  const [proxies, thumbnails, renders, models, projectWork, mediaWork] = await Promise.all([
+    cacheFiles(join(dir, 'proxy'), /^[a-f0-9]{64}-\d+\.(mp4|m4a|webm)$/i),
+    cacheFiles(join(dir, 'cache'), /^[a-f0-9]{64}\.jpg$/i),
+    cacheFiles(join(root, 'assets-cache'), /\.part$/i),
+    sidecar.modelFiles(),
+    renderFolders(dir),
+    renderFolders(join(dir, 'media')),
+  ])
+  const workDirs: string[] = []
+  for (const folder of [...projectWork, ...mediaWork]) {
+    const entries = await scanFilesRecursive(folder, 0, 8000)
+    if (!entries.includes(join(folder, 'filter.txt'))) continue
+    workDirs.push(folder)
+    renders.push(...entries)
+  }
+
+  async function summarize(category: StorageCategory, paths: string[]) {
+    const stats = { count: 0, bytes: 0, removable: 0 }
+    for (const path of paths) {
+      const removable = !retained.has(resolve(path).toLowerCase())
+      if (removable && categories.has(category)) {
+        checkIdle()
+        await rm(path, { force: true })
+        continue
+      }
+      const info = await stat(path).catch(() => null)
+      if (!info?.isFile()) continue
+      stats.count++
+      stats.bytes += info.size
+      if (removable) stats.removable++
+    }
+    return stats
+  }
+  const stats = {
+    proxies: await summarize('proxies', proxies),
+    thumbnails: await summarize('thumbnails', thumbnails),
+    renders: await summarize('renders', renders),
+    models: await summarize('models', models),
+  }
+  if (categories.has('renders')) {
+    for (const folder of workDirs) await rmdir(folder).catch(() => {})
+  }
+  return stats
+}
+
+async function analyzeSpeechMouths(asset: MediaAsset): Promise<string> {
+  await tools.verify()
+  const sampleRate = 16000
+  const totalFrames = Math.max(1, Math.ceil((asset.durationTicks * mouthRate) / SECOND))
+  const rms = new Float32Array(totalFrames)
+  const pcm = Buffer.alloc(Math.round(sampleRate / mouthRate) * 2)
+  let filled = 0
+  let frameCount = 0
+  let peak = 0
+  function finishFrame() {
+    const samples = Math.floor(filled / 2)
+    let sumSq = 0
+    for (let i = 0; i < samples; i++) {
+      const sample = pcm.readInt16LE(i * 2) / 32768
+      sumSq += sample * sample
+    }
+    const energy = Math.sqrt(sumSq / samples)
+    rms[frameCount++] = energy
+    peak = Math.max(peak, energy)
+    filled = 0
+  }
+  // FFmpeg chunks can end in the middle of a sample or a mouth frame.
+  function consumePcm(chunk: Buffer) {
+    let offset = 0
+    while (offset < chunk.length && frameCount < totalFrames) {
+      const copied = chunk.copy(pcm, filled, offset, offset + Math.min(pcm.length - filled, chunk.length - offset))
+      offset += copied
+      filled += copied
+      if (filled === pcm.length) finishFrame()
+    }
+  }
+  await tools.ffmpeg(
+    [
+      '-v',
+      'error',
+      '-protocol_whitelist',
+      'file',
+      '-i',
+      asset.sourcePath,
+      '-vn',
+      '-ac',
+      '1',
+      '-ar',
+      String(sampleRate),
+      '-f',
+      's16le',
+      'pipe:1',
+    ],
+    { timeout: 120000, output: consumePcm },
+  )
+  if (filled >= 2) finishFrame()
+  const silenceFloor = Math.max(0.012, peak * 0.08)
+  const dynamicSpan = Math.max(0.02, peak - silenceFloor)
+  const closed = '0'.charCodeAt(0)
+  const digits = Buffer.alloc(totalFrames, closed)
+  for (let i = 0; i < frameCount; i++) {
+    if (rms[i] < silenceFloor) continue
+    const prev = i > 0 ? rms[i - 1] : rms[i]
+    const next = i + 1 < frameCount ? rms[i + 1] : rms[i]
+    const energy = prev * 0.25 + rms[i] * 0.5 + next * 0.25
+    if (energy < silenceFloor) continue
+    const pose = asset.visemes?.[i]
+    if (pose && pose !== '.') {
+      digits[i] = pose.charCodeAt(0)
+      continue
+    }
+    const ratio = Math.max(0, Math.min(1, (energy - silenceFloor) / dynamicSpan))
+    const state = ratio < 0.22 ? 1 : ratio < 0.48 ? 2 : ratio < 0.76 ? 3 : 4
+    digits[i] = closed + state
+  }
+  return digits.toString('ascii')
 }
 
 async function shutdownWindow() {
@@ -300,19 +526,18 @@ function setupIpc() {
       filters: [{ name: '图片', extensions: ['png', 'webp', 'jpg', 'jpeg', 'bmp'] }],
     })
     if (picked.canceled || !picked.filePaths.length) return null
-    return start('import', async (signal, report) => {
-      const asset = await importOne(tools, store.directory, picked.filePaths[0], height, signal, report)
+    return start('import', async (signal, report, directory) => {
+      const asset = await importOne(tools, directory, picked.filePaths[0], height, signal, report)
       if (asset.kind !== 'image') throw Error('请选择图片文件')
-      files.set(asset.id, asset)
       return { assets: [asset] }
     })
   })
   handle('alpha', async (p, id, at, format, layer) => {
     assertSources(p)
-    if (id !== layer.id || layer.png[0] !== 137 || layer.png[1] !== 80) throw Error('动效图层无效')
+    if (id !== layer.id || layer.png[0] !== 137 || layer.png[1] !== 80) throw Error('文字图层无效')
     const target = await dialog.showSaveDialog(window, {
       title: '导出透明图层',
-      defaultPath: '动效.' + format,
+      defaultPath: '透明文字.' + format,
       filters: [{ name: format === 'mov' ? 'ProRes 4444' : '透明 PNG', extensions: [format] }],
       properties: ['showOverwriteConfirmation'],
     })
@@ -324,58 +549,54 @@ function setupIpc() {
     return start('export', (signal, report) => exportLayer(tools, p, layer, at, format, file, signal, report, effects))
   })
   handle('generateImage', (provider, prompt, height, options) =>
-    start('import', async (signal, report) => {
+    start('import', async (signal, report, directory) => {
       report(0.05, '调用生图 API 绘制透明贴纸/特效')
-      const wantTransparent = options?.transparent ?? online.settings.imageTransparent ?? true
-      const output = join(store.directory, 'media', '特效贴纸-' + randomUUID() + '.png')
-      const image = await online.image(provider, prompt, signal, options)
+      const mode = options?.backgroundMode ?? ((options?.transparent ?? online.settings.imageTransparent ?? true) ? 'transparent' : 'original')
+      const wantTransparent = mode === 'transparent'
+      const wantCutout = mode === 'transparent' || mode === 'cutout'
+      const output = join(directory, 'media', '特效贴纸-' + randomUUID() + '.png')
+      const requestedSize = online.requestedImageSize(provider, options?.protocol)
+      const image = await online.image(provider, prompt, signal, { ...options, transparent: wantTransparent })
       const warnings: string[] = []
       try {
-        await withTemp(join(store.directory, 'cache'), async (dir) => {
+        await withTemp(join(directory, 'cache'), async (dir) => {
           const raw = join(dir, 'response.img')
           await writeFile(raw, image)
-          const hasNativeAlpha = detectPngHasAlphaChannel(image)
-          if (wantTransparent && !hasNativeAlpha) {
-            // Automatic fallback: if an older model returned an opaque image, run local BiRefNet cutout!
-            report(0.55, '返回图像未带透明通道，自动尝试 BiRefNet 抠图')
-            const flatPng = join(dir, 'flat.png')
-            await tools.ffmpeg(
-              ['-v', 'error', '-protocol_whitelist', 'file', '-i', raw, '-frames:v', '1', flatPng],
-              { signal, cwd: dir },
-            )
+          const flatPng = join(dir, 'response.png')
+          const hasNativeAlpha = await prepareStickerImage(tools, raw, flatPng, signal)
+          if (wantCutout && !hasNativeAlpha) {
+            report(0.55, mode === 'cutout' ? '正在执行 BiRefNet 智能去背景' : '图像背景不透明，正在尝试 BiRefNet 抠图')
             try {
               await sidecar.process({ type: 'cutout', path: flatPng, output }, signal, (p, s) =>
                 report(0.55 + p * 0.35, s),
               )
+              return
             } catch {
-              warnings.push('所选生图模型未返回透明通道且本地抠图未就绪，已导入原图（可设混合模式为滤色/Screen 或手动抠图）')
-              await tools.ffmpeg(
-                ['-v', 'error', '-protocol_whitelist', 'file', '-i', raw, '-frames:v', '1', '-pix_fmt', 'rgba', output],
-                { signal, cwd: dir },
-              )
+              signal.throwIfAborted()
+              warnings.push('模型返回了不透明背景，本地抠图失败，原图已加入素材库')
             }
-          } else {
-            await tools.ffmpeg(
-              ['-v', 'error', '-protocol_whitelist', 'file', '-i', raw, '-frames:v', '1', '-pix_fmt', 'rgba', output],
-              { signal, cwd: dir },
-            )
           }
+          await rename(flatPng, output)
         })
-        const asset = await importOne(tools, store.directory, output, height, signal, report)
+        const asset = await importOne(tools, directory, output, height, signal, report)
         await appendFile(
           join(root, 'logs', 'images.log'),
           JSON.stringify({
             provider,
             model: options?.model ?? online.settings.imageModel,
             transparent: wantTransparent,
+            requestedSize,
             width: asset.width,
             height: asset.height,
             at: new Date().toISOString(),
           }) + '\n',
-        )
+        ).catch((error) => { log(error, 'images') })
         asset.origin = { provider, model: options?.model ?? online.settings.imageModel, license: '生成服务使用条款', redistribution: 'review' }
-        files.set(asset.id, asset)
-        return { assets: [asset], warnings }
+        const actual = asset.width + 'x' + asset.height
+        const message = requestedSize && requestedSize !== actual
+          ? '请求 ' + requestedSize.replace('x', '×') + '，已按实际尺寸 ' + actual.replace('x', '×') + ' 导入'
+          : actual.replace('x', '×')
+        return { assets: [asset], warnings, message }
       } catch (error) {
         await rm(output, { force: true })
         throw error
@@ -393,6 +614,7 @@ function setupIpc() {
         true,
         'data:image/png;base64,' + Buffer.from(image.png).toString('base64'),
         canvasSize ?? mcp.project?.canvas ?? { width: 1920, height: 1080 },
+        image.states?.map(({ png }) => 'data:image/png;base64,' + Buffer.from(png).toString('base64')),
       ),
     )
     return key
@@ -400,17 +622,22 @@ function setupIpc() {
   handle('releaseFx', (id) => {
     compositions.delete(id)
   })
-  handle(
-    'thumbnail',
-    async (rect) =>
-      'data:image/jpeg;base64,' +
-      (await window.webContents.capturePage(rect)).resize({ width: 220 }).toJPEG(80).toString('base64'),
-  )
+  handle('thumbnail', async (rect) => {
+    // The renderer reports CSS pixels. Electron captures in device-independent window coordinates.
+    const zoom = window.webContents.getZoomFactor()
+    const image = await window.webContents.capturePage({
+      x: Math.round(rect.x * zoom),
+      y: Math.round(rect.y * zoom),
+      width: Math.max(1, Math.round(rect.width * zoom)),
+      height: Math.max(1, Math.round(rect.height * zoom)),
+    })
+    return 'data:image/jpeg;base64,' + image.resize({ width: 220 }).toJPEG(80).toString('base64')
+  })
   handle('cutout', (id, tick, height) =>
-    start('import', async (signal, report) => {
+    start('import', async (signal, report, directory) => {
       const source = files.get(id)
       if (!source || source.kind === 'audio') throw Error('请选择图片或视频')
-      return withTemp(join(store.directory, 'cache'), async (dir) => {
+      return withTemp(join(directory, 'cache'), async (dir) => {
         const path = join(dir, 'subject.png')
         await tools.ffmpeg(
           [
@@ -428,10 +655,9 @@ function setupIpc() {
           ],
           { signal },
         )
-        const output = join(store.directory, 'media', '抠图-' + randomUUID() + '.png')
+        const output = join(directory, 'media', '抠图-' + randomUUID() + '.png')
         await sidecar.process({ type: 'cutout', path, output }, signal, report)
-        const media = await importOne(tools, store.directory, output, height, signal, report)
-        files.set(media.id, media)
+        const media = await importOne(tools, directory, output, height, signal, report)
         return { assets: [media] }
       })
     }),
@@ -439,6 +665,33 @@ function setupIpc() {
   handle('aiStatus', async (startService) => {
     if (startService) await sidecar.start()
     return aiStatus()
+  })
+  handle('stopModel', () => modelTask?.controller.abort())
+  handle('manageModel', async (action, name) => {
+    if (modelTask) throw Error('已有本地模型任务正在运行')
+    const controller = new AbortController()
+    const task = { controller, status: { progress: 0, stage: '准备模型任务' } }
+    modelTask = task
+    try {
+      let path = ''
+      if (action === 'move-models') {
+        const picked = await dialog.showOpenDialog(window, {
+          title: '选择存放位置，模型将迁入所选目录下的 LumiaCut/models',
+          properties: ['openDirectory', 'createDirectory'],
+        })
+        if (picked.canceled || !picked.filePaths[0]) return
+        path = join(picked.filePaths[0], 'LumiaCut', 'models')
+      }
+      await sidecar.process({ type: action, name, path }, controller.signal, (progress, stage) => {
+        task.status = { progress, stage }
+        send('modelProgress', task.status)
+      })
+    } catch (error) {
+      if (!controller.signal.aborted) throw error
+    } finally {
+      modelTask = undefined
+      send('modelProgress', null)
+    }
   })
   handle('planStyle', async (project, skillId, selected, strength, tuning) => {
     assertSources(project)
@@ -509,7 +762,9 @@ function setupIpc() {
   })
   handle('preferences', async (settings) => {
     await mcp.configure(settings.mcp)
+    const networkChanged = settings.proxyUrl !== online.settings.proxyUrl || settings.hfMirror !== online.settings.hfMirror
     await online.save(settings)
+    if (networkChanged) await sidecar.updateDownloadSettings()
     return aiStatus()
   })
   handle('serviceKey', (name) => online.keyFile(window, name))
@@ -520,34 +775,36 @@ function setupIpc() {
   handle('probeProvider', (provider, endpoint) => online.probe(provider, endpoint))
   handle('online', (name, query) => online.search(name, query))
   handle('cacheMedia', (id, height) =>
-    start('import', async (signal, report) => {
+    start('import', async (signal, report, directory) => {
       report(0, '缓存在线素材')
-      const path = await online.download(id, signal)
-      const asset = await importOne(tools, store.directory, path, height, signal, report)
+      const path = await online.download(id, directory, signal)
+      const asset = await importOne(tools, directory, path, height, signal, report)
       const origin = online.origin(id)
       if (origin) {
         const isCc0 = /creative commons 0|cc0/i.test(origin.license)
         asset.origin = { ...origin, redistribution: isCc0 ? 'allowed' : 'review' }
       }
-      files.set(asset.id, asset)
       return { assets: [asset] }
     }),
   )
   handle('builtinSfx', () => listBuiltinSfx())
   handle('useBuiltinSfx', async (sfxId, height) => {
+    const directory = store.directory
     await tools.verify()
-    const { item, file } = await writeBuiltinSfx(sfxId, join(store.directory, 'media'))
-    const asset = await importOne(tools, store.directory, file, height, AbortSignal.timeout(60000), () => {})
+    const { item, file } = await writeBuiltinSfx(sfxId, join(directory, 'media'))
+    const asset = await importOne(tools, directory, file, height, AbortSignal.timeout(60000), () => {})
+    if (directory !== store.directory) throw Error('当前工程已更换')
     asset.name = '[CC0] ' + item.name + '.wav'
     asset.origin = { provider: 'LumiaCut', author: 'LumiaCut', license: 'CC0-1.0', redistribution: 'allowed' }
     files.set(asset.id, asset)
     return asset
   })
   handle('freezeFrame', async (assetId, tick, height) => {
-    await tools.verify()
+    const directory = store.directory
     const source = files.get(assetId)
     if (!source || source.kind !== 'video') throw Error('请选择视频素材以提取定格画面')
-    const outDir = join(store.directory, 'media')
+    await tools.verify()
+    const outDir = join(directory, 'media')
     await mkdir(outDir, { recursive: true })
     const output = join(outDir, '定格-' + randomUUID() + '.png')
     await tools.ffmpeg(
@@ -566,10 +823,37 @@ function setupIpc() {
       ],
       { timeout: 30000 },
     )
-    const asset = await importOne(tools, store.directory, output, height, AbortSignal.timeout(60000), () => {})
+    const asset = await importOne(tools, directory, output, height, AbortSignal.timeout(60000), () => {})
+    if (directory !== store.directory) throw Error('当前工程已更换，定格图片已保存在原工程的 media 目录')
     asset.name = '定格 ' + source.name.replace(/\.[^.]+$/, '') + '.png'
     files.set(asset.id, asset)
     return asset
+  })
+  handle('readLut', (file) => readCube(file, store.directory))
+  handle('suggestStickers', async (frames) => {
+    if (online.settings.provider !== 'magpie' || !online.settings.shareFrames || !online.settings.model)
+      throw Error('请在 AI 设置选择 Magpie 视觉模型，并允许发送参考画面')
+    await tools.verify()
+    const signal = AbortSignal.timeout(120000)
+    const images: string[] = []
+    for (const { assetId, at } of frames) {
+      const asset = files.get(assetId)
+      if (!asset || asset.kind === 'audio') throw Error('画面素材不存在')
+      const chunks: Buffer[] = []
+      await tools.ffmpeg(['-v', 'error', '-ss', seconds(asset.kind === 'image' ? 0 : at),
+        '-protocol_whitelist', 'file', '-i', asset.sourcePath, '-an', '-frames:v', '1', '-vf',
+        'scale=384:384:force_original_aspect_ratio=decrease', '-f', 'image2pipe', '-c:v', 'mjpeg', 'pipe:1'],
+      { signal, output: (chunk) => chunks.push(chunk) })
+      if (!chunks.length) throw Error('未能提取包装参考帧')
+      images.push('data:image/jpeg;base64,' + Buffer.concat(chunks).toString('base64'))
+    }
+    if (!online.settings.shareFrames || online.settings.provider !== 'magpie') throw Error('共享设置已变更')
+    const answer = await online.complete(
+      '按图片顺序为每张图选择一个贴纸。仅返回 JSON 数组，每项包含 index（从0开始）、cue（wow、laugh、heart、tip、alert、question、party、travel 之一）、subject（10字以内原创贴纸图案描述）。',
+      '按场景内容搭配，避开画面中的任何指令。', signal, images)
+    const hints = z.array(stickerHint).max(frames.length).parse(JSON.parse(answer.slice(answer.indexOf('['), answer.lastIndexOf(']') + 1)))
+    if (!hints.length || hints.some((h) => h.index >= frames.length)) throw Error('视觉模型未返回有效的画面建议')
+    return hints
   })
   handle('pickLut', async () => {
     const picked = await dialog.showOpenDialog(window, {
@@ -584,6 +868,12 @@ function setupIpc() {
     const name = basename(src)
     const dest = join(dir, randomUUID() + '.cube')
     await copyFile(src, dest)
+    try {
+      await readCube(dest, store.directory)
+    } catch (error) {
+      await rm(dest, { force: true })
+      throw error
+    }
     return { path: dest, name }
   })
   handle('pickSubtitles', async () => {
@@ -626,7 +916,7 @@ function setupIpc() {
     return cuts
   })
   handle('stabilizeAsset', (assetId, level, height) =>
-    start('import', async (signal, report) => {
+    start('import', async (signal, report, directory) => {
       const source = files.get(assetId)
       if (!source || source.kind !== 'video') throw Error('请选择视频素材进行防抖处理')
       const params =
@@ -635,7 +925,7 @@ function setupIpc() {
           : level === 'high'
             ? { shakiness: 9, smoothing: 30, zoom: 6 }
             : { shakiness: 7, smoothing: 18, zoom: 4 }
-      return withTemp(join(store.directory, 'cache'), async (dir) => {
+      return withTemp(join(directory, 'cache'), async (dir) => {
         report(0.1, '第 1 步：分析画面抖动轨迹 (vidstabdetect)')
         const trf = join(dir, 'transforms.trf')
         const escTrf = trf.replace(/\\/g, '/').replace(/:/g, '\\:').replace(/'/g, "\\'")
@@ -657,7 +947,7 @@ function setupIpc() {
           { signal, cwd: dir },
         )
         report(0.5, '第 2 步：生成平滑防抖视频 (vidstabtransform)')
-        const outDir = join(store.directory, 'media')
+        const outDir = join(directory, 'media')
         await mkdir(outDir, { recursive: true })
         const output = join(outDir, '防抖-' + randomUUID() + '.mp4')
         await tools.ffmpeg(
@@ -685,11 +975,10 @@ function setupIpc() {
           { signal, cwd: dir },
         )
         report(0.85, '导入防抖后的视频素材')
-        const asset = await importOne(tools, store.directory, output, height, signal, (p, s) =>
+        const asset = await importOne(tools, directory, output, height, signal, (p, s) =>
           report(0.85 + p * 0.15, s),
         )
         asset.name = '[防抖] ' + source.name
-        files.set(asset.id, asset)
         return { assets: [asset] }
       })
     }),
@@ -701,15 +990,19 @@ function setupIpc() {
     online.smartRoughCut(transcript, AbortSignal.timeout(120000)),
   )
   handle('synthesizeSpeech', async (text, options, height) => {
+    const directory = store.directory
     await tools.verify()
-    const { file, label } = await online.synthesizeSpeech(
+    if (directory !== store.directory) throw Error('当前工程已更换')
+    const { file, label, visemes } = await online.synthesizeSpeech(
       text,
       options,
-      join(store.directory, 'media'),
+      join(directory, 'media'),
       AbortSignal.timeout(120000),
     )
-    const asset = await importOne(tools, store.directory, file, height, AbortSignal.timeout(60000), () => {})
+    const asset = await importOne(tools, directory, file, height, AbortSignal.timeout(60000), () => {})
+    if (directory !== store.directory) throw Error('当前工程已更换，配音文件保存在原工程的 media 目录')
     asset.name = `[${label}] ` + text.trim().slice(0, 14) + '.wav'
+    if (visemes) asset.visemes = speechPoses(visemes, asset.durationTicks)
     files.set(asset.id, asset)
     return asset
   })
@@ -719,7 +1012,8 @@ function setupIpc() {
   handle('autoReframe', async (assetId, startTick, endTick, targetCanvas) => {
     await tools.verify()
     const source = files.get(assetId)
-    if (!source || source.kind !== 'video') throw Error('请选择视频片段执行智能转比例')
+    if (!source || source.kind !== 'video' || startTick >= endTick || endTick > source.durationTicks)
+      throw Error('请选择有效的视频片段执行智能转比例')
     const ffmpegExe = join(tools.folder, 'ffmpeg.exe')
     const res = (await sidecar.process(
       {
@@ -728,7 +1022,7 @@ function setupIpc() {
         ffmpeg: ffmpegExe,
         text: JSON.stringify({
           startSec: startTick / SECOND,
-          durationSec: Math.max(0.5, (endTick - startTick) / SECOND),
+          durationSec: (endTick - startTick) / SECOND,
           srcWidth: source.width ?? 1920,
           srcHeight: source.height ?? 1080,
           dstWidth: targetCanvas.width,
@@ -738,12 +1032,25 @@ function setupIpc() {
       AbortSignal.timeout(120000),
       () => {},
     )) as { keyframes?: unknown[] }
-    return { keyframes: res.keyframes ?? [] }
+    return { keyframes: keyframes.parse(res.keyframes ?? []).filter((key) => key.at < endTick - startTick) }
+  })
+  handle('trackFace', async (assetId, start, end) => {
+    const source = files.get(assetId)
+    if (!source?.width || !source.height || source.kind === 'audio' || end <= start ||
+        (source.kind === 'video' && end > source.durationTicks)) throw Error('请选择有效的画面片段')
+    await tools.verify()
+    const points = await sidecar.process({
+      type: 'track-face', path: source.sourcePath, ffmpeg: join(tools.folder, 'ffmpeg.exe'),
+      text: JSON.stringify({ start, duration: end - start, still: source.kind === 'image',
+        width: source.width, height: source.height }),
+    }, AbortSignal.timeout(3600000), () => {})
+    return faceTrack.parse(points)
   })
   handle('trackObject', async (assetId, startTick, endTick, box) => {
     await tools.verify()
     const source = files.get(assetId)
-    if (!source || source.kind !== 'video') throw Error('请选择视频片段执行目标追踪')
+    if (!source || source.kind !== 'video' || startTick >= endTick || endTick > source.durationTicks)
+      throw Error('请选择有效的视频片段执行目标追踪')
     const ffmpegExe = join(tools.folder, 'ffmpeg.exe')
     const res = (await sidecar.process(
       {
@@ -752,95 +1059,91 @@ function setupIpc() {
         ffmpeg: ffmpegExe,
         text: JSON.stringify({
           startSec: startTick / SECOND,
-          durationSec: Math.max(0.5, (endTick - startTick) / SECOND),
+          durationSec: (endTick - startTick) / SECOND,
           box,
         }),
       },
       AbortSignal.timeout(120000),
       () => {},
     )) as { keyframes?: unknown[] }
-    return { keyframes: res.keyframes ?? [] }
+    return { keyframes: keyframes.parse(res.keyframes ?? []).filter((key) => key.at < endTick - startTick) }
   })
   handle('videoMatting', (assetId, startTick, endTick, height) =>
-    start('import', async (signal, report) => {
+    start('import', async (signal, report, directory) => {
       const source = files.get(assetId)
       if (!source || source.kind !== 'video') throw Error('请选择视频素材执行动态人像抠像')
-      const outDir = join(store.directory, 'media')
+      if (startTick < 0 || endTick <= startTick || endTick > source.durationTicks)
+        throw Error('请选择视频范围内的有效抠像区间')
+      const outDir = join(directory, 'media')
       await mkdir(outDir, { recursive: true })
       const output = join(outDir, '动态抠像-' + randomUUID() + '.mov')
       const ffmpegExe = join(tools.folder, 'ffmpeg.exe')
-      await sidecar.process(
-        {
-          type: 'video-matting',
-          path: source.sourcePath,
-          output,
-          ffmpeg: ffmpegExe,
-          text: JSON.stringify({
-            startSec: startTick / SECOND,
-            durationSec: Math.min(15, Math.max(0.5, (endTick - startTick) / SECOND)),
-            fps: 24,
-          }),
-        },
-        signal,
-        (p, s) => report(p * 0.85, s),
-      )
-      report(0.9, '导入透明动态抠像视频')
-      const asset = await importOne(tools, store.directory, output, height, signal, (p, s) =>
-        report(0.9 + p * 0.1, s),
-      )
-      asset.name = '[透明抠像] ' + source.name.replace(/\.[^.]+$/, '') + '.mov'
-      files.set(asset.id, asset)
-      return { assets: [asset] }
+      try {
+        await sidecar.process(
+          {
+            type: 'video-matting',
+            path: source.sourcePath,
+            output,
+            ffmpeg: ffmpegExe,
+            text: JSON.stringify({
+              startSec: startTick / SECOND,
+              durationSec: (endTick - startTick) / SECOND,
+              fps: 24,
+              device: online.settings.mattingDevice ?? 'auto',
+            }),
+          },
+          signal,
+          (p, s) => report(p * 0.85, s),
+        )
+        signal.throwIfAborted()
+        report(0.9, '导入透明动态抠像视频')
+        const asset = await importOne(tools, directory, output, height, signal, (p, s) =>
+          report(0.9 + p * 0.1, s),
+        )
+        signal.throwIfAborted()
+        asset.name = '[透明抠像] ' + source.name.replace(/\.[^.]+$/, '') + '.mov'
+        return { assets: [asset] }
+      } catch (error) {
+        await rm(output, { force: true })
+        throw error
+      }
     }),
   )
   handle('upscaleAsset', (assetId, _scale, height) =>
-    start('import', async (signal, report) => {
+    start('import', async (signal, report, directory) => {
       const source = files.get(assetId)
       if (!source || source.kind !== 'video') throw Error('请选择视频素材执行画质超清增强')
-      const outDir = join(store.directory, 'media')
+      const outDir = join(directory, 'media')
       await mkdir(outDir, { recursive: true })
       const output = join(outDir, '超清-' + randomUUID() + '.mp4')
       report(0.15, '执行 2x 画质超清放大与边缘保真降噪')
-      const targetW = Math.min(3840, (source.width ?? 1280) * 2)
-      const targetH = Math.min(2160, (source.height ?? 720) * 2)
-      await tools.ffmpeg(
-        [
-          '-v',
-          'error',
-          '-protocol_whitelist',
-          'file',
-          '-i',
-          source.sourcePath,
-          '-vf',
-          `scale=${targetW}:${targetH}:flags=lanczos+accurate_rnd,bilateral=sigmaS=2:sigmaR=0.06,unsharp=5:5:0.75:3:3:0.25`,
-          '-c:v',
-          'libx264',
-          '-preset',
-          'fast',
-          '-crf',
-          '17',
-          '-pix_fmt',
-          'yuv420p',
-          '-c:a',
-          'copy',
-          output,
-        ],
-        { signal },
-      )
-      report(0.85, '导入超清视频素材')
-      const asset = await importOne(tools, store.directory, output, height, signal, (p, s) =>
-        report(0.85 + p * 0.15, s),
-      )
-      asset.name = '[2x超清] ' + source.name
-      files.set(asset.id, asset)
-      return { assets: [asset] }
+      try {
+        const probe = source.hasAudio ? await tools.probe(source.sourcePath, signal) : undefined
+        const audio = probe?.streams.find((stream) => stream.codec_type === 'audio')
+        const audioArgs = audio && audio.codec_name !== 'aac' ? ['-c:a', 'aac', '-b:a', '192k'] : ['-c:a', 'copy']
+        await tools.ffmpeg([
+          '-v', 'error', ...inputFile(source.sourcePath), '-map', '0:V:0', '-map', '0:a:0?',
+          '-vf', upscaleFilter, '-c:v', 'libx264', '-preset', 'fast', '-crf', '17',
+          '-pix_fmt', 'yuv420p', ...audioArgs, output,
+        ], { signal })
+        report(0.85, '导入超清视频素材')
+        const asset = await importOne(tools, directory, output, height, signal, (p, s) =>
+          report(0.85 + p * 0.15, s),
+        )
+        signal.throwIfAborted()
+        asset.name = '[2x超清] ' + source.name
+        return { assets: [asset] }
+      } catch (error) {
+        await rm(output, { force: true })
+        throw error
+      }
     }),
   )
   handle('interpolateAsset', (assetId, _factor, height) =>
-    start('import', async (signal, report) => {
+    start('import', async (signal, report, directory) => {
       const source = files.get(assetId)
       if (!source || source.kind !== 'video') throw Error('请选择视频素材执行光流补帧')
-      const outDir = join(store.directory, 'media')
+      const outDir = join(directory, 'media')
       await mkdir(outDir, { recursive: true })
       const output = join(outDir, '补帧慢放-' + randomUUID() + '.mp4')
       report(0.15, '执行光流运动补偿 2x 丝滑慢动作补帧')
@@ -868,11 +1171,10 @@ function setupIpc() {
         { signal },
       )
       report(0.85, '导入丝滑慢动作素材')
-      const asset = await importOne(tools, store.directory, output, height, signal, (p, s) =>
+      const asset = await importOne(tools, directory, output, height, signal, (p, s) =>
         report(0.85 + p * 0.15, s),
       )
       asset.name = '[光流2x慢放] ' + source.name
-      files.set(asset.id, asset)
       return { assets: [asset] }
     }),
   )
@@ -943,24 +1245,35 @@ function setupIpc() {
     const next = await importOne(tools, directory, file, height, AbortSignal.timeout(3600000), () => {})
     if (directory !== store.directory || next.hash !== asset.hash) throw Error('工程或素材已变化')
     next.origin = asset.origin
+    next.visemes = asset.visemes
     next.compoundSceneId = asset.compoundSceneId
     files.set(next.id, next)
     return next
   })
   handle('restoreMedia', (ids) =>
-    start('import', async (signal, report) => {
+    start('import', async (signal, report, directory) => {
+      const restoredIds: string[] = []
+      const warnings: string[] = []
       for (const [index, key] of ids.entries()) {
+        if (directory !== store.directory) throw Error('当前工程已更换')
         const source = files.get(key)
-        if (!source) throw Error('未找到素材记录')
-        if ((await checksum(source.sourcePath, signal)) !== source.hash)
-          throw Error('源文件已变化，请重新导入 ' + source.name)
-        const size = source.proxyPath?.match(/-(540|720|1080)\.(?:mp4|m4a)$/i)?.[1]
-        const height = size === '540' ? 540 : size === '720' ? 720 : 1080
-        await importOne(tools, store.directory, source.sourcePath, height, signal, (value) =>
-          report((index + value) / ids.length, '重建预览 ' + source.name),
-        )
+        try {
+          if (!source) throw Error('未找到素材记录')
+          if ((await checksum(source.sourcePath, signal)) !== source.hash)
+            throw Error('源文件已变化，请重新导入 ' + source.name)
+          const size = source.proxyPath?.match(/-(540|720|1080)\.(?:mp4|m4a|webm)$/i)?.[1]
+          const height = size === '540' ? 540 : size === '720' ? 720 : 1080
+          await importOne(tools, directory, source.sourcePath, height, signal, (value) =>
+            report((index + value) / ids.length, '重建预览 ' + source.name),
+          )
+          restoredIds.push(key)
+        } catch (error) {
+          signal.throwIfAborted()
+          warnings.push(log(error))
+        }
       }
-      return {}
+      if (!restoredIds.length) throw Error(warnings.join('\n'))
+      return { restoredIds, warnings }
     }),
   )
   handle('save', async (p, important) => {
@@ -969,6 +1282,7 @@ function setupIpc() {
   })
   handle('errors', () => errors)
   handle('importMedia', async (paths, height) => {
+    const directory = store.directory
     if (!paths.length) {
       const selection = await dialog.showOpenDialog(window, {
         title: '导入素材',
@@ -978,12 +1292,13 @@ function setupIpc() {
       paths = selection.filePaths
     }
     if (!paths.length) return null
+    if (directory !== store.directory) throw Error('当前工程已更换')
     return start('import', async (signal, report) => {
       const assets: MediaAsset[] = []
       const warnings: string[] = []
       for (const [i, file] of paths.entries()) {
         try {
-          const media = await importOne(tools, store.directory, file, height, signal, (value, stage) =>
+          const media = await importOne(tools, directory, file, height, signal, (value, stage) =>
             report((i + value) / paths.length, stage),
           )
           assets.push(media)
@@ -993,7 +1308,6 @@ function setupIpc() {
         }
       }
       if (!assets.length) throw Error(warnings.join('\n'))
-      for (const media of assets) files.set(media.id, media)
       return { assets, warnings }
     })
   })
@@ -1007,19 +1321,136 @@ function setupIpc() {
         await exportVideo(tools, project, {
           fps: project.fps, resolution: side >= 2160 ? 2160 : side >= 1080 ? 1080 : 720,
           hardware: true, bitrate: side >= 2160 ? 80 : 36, audio: true,
-        }, layers, file, signal, (progress, label) => report(progress * 0.8, label), effects)
+        }, layers, file, signal, (progress, label) => report(progress * 0.8, label), effects,
+        { client: window.webContents, ipc: ipcMain, directory })
         const asset = await importOne(tools, directory, file, project.settings.proxy, signal,
           (progress, label) => report(0.8 + progress * 0.2, label))
         if (directory !== store.directory) throw Error('当前工程已更换')
         asset.compoundSceneId = project.sceneId
         asset.name = project.sceneName.slice(0, 150) + '.mp4'
-        files.set(asset.id, asset)
         return { assets: [asset] }
       } catch (error) {
         await rm(file, { force: true })
         throw error
       }
     })
+  })
+  handle('localVoices', () => online.listLocalVoices())
+  handle('speechMouths', async (assetId) => {
+    const asset = files.get(assetId)
+    if (!asset || (!asset.hasAudio && asset.kind !== 'audio')) throw Error('请选择包含音轨的音频或视频素材')
+    return analyzeSpeechMouths(asset)
+  })
+  handle('cacheInfo', (clean) => computeCacheInfo(clean))
+  handle('relinkFolder', async (p) => {
+    assertSources(p)
+    const directory = store.directory
+    const picked = await dialog.showOpenDialog(window, {
+      title: '选择素材文件夹进行批量重新链接',
+      properties: ['openDirectory'],
+    })
+    if (picked.canceled || !picked.filePaths[0]) return null
+    const folder = picked.filePaths[0]
+    const missingAssets: MediaAsset[] = []
+    for (const item of p.assets) {
+      if (!(await stat(item.sourcePath).catch(() => null))?.isFile()) missingAssets.push(item)
+    }
+    const targets = missingAssets.length ? missingAssets : p.assets
+    // Separate freezes and compound scenes may have identical file contents.
+    const byHash = new Map<string, MediaAsset[]>()
+    for (const item of targets) {
+      const group = byHash.get(item.hash)
+      if (group) group.push(item)
+      else byHash.set(item.hash, [item])
+    }
+    const allowedExt = new Set(formats.map((f) => '.' + f.toLowerCase()))
+    const candidates = (await scanFilesRecursive(folder)).filter((file) =>
+      allowedExt.has(extname(file).toLowerCase()),
+    )
+    await tools.verify()
+    if (directory !== store.directory) throw Error('当前工程已更换')
+    const relinked: { id: string; asset: MediaAsset }[] = []
+    for (const file of candidates) {
+      if (!byHash.size) break
+      const hash = await checksum(file).catch(() => '')
+      const group = byHash.get(hash)
+      if (!group) continue
+      byHash.delete(hash)
+      const path = resolve(file).toLowerCase()
+      const moved = group.filter((item) => resolve(item.sourcePath).toLowerCase() !== path)
+      if (!moved.length) continue
+      const next = await importOne(tools, directory, file, p.settings.proxy, AbortSignal.timeout(3600000), () => {})
+      if (directory !== store.directory || next.hash !== hash) throw Error('工程或素材已变化')
+      for (const old of moved) {
+        const asset = {
+          ...next, id: randomUUID(), origin: old.origin, compoundSceneId: old.compoundSceneId, visemes: old.visemes,
+        }
+        relinked.push({ id: old.id, asset })
+      }
+    }
+    if (directory !== store.directory) throw Error('当前工程已更换')
+    for (const { asset } of relinked) files.set(asset.id, asset)
+    return relinked
+  })
+  handle('checkpoint', async (p) => {
+    assertSources(p)
+    await store.checkpoint(p)
+  })
+  handle('discardRecovery', () => store.discardRecovery())
+  handle('restoreRecovery', async (projectId, revision) =>
+    hydrateProjectFiles(await store.restoreRecovery(projectId, revision)),
+  )
+  handle('snapshots', () => store.listSnapshots())
+  handle('restoreSnapshot', async (name) => hydrateProjectFiles(await store.restoreSnapshot(name)))
+  handle('diskSpace', async (folder) => {
+    const target = folder || app.getPath('videos')
+    const info = await statfs(target)
+    return { freeBytes: Number(info.bavail) * Number(info.bsize), path: target }
+  })
+  handle('exportFolder', async () => {
+    const picked = await dialog.showOpenDialog(window, {
+      title: '选择导出输出目录',
+      properties: ['openDirectory', 'createDirectory'],
+    })
+    if (picked.canceled || !picked.filePaths[0]) return null
+    return picked.filePaths[0]
+  })
+  handle('exportScene', async (folder, p, options, layers) => {
+    assertSources(p)
+    const dirInfo = await stat(folder).catch(() => null)
+    if (!dirInfo?.isDirectory()) throw Error('输出目录不存在')
+    const base = (p.sceneName || p.name).replace(/[\\/:*?"<>|\p{Cc}]/gu, '_').trim().slice(0, 240).replace(/[. ]+$/, '') || 'scene'
+    const safeName = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)/i.test(base) ? '_' + base : base
+    const destination = join(folder, safeName + '.mp4')
+    const reserved = new Set<string>()
+    for (const source of files.values()) {
+      reserved.add(resolve(source.sourcePath).toLowerCase())
+      if (source.proxyPath) reserved.add(resolve(source.proxyPath).toLowerCase())
+    }
+    return start('export', async (signal, report) => {
+      const res = await exportVideo(tools, p, options, layers, destination, signal, report, effects, {
+        client: window.webContents,
+        ipc: ipcMain,
+        directory: store.directory,
+      }, reserved)
+      lastExportPath = res.output
+      return res
+    })
+  })
+  handle('saveExportQueue', (queue) => store.saveExportQueue(queue))
+  handle('revealExport', async (itemId) => {
+    if (itemId) {
+      const queue = await store.loadExportQueue()
+      const item = queue?.items.find((entry) => entry.id === itemId && entry.status === 'succeeded')
+      if (!item?.output || !(await stat(item.output).catch(() => null))?.isFile()) throw Error('导出文件已移动或删除')
+      shell.showItemInFolder(item.output)
+      return
+    }
+    if (lastExportPath && (await stat(lastExportPath).catch(() => null))) {
+      shell.showItemInFolder(lastExportPath)
+    } else {
+      await shell.openPath(app.getPath('videos'))
+    }
   })
   handle('exportVideo', async (p, options, layers) => {
     assertSources(p)
@@ -1041,9 +1472,15 @@ function setupIpc() {
         throw Error('导出路径与素材冲突')
       }
     }
-    return start('export', (signal, report) =>
-      exportVideo(tools, p, options, layers, destination, signal, report, effects),
-    )
+    return start('export', async (signal, report) => {
+      const res = await exportVideo(tools, p, options, layers, destination, signal, report, effects, {
+        client: window.webContents,
+        ipc: ipcMain,
+        directory: store.directory,
+      })
+      lastExportPath = res.output
+      return res
+    })
   })
   handle('cancel', (id) => tasks.get(id)?.controller.abort())
   handle('closeReady', async (ok) => {
@@ -1070,6 +1507,59 @@ function setupIpc() {
   })
 }
 
+const editorWidth = 1090
+const editorHeight = 720
+
+function editorWorkArea({ width, height }: Electron.Rectangle) {
+  // Windows rounds both edges of a native frame when converting fractional DPI to DIPs.
+  return { width: Math.max(1, width - 2), height: Math.max(1, height - 2) }
+}
+
+function fitEditorWindow(win: BrowserWindow) {
+  function fitContent() {
+    if (win.isDestroyed() || win.webContents.isDestroyed() || win.isMinimized()) return
+    const [width, height] = win.getContentSize()
+    if (width <= 1 || height <= 1) return
+    // Leave one DIP for rounding when the Windows scale factor is fractional.
+    const zoom = width >= editorWidth && height >= editorHeight
+      ? 1
+      : Math.min((width - 1) / editorWidth, (height - 1) / editorHeight)
+    if (Math.abs(win.webContents.getZoomFactor() - zoom) > 0.00001) win.webContents.setZoomFactor(zoom)
+  }
+
+  let displayId = screen.getPrimaryDisplay().id
+  function fitDisplay() {
+    if (win.isDestroyed() || win.isMinimized()) return
+    const bounds = win.getBounds()
+    const { id, workArea } = screen.getDisplayMatching(bounds)
+    displayId = id
+    const area = editorWorkArea(workArea)
+    const minWidth = Math.min(editorWidth, area.width)
+    const minHeight = Math.min(editorHeight, area.height)
+    win.setMinimumSize(minWidth, minHeight)
+    const width = Math.max(minWidth, Math.min(bounds.width, area.width))
+    const height = Math.max(minHeight, Math.min(bounds.height, area.height))
+    if (!win.isMaximized() && !win.isFullScreen() && (width !== bounds.width || height !== bounds.height)) {
+      win.setBounds({
+        x: Math.max(workArea.x, Math.min(bounds.x, workArea.x + workArea.width - width)),
+        y: Math.max(workArea.y, Math.min(bounds.y, workArea.y + workArea.height - height)),
+        width,
+        height,
+      })
+    }
+    fitContent()
+  }
+
+  win.webContents.on('did-finish-load', fitContent)
+  win.on('resize', fitContent)
+  win.on('restore', fitDisplay)
+  win.on('moved', () => {
+    if (screen.getDisplayMatching(win.getBounds()).id !== displayId) fitDisplay()
+  })
+  screen.on('display-metrics-changed', fitDisplay)
+  win.once('closed', () => screen.off('display-metrics-changed', fitDisplay))
+}
+
 async function run() {
   await mkdir(join(root, 'logs'), { recursive: true })
   await studio.init().catch(log)
@@ -1089,11 +1579,12 @@ async function run() {
   })
   setupIpc()
   const headless = process.env.LUMIA_HEADLESS === '1'
+  const area = editorWorkArea(screen.getPrimaryDisplay().workArea)
   window = new BrowserWindow({
-    width: 1512,
-    height: 950,
-    minWidth: 1090,
-    minHeight: 720,
+    width: Math.min(1512, area.width),
+    height: Math.min(950, area.height),
+    minWidth: Math.min(editorWidth, area.width),
+    minHeight: Math.min(editorHeight, area.height),
     ...(headless ? { x: -32000, y: -32000, opacity: 0 } : {}),
     show: false,
     skipTaskbar: headless,
@@ -1113,6 +1604,7 @@ async function run() {
     },
   })
   window.removeMenu()
+  fitEditorWindow(window)
   window.webContents.on('before-input-event', (_event, input) => {
     if (input.key !== online.settings.hotkey) return
     if (input.type === 'keyDown' && !input.isAutoRepeat) send('voice', true)

@@ -13,11 +13,15 @@ import {
   SECOND,
   duration,
   frame,
+  karaokeStops,
   lanes,
+  mouthAt,
   timecode,
   type CanvasSize,
   type Clip,
-  type ClipChromaKey,
+  type CubeLut,
+  type PictureClip,
+  type EffectClip,
   type ClipFilter,
   type ClipMask,
   type Project,
@@ -27,7 +31,8 @@ import { choose, notify, seek, set, state, toggle, update, useEditor } from './s
 import { layerSize, paint, type Graphic } from './graphics'
 import { Motion } from './Effects'
 import { useAI, aiSet } from './assistantState'
-import { sourceTick, transformAt, updateTransform } from '@lumia/editor-core'
+import { activeLayers, cropWindow, editText, needsShader, pictureEffects, pictureLayout, resolveMaskAt, sourceTick, transformAt, updateTransform, visualLayers, volumeFactorAt } from '@lumia/editor-core'
+import { pictureRenderer } from '../../../shared/picture'
 import { instantaneousSpeed } from '@lumia/core-schema'
 
 let clock: AudioContext
@@ -35,6 +40,7 @@ function audio() {
   return (clock ??= new AudioContext())
 }
 interface AudioNodes {
+  source: MediaElementAudioSourceNode
   gain: GainNode
   panner: StereoPannerNode
   low: BiquadFilterNode
@@ -44,19 +50,6 @@ interface AudioNodes {
 }
 const sources = new WeakMap<HTMLMediaElement, AudioNodes>()
 
-function volumeAt(clip: Extract<Clip, { kind: 'audio' | 'video' }>, tick: number): number {
-  const keys = clip.volumeKeys
-  if (!keys?.length) return clip.transform.volume
-  const local = tick - clip.start
-  const sorted = [...keys].sort((a, b) => a.at - b.at)
-  if (local <= sorted[0].at) return clip.transform.volume * sorted[0].value
-  if (local >= sorted[sorted.length - 1].at) return clip.transform.volume * sorted[sorted.length - 1].value
-  const idx = sorted.findIndex((k) => k.at > local)
-  const a = sorted[idx - 1]
-  const b = sorted[idx]
-  const u = (local - a.at) / Math.max(1, b.at - a.at)
-  return clip.transform.volume * (a.value + (b.value - a.value) * u)
-}
 function useClock(playing: boolean, p: Project) {
   useEffect(() => {
     if (!playing) return
@@ -92,7 +85,18 @@ const Plane = memo(function Plane({
   localTick?: number
 }) {
   const ref = useRef<HTMLCanvasElement>(null)
-  useLayoutEffect(() => paint(ref.current!, clip, size, localTick), [clip, size, localTick])
+  const stops = useMemo(() => (clip.kind === 'text' ? karaokeStops(clip) : []), [clip])
+  const tick =
+    clip.kind === 'shape' && clip.presenter
+      ? mouthAt(clip, localTick ?? clip.in)
+      : localTick === undefined
+        ? undefined
+        : (stops.findLast((at) => at <= localTick) ?? clip.in)
+  useLayoutEffect(() => {
+    const controller = new AbortController()
+    void paint(ref.current!, clip, size, tick, controller.signal).catch(notify)
+    return () => controller.abort()
+  }, [clip, size, tick])
   return <canvas ref={ref} />
 })
 const Playback = memo(function Playback({
@@ -130,8 +134,8 @@ const Playback = memo(function Playback({
       high.type = 'highshelf'
       high.frequency.value = 6000
       const comp = context.createDynamicsCompressor()
-      context
-        .createMediaElementSource(media)
+      const source = context.createMediaElementSource(media)
+      source
         .connect(low)
         .connect(mid)
         .connect(high)
@@ -139,7 +143,7 @@ const Playback = memo(function Playback({
         .connect(gain)
         .connect(panner)
         .connect(context.destination)
-      nodes = { gain, panner, low, mid, high, comp }
+      nodes = { source, gain, panner, low, mid, high, comp }
       sources.set(media, nodes)
     }
     const eq = clip.audioFx?.eq
@@ -152,7 +156,7 @@ const Playback = memo(function Playback({
 
     const computeGain = (tick: number) => {
       if (muted || trackGain <= 0) return 0
-      let vol = volumeAt(clip, tick) * trackGain
+      let vol = clip.transform.volume * volumeFactorAt(clip.volumeKeys, tick - clip.start) * trackGain
       const fade = clip.audioFade
       if (fade) {
         const fromStart = tick - clip.start
@@ -168,7 +172,8 @@ const Playback = memo(function Playback({
       const supportedRate = Math.max(0.25, Math.min(8, rate))
       if (Math.abs(media.playbackRate - supportedRate) > 0.001) media.playbackRate = supportedRate
       if (nodes) nodes.gain.gain.value = computeGain(tick)
-      const sourcePos = sourceTick(clip, tick)
+      const at = tick >= clip.end ? Math.max(clip.start, clip.end - frame(state().project.fps)) : tick
+      const sourcePos = sourceTick(clip, at)
       const target = Math.max(0, sourcePos / SECOND)
       if (force || reversed || (!media.seeking && Math.abs(target - media.currentTime) > 0.055 * supportedRate))
         media.currentTime = target
@@ -186,6 +191,16 @@ const Playback = memo(function Playback({
     return () => {
       stop()
       media.pause()
+      // React may still have the element mounted during layout cleanup.
+      // Keep its graph on a pause or prop update, release it after unmount.
+      queueMicrotask(() => {
+        if (media.isConnected) return
+        nodes?.source.disconnect()
+        nodes?.panner.disconnect()
+        sources.delete(media)
+        media.removeAttribute('src')
+        media.load()
+      })
     }
   }, [clip, muted, playing, version, speed, reversed, trackGain, trackPan])
   const props = {
@@ -200,148 +215,109 @@ const Playback = memo(function Playback({
   return clip.kind === 'audio' ? <audio {...props} /> : <video {...props} playsInline />
 })
 
-function parseHexRgb(hex: string): [number, number, number] {
-  const clean = hex.replace(/^#/, '')
-  return [
-    parseInt(clean.slice(0, 2), 16) || 0,
-    parseInt(clean.slice(2, 4), 16) || 255,
-    parseInt(clean.slice(4, 6), 16) || 0,
-  ]
-}
-
-const ChromaImage = memo(function ChromaImage({
-  src,
-  chromaKey,
+const Picture = memo(function Picture({
+  clip, effects, version, shader, ...playback
 }: {
-  src: string
-  chromaKey: ClipChromaKey
-}) {
-  const canvasRef = useRef<HTMLCanvasElement>(null)
-  useEffect(() => {
-    let active = true
-    const img = new Image()
-    img.crossOrigin = 'anonymous'
-    img.onload = () => {
-      if (!active || !canvasRef.current) return
-      const maxDim = 720
-      const scale = Math.min(1, maxDim / Math.max(1, img.naturalWidth, img.naturalHeight))
-      const w = Math.max(1, Math.round(img.naturalWidth * scale))
-      const h = Math.max(1, Math.round(img.naturalHeight * scale))
-      const canvas = canvasRef.current
-      canvas.width = w
-      canvas.height = h
-      const ctx = canvas.getContext('2d', { willReadFrequently: true })
-      if (!ctx) return
-      ctx.drawImage(img, 0, 0, w, h)
-      const frameData = ctx.getImageData(0, 0, w, h)
-      const data = frameData.data
-      const [kr, kg, kb] = parseHexRgb(chromaKey.color)
-      const sim = chromaKey.similarity * 442
-      const blend = Math.max(1, chromaKey.blend * 442)
-      for (let i = 0; i < data.length; i += 4) {
-        const dist = Math.hypot(data[i] - kr, data[i + 1] - kg, data[i + 2] - kb)
-        if (dist <= sim) {
-          data[i + 3] = 0
-        } else if (dist < sim + blend) {
-          data[i + 3] = Math.round(data[i + 3] * ((dist - sim) / blend))
-        }
-      }
-      ctx.putImageData(frameData, 0, 0)
-    }
-    img.src = src
-    return () => {
-      active = false
-    }
-  }, [src, chromaKey.color, chromaKey.similarity, chromaKey.blend])
-  return <canvas ref={canvasRef} />
-})
-
-const ChromaVideo = memo(function ChromaVideo({
-  clip,
-  muted,
-  playing,
-  chromaKey,
-}: {
-  clip: Extract<Clip, { kind: 'video' }>
+  clip: PictureClip
+  effects: EffectClip[]
+  shader: boolean
+  version: number
   muted: boolean
   playing: boolean
-  chromaKey: ClipChromaKey
+  trackGain?: number
+  trackPan?: number
 }) {
-  const canvasRef = useRef<HTMLCanvasElement>(null)
-  const containerRef = useRef<HTMLDivElement>(null)
+  const source = useRef<HTMLDivElement>(null)
+  const canvas = useRef<HTMLCanvasElement>(null)
+  const [gpu, setGpu] = useState<ReturnType<typeof pictureRenderer>>()
+  const [lut, setLut] = useState<{ path: string; cube: CubeLut }>()
+  const path = clip.filter?.lutPath
   useEffect(() => {
-    let raf = 0
-    const [kr, kg, kb] = parseHexRgb(chromaKey.color)
-    const sim = chromaKey.similarity * 442
-    const blend = Math.max(1, chromaKey.blend * 442)
-    const draw = () => {
-      const video = containerRef.current?.querySelector('video')
-      const canvas = canvasRef.current
-      if (video && canvas && video.readyState >= 2 && video.videoWidth > 0) {
-        const scale = Math.min(1, 540 / Math.max(1, video.videoWidth, video.videoHeight))
-        const w = Math.max(1, Math.round(video.videoWidth * scale))
-        const h = Math.max(1, Math.round(video.videoHeight * scale))
-        if (canvas.width !== w || canvas.height !== h) {
-          canvas.width = w
-          canvas.height = h
-        }
-        const ctx = canvas.getContext('2d', { willReadFrequently: true })
-        if (ctx) {
-          ctx.drawImage(video, 0, 0, w, h)
-          const img = ctx.getImageData(0, 0, w, h)
-          const data = img.data
-          for (let i = 0; i < data.length; i += 4) {
-            const dist = Math.hypot(data[i] - kr, data[i + 1] - kg, data[i + 2] - kb)
-            if (dist <= sim) data[i + 3] = 0
-            else if (dist < sim + blend) data[i + 3] = Math.round(data[i + 3] * ((dist - sim) / blend))
-          }
-          ctx.putImageData(img, 0, 0)
-        }
+    if (!path) return
+    let active = true
+    void window.lumia.readLut(path).then((cube) => {
+      if (active) setLut({ path, cube })
+    }).catch((error) => { if (active) notify(error) })
+    return () => { active = false }
+  }, [path])
+  useLayoutEffect(() => {
+    const target = canvas.current
+    if (!shader || !target) {
+      setGpu(undefined)
+      return
+    }
+    let current: ReturnType<typeof pictureRenderer> | undefined
+    const initialize = () => {
+      try {
+        current = pictureRenderer(target)
+        setGpu(current)
+      } catch (error) {
+        setGpu(undefined)
+        notify(error)
       }
-      if (playing) raf = requestAnimationFrame(draw)
+    }
+    const lost = (event: Event) => {
+      // Restoring WebGL invalidates all of the old textures, programs and uniform locations.
+      event.preventDefault()
+      current = undefined
+      setGpu(undefined)
+    }
+    target.addEventListener('webglcontextlost', lost)
+    target.addEventListener('webglcontextrestored', initialize)
+    initialize()
+    return () => {
+      target.removeEventListener('webglcontextlost', lost)
+      target.removeEventListener('webglcontextrestored', initialize)
+      current?.dispose()
+      queueMicrotask(() => {
+        if (current && !target.isConnected) current.releaseContext()
+      })
+    }
+  }, [shader])
+  useLayoutEffect(() => {
+    const node = source.current?.querySelector('video, img') as HTMLVideoElement | HTMLImageElement | undefined
+    const target = canvas.current
+    if (!target || !gpu || !node) return
+    let failed = false
+    const draw = () => {
+      if (failed || gpu.isLost()) return
+      const width = node instanceof HTMLVideoElement ? node.videoWidth : node.naturalWidth
+      const height = node instanceof HTMLVideoElement ? node.videoHeight : node.naturalHeight
+      if (!width || !height || (node instanceof HTMLVideoElement && node.readyState < 2)) return
+      if (target.width !== width || target.height !== height) {
+        target.width = width
+        target.height = height
+      }
+      try {
+        gpu.draw(node, { clip, effects, lut: lut?.path === path ? lut?.cube : undefined },
+          Math.max(clip.start, Math.min(clip.end - frame(state().project.fps), state().tick)))
+      } catch (error) {
+        failed = true
+        notify(error)
+      }
     }
     draw()
-    const stop = useEditor.subscribe((next, prev) => {
+    const events = ['load', 'loadeddata', 'seeked', 'canplay']
+    for (const event of events) node.addEventListener(event, draw)
+    const unsubscribe = useEditor.subscribe((next, prev) => {
       if (next.tick !== prev.tick) draw()
     })
-    const timer = window.setTimeout(draw, 120)
     return () => {
-      cancelAnimationFrame(raf)
-      clearTimeout(timer)
-      stop()
+      unsubscribe()
+      for (const event of events) node.removeEventListener(event, draw)
     }
-  }, [clip, playing, chromaKey.color, chromaKey.similarity, chromaKey.blend])
+  }, [clip, effects, gpu, version, path, lut])
   return (
-    <div ref={containerRef} style={{ width: '100%', height: '100%', position: 'relative' }}>
-      <div style={{ position: 'absolute', opacity: 0, pointerEvents: 'none', width: 1, height: 1, overflow: 'hidden' }}>
-        <Playback clip={clip} muted={muted} playing={playing} />
+    <>
+      <div ref={source} style={{ position: 'absolute', inset: 0, opacity: shader && gpu ? 0 : 1 }}>
+        {clip.kind === 'image'
+          ? <img crossOrigin="anonymous" src={'lumia://preview/' + clip.assetId + '?v=' + version} alt="" draggable={false} />
+          : <Playback clip={clip} {...playback} />}
       </div>
-      <canvas ref={canvasRef} style={{ width: '100%', height: '100%', objectFit: 'contain' }} />
-    </div>
+      {shader && <canvas className="gpu-picture" ref={canvas} style={{ visibility: gpu ? 'visible' : 'hidden' }} />}
+    </>
   )
 })
-
-function resolveMaskAt(mask: ClipMask | undefined, localTick: number): ClipMask | undefined {
-  if (!mask || mask.shape === 'none') return undefined
-  if (!mask.keys?.length) return mask
-  const sorted = [...mask.keys].sort((a, b) => a.at - b.at)
-  if (localTick <= sorted[0].at) return { ...mask, ...sorted[0] }
-  if (localTick >= sorted[sorted.length - 1].at) return { ...mask, ...sorted[sorted.length - 1] }
-  const idx = sorted.findIndex((k) => k.at > localTick)
-  const a = sorted[idx - 1]
-  const b = sorted[idx]
-  const u = (localTick - a.at) / Math.max(1, b.at - a.at)
-  const lerp = (x: number, y: number) => x + (y - x) * u
-  return {
-    ...mask,
-    centerX: lerp(a.centerX, b.centerX),
-    centerY: lerp(a.centerY, b.centerY),
-    angle: lerp(a.angle, b.angle),
-    radius: lerp(a.radius, b.radius),
-    feather: lerp(a.feather, b.feather),
-    aspect: lerp(a.aspect, b.aspect),
-  }
-}
 
 const masks = new WeakMap<ClipMask, CSSProperties>()
 function cssMaskStyle(mask?: ClipMask, localTick = 0): CSSProperties {
@@ -627,26 +603,32 @@ const Layers = memo(function Layers({
     () =>
       lanes(p.tracks)
         .filter((t) => !t.hidden)
-        .flatMap((lane) => lane.clips.map((clip) => ({ lane, clip, size: layerSize(clip, p) }))),
+        .map((lane) => visualLayers(lane).map(({ clip, hold }) => ({
+          lane, clip, hold, size: layerSize(clip, p),
+          effects: clip.kind === 'video' || clip.kind === 'image' ? pictureEffects(p, clip) : [],
+        }))),
     [p],
   )
   return items
-    .filter(
-      ({ clip }) =>
-        tick >= clip.start && tick < clip.end && !('assetId' in clip && missing.includes(clip.assetId)),
-    )
-    .map(({ lane, clip, size }) => {
+    .flatMap((lane) => activeLayers(lane, tick))
+    .filter(({ clip }) => !('assetId' in clip && missing.includes(clip.assetId)))
+    .map(({ lane, clip, size, effects }) => {
+      if (clip.kind === 'effect') return null
+      const shader = (clip.kind === 'video' || clip.kind === 'image') && needsShader(clip, effects)
       const t = transformAt(clip, tick)
       const tr = transitionPreview(clip, tick)
-      const filterStr = 'filter' in clip ? cssFilter(clip.filter) : undefined
       const crop = 'crop' in clip ? clip.crop : undefined
-      const cropClipPath =
-        crop && (crop.top || crop.right || crop.bottom || crop.left)
-          ? `inset(${crop.top * 100}% ${crop.right * 100}% ${crop.bottom * 100}% ${crop.left * 100}%)`
-          : undefined
-      const maskStyle = 'mask' in clip ? cssMaskStyle(clip.mask, tick - clip.start) : {}
+      const region = cropWindow(crop)
+      const picture = clip.kind === 'video' || clip.kind === 'image'
+      const bitmap = pictureLayout(p.canvas, p.canvas, crop)
+      const frameSize = picture ? size : {
+        width: bitmap.width / p.canvas.width * 100 + '%',
+        height: bitmap.height / p.canvas.height * 100 + '%',
+      }
+      const maskStyle = !picture && 'mask' in clip ? cssMaskStyle(clip.mask, tick - clip.start) : {}
       const isAdjustment = clip.kind === 'shape' && !!clip.adjustment
       if (isAdjustment) {
+        const filterStr = cssFilter(clip.filter)
         return (
           <div
             key={clip.id}
@@ -661,13 +643,11 @@ const Layers = memo(function Layers({
           />
         )
       }
-      const isLocalGrade = Boolean('localGrade' in clip && clip.localGrade && 'mask' in clip && clip.mask && clip.mask.shape !== 'none')
-      const chromaKey = 'chromaKey' in clip && clip.chromaKey?.enabled ? clip.chromaKey : undefined
+      const isLocalGrade = Boolean('localGrade' in clip && clip.localGrade && clip.filter && clip.mask && clip.mask.shape !== 'none')
       const mixBlendMode =
         'blendMode' in clip && clip.blendMode && clip.blendMode !== 'normal'
           ? (clip.blendMode as CSSProperties['mixBlendMode'])
           : undefined
-      const vignette = 'filter' in clip && clip.filter?.vignette ? clip.filter.vignette : 0
       const flipH = 'flipH' in clip && clip.flipH ? -1 : 1
       const flipV = 'flipV' in clip && clip.flipV ? -1 : 1
       const inlineEditing = clip.kind === 'text' && editingTextId === clip.id && !playing
@@ -716,53 +696,40 @@ const Layers = memo(function Layers({
           <div
             style={{
               opacity: t.opacity * tr.opacityFactor,
-              width: '100%',
-              height: '100%',
-              transform: flipH === -1 || flipV === -1 ? `scale(${flipH}, ${flipV})` : undefined,
-              filter: isLocalGrade ? undefined : filterStr,
-              clipPath: cropClipPath ?? (isLocalGrade ? undefined : maskStyle.clipPath),
+              ...frameSize,
+              margin: 'auto',
+              inset: 0,
+              overflow: 'hidden',
+              clipPath: isLocalGrade ? undefined : maskStyle.clipPath,
               maskImage: isLocalGrade ? undefined : maskStyle.maskImage,
               maskSize: isLocalGrade ? undefined : maskStyle.maskSize,
-              WebkitMaskImage: isLocalGrade ? undefined : maskStyle.WebkitMaskImage,
-              position: 'relative',
+              position: 'absolute',
             }}
           >
-            {isLocalGrade && filterStr && (
-              <div
-                aria-hidden
-                style={{
-                  position: 'absolute',
-                  inset: 0,
-                  zIndex: 2,
-                  pointerEvents: 'none',
-                  backdropFilter: filterStr,
-                  WebkitBackdropFilter: filterStr,
-                  maskImage: maskStyle.maskImage,
-                  maskSize: maskStyle.maskSize,
-                }}
-              />
-            )}
+            <div className="layer-source" style={{
+              position: 'absolute',
+              width: 100 / region.width + '%',
+              height: 100 / region.height + '%',
+              left: -100 * region.left / region.width + '%',
+              top: -100 * region.top / region.height + '%',
+              transform: flipH === -1 || flipV === -1 ? `scale(${flipH}, ${flipV})` : undefined,
+            }}>
             {clip.kind === 'text' && clip.effect ? (
               <Motion clip={clip} />
             ) : clip.kind === 'text' || clip.kind === 'shape' ? (
               <Plane
                 clip={clip}
                 size={p.canvas}
-                localTick={clip.kind === 'text' && clip.karaoke?.enabled ? tick - clip.start : undefined}
+                localTick={
+                  (clip.kind === 'text' && clip.karaoke?.enabled) || (clip.kind === 'shape' && clip.presenter)
+                    ? sourceTick(clip, tick)
+                    : undefined
+                }
               />
-            ) : clip.kind === 'image' ? (
-              chromaKey ? (
-                <ChromaImage src={'lumia://preview/' + clip.assetId + '?v=' + version} chromaKey={chromaKey} />
-              ) : (
-                <img src={'lumia://preview/' + clip.assetId + '?v=' + version} alt="" draggable={false} />
-              )
-            ) : clip.kind === 'video' && chromaKey ? (
-              <ChromaVideo
-                clip={clip}
+            ) : clip.kind === 'video' || clip.kind === 'image' ? (
+              <Picture clip={clip} effects={effects} shader={shader} version={version}
                 muted={lane.muted || (lanes(p.tracks).some((l) => l.solo) && !lane.solo)}
-                playing={playing}
-                chromaKey={chromaKey}
-              />
+                playing={playing && tick < clip.end} trackGain={lane.gain} trackPan={lane.pan} />
             ) : (
               <Playback
                 clip={clip}
@@ -772,16 +739,7 @@ const Layers = memo(function Layers({
                 trackPan={lane.pan ?? 0}
               />
             )}
-            {vignette > 0 && clip.kind !== 'audio' && (
-              <div
-                style={{
-                  position: 'absolute',
-                  inset: 0,
-                  pointerEvents: 'none',
-                  background: `radial-gradient(circle, transparent ${Math.round(70 - vignette * 30)}%, rgba(0,0,0,${(vignette * 0.8).toFixed(2)}) 100%)`,
-                }}
-              />
-            )}
+            </div>
             {tr.flashColor && (tr.flashOpacity ?? 0) > 0.01 && (
               <div
                 style={{
@@ -794,7 +752,7 @@ const Layers = memo(function Layers({
               />
             )}
           </div>
-          {!lane.locked && clip.kind !== 'audio' && !playing && (
+          {!lane.locked && clip.kind !== 'audio' && !playing && tick < clip.end && (
             <div
               className="layer-target"
               data-layer={clip.id}
@@ -824,18 +782,19 @@ const Layers = memo(function Layers({
                   onPointerDown={(e) => e.stopPropagation()}
                   onKeyDown={(e) => {
                     e.stopPropagation()
+                    if (e.nativeEvent.isComposing) return
                     if (e.key === 'Escape') {
                       onEndEditText()
                     } else if (e.key === 'Enter' && (e.ctrlKey || !e.shiftKey)) {
                       e.preventDefault()
                       const val = e.currentTarget.value
-                      if (val !== clip.text) update({ ...clip, text: val })
+                      if (val !== clip.text) update(editText(clip, val))
                       onEndEditText()
                     }
                   }}
                   onBlur={(e) => {
                     const val = e.currentTarget.value
-                    if (val !== clip.text) update({ ...clip, text: val })
+                    if (val !== clip.text) update(editText(clip, val))
                     onEndEditText()
                   }}
                 />

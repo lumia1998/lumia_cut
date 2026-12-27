@@ -1,8 +1,38 @@
-import { test, expect } from 'vitest'
-import { SECOND, request, type MediaAsset } from '@lumia/core-schema'
-import { apply, createProject, insert, patch, uid } from '@lumia/editor-core'
-import { exportGraph } from './export'
+import { test, expect, vi } from 'vitest'
+import { copyFile, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { join, resolve } from 'node:path'
+import { tmpdir } from 'node:os'
+import { SECOND, request, type MediaAsset, type Transcript } from '@lumia/core-schema'
+import { apply, captions, createProject, insert, patch, replace, subtitleFile, uid } from '@lumia/editor-core'
+import { exportGraph, exportVideo } from './export'
+import { effectPaths } from './effects'
 import { progressReader } from './media'
+import { MediaTools } from './tools'
+
+test('encoder probes are reused per codec until a failure, cancellation bypasses the cache', async () => {
+  const tools = new MediaTools('vendor/bin')
+  const probe = vi.spyOn(tools, 'ffmpeg').mockImplementation(async (args) => {
+    if (args.includes('h264_amf')) return { stdout: '', stderr: '' }
+    throw Error('unavailable')
+  })
+  const signal = new AbortController().signal
+  expect(await tools.hardware(signal)).toBe('h264_amf')
+  expect(await tools.hardware(signal)).toBe('h264_amf')
+  expect(probe).toHaveBeenCalledTimes(3)
+  await expect(tools.hardware(AbortSignal.abort())).rejects.toThrow()
+  expect(await tools.hardware(signal, 'hevc')).toBe('libx265')
+  probe.mockResolvedValue({ stdout: '', stderr: '' })
+  expect(await tools.hardware(signal, 'hevc')).toBe('hevc_nvenc')
+  tools.invalidateHardware('h264', 'h264_amf')
+  expect(await tools.hardware(signal)).toBe('h264_nvenc')
+  expect(await tools.hardware(signal, 'hevc')).toBe('hevc_nvenc')
+  expect(probe).toHaveBeenCalledTimes(9)
+  expect(await tools.hardware(signal, 'hevc', 10)).toBe('hevc_nvenc')
+  expect(probe.mock.calls.at(-1)?.[0]).toContain('p010le')
+  tools.invalidateHardware('hevc', 'hevc_nvenc', 10)
+  expect(await tools.hardware(signal, 'hevc', 8)).toBe('hevc_nvenc')
+  expect(probe).toHaveBeenCalledTimes(10)
+})
 
 const asset: MediaAsset = {
   id: uid(),
@@ -16,6 +46,108 @@ const asset: MediaAsset = {
 }
 const empty = createProject()
 const options = { resolution: 1080 as const, fps: empty.fps, bitrate: 12, audio: true, hardware: false }
+
+test('single-frame titles and animated shape masks keep their alpha and cut at 30000/1001 fps', async () => {
+  const tools = new MediaTools(resolve('vendor/bin'))
+  const dir = await mkdtemp(join(tmpdir(), 'lumia-graphic-'))
+  try {
+    // The second 60 fps title falls entirely between two output samples.
+    let project = createProject()
+    project = apply(project, patch(project, '短标题', insert(project, 'text', 0, undefined, 2000)))
+    project = apply(project, patch(project, '短标题', insert(project, 'text', 2000, undefined, 2000)))
+    project = apply(project, patch(project, '图层', insert(project, 'shape', 4000, undefined, 16000)))
+    const clips = project.tracks.overlay.flatMap((lane) => lane.clips)
+    const shape = clips.find((clip) => clip.kind === 'shape')!
+    const key = { centerY: 0.5, radius: 0.24, feather: 0.02, angle: 0, aspect: 1 }
+    project = apply(project, patch(project, '移动蒙版', [replace({
+      ...shape,
+      mask: { shape: 'rect', radius: key.radius, feather: key.feather, keys: [
+        { ...key, at: 0, centerX: 0.25 }, { ...key, at: 12012, centerX: 0.75 },
+      ] },
+    })]))
+    for (const clip of clips) {
+      const color = clip.kind === 'text' && !clip.start ? 'white@0.5' : 'white'
+      await tools.ffmpeg([
+        '-f', 'lavfi', '-i', 'color=' + color + ':s=320x180,format=rgba',
+        '-frames:v', '1', '-update', '1', join(dir, clip.id + '.png'),
+      ])
+    }
+    const settings = { ...options, resolution: 720 as const, fps: { num: 30000, den: 1001 }, audio: false }
+    const { inputs, graph, count } = exportGraph(project, settings, dir, true)
+    expect(count).toBe(5)
+    expect(inputs).not.toContain('-loop')
+    const chunks: Buffer[] = []
+    await tools.ffmpeg([
+      '-filter_complex_threads', '4', ...inputs, '-filter_complex', graph + ';[out]alphaextract,crop=1280:1:0:360[row]',
+      '-map', '[row]', '-pix_fmt', 'gray', '-f', 'rawvideo', 'pipe:1',
+    ], { cwd: dir, output: (chunk) => chunks.push(chunk) })
+    const row = Buffer.concat(chunks)
+    expect(row.length).toBe(count * 1280)
+    expect(row[640]).toBeGreaterThanOrEqual(126)
+    expect(row[640]).toBeLessThanOrEqual(129)
+    for (const [index, center] of [320, 533, 747, 960].entries()) {
+      const offset = (index + 1) * 1280
+      expect(row[offset + center]).toBeGreaterThan(250)
+      expect(row[offset + (center < 640 ? 960 : 320)]).toBe(0)
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+}, 20000)
+
+test('libass respects word order and silent gaps in forward and reversed captions', async () => {
+  const tools = new MediaTools(resolve('vendor/bin'))
+  const dir = await mkdtemp(join(tmpdir(), 'lumia-ass-'))
+  const source = { ...asset, durationTicks: 5 * SECOND }
+  const transcript: Transcript = {
+    assetId: source.id, source: 'WhisperX', language: 'en',
+    segments: [{
+      start: SECOND, end: 3 * SECOND, text: 'Hello, world!',
+      words: [
+        { start: 1.2 * SECOND, end: 1.8 * SECOND, text: 'Hello' },
+        { start: 2.2 * SECOND, end: 2.8 * SECOND, text: 'world' },
+      ],
+    }],
+  }
+  const base = { ...empty, canvas: { width: 1280, height: 720 } as const, assets: [source], transcripts: [transcript] }
+  const project = apply(base, patch(base, '视频', insert(base, source, 0)))
+  const clip = project.tracks.main.clips[0]
+  if (clip.kind !== 'video') throw Error('expected video')
+  try {
+    await copyFile('apps/desktop/assets/fonts/oppo-sans/OPPO Sans 4.0.ttf', join(dir, 'font.ttf'))
+    for (const reversed of [false, true]) {
+      const edit = apply(project, patch(project, '方向', [replace({ ...clip, reversed })]))
+      const sub = apply(edit, patch(edit, '逐字', captions(edit, transcript, [], { karaoke: true })))
+      await writeFile(join(dir, 'words.ass'), subtitleFile(sub, source.id, 'ass', 'OPPO Sans'))
+      const frames: Buffer[] = []
+      await tools.ffmpeg([
+        '-f', 'lavfi', '-i', 'color=black:s=640x360:r=10:d=4',
+        '-vf', 'ass=words.ass:fontsdir=.,crop=240:60:200:260',
+        '-pix_fmt', 'rgb24', '-f', 'rawvideo', 'pipe:1',
+      ], { cwd: dir, output: (chunk) => frames.push(chunk) })
+      const data = Buffer.concat(frames)
+      expect(data.length).toBe(40 * 240 * 60 * 3)
+      const counts = (offset: number) => {
+        const frame = (reversed ? 20 : 10) + offset
+        const sides = [0, 0]
+        for (let i = 0; i < 240 * 60; i++) {
+          const pixel = (frame * 240 * 60 + i) * 3
+          if (data[pixel] > 180 && data[pixel + 1] > 150 && data[pixel + 2] < 90)
+            sides[Number(i % 240 >= 120)]++
+        }
+        return reversed ? sides.reverse() : sides
+      }
+      expect(counts(1)).toEqual([0, 0])
+      expect(counts(5)[0]).toBeGreaterThan(50)
+      expect(counts(10)[0]).toBeGreaterThan(counts(5)[0])
+      expect(counts(10)[1]).toBeLessThan(20)
+      expect(counts(15)[1]).toBeGreaterThan(50)
+      expect(counts(19)[1]).toBeGreaterThan(counts(15)[1])
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
 
 test('export uses source media and exact delayed samples', () => {
   const ops = insert(empty, asset, SECOND)
@@ -34,8 +166,44 @@ test('export uses source media and exact delayed samples', () => {
 test('IPC rejects malformed payloads and unrecognized options', () => {
   expect(request.importMedia.safeParse([['test'], 2160]).success).toBe(false)
   expect(request.exportVideo.safeParse([empty, { ...options, cmd: 'flag' }, []]).success).toBe(false)
+  expect(request.exportVideo.safeParse([empty, { ...options, bitDepth: 10 }, []]).success).toBe(false)
+  expect(request.exportVideo.safeParse([empty, { ...options, codec: 'h264', bitDepth: 10 }, []]).success).toBe(false)
+  expect(request.exportVideo.safeParse([empty, { ...options, codec: 'av1', bitDepth: 10 }, []]).success).toBe(true)
   expect(request.cancel.safeParse(['../name']).success).toBe(false)
 })
+test.each(['failed process', 'silent 8-bit output'])('AV1 retries in 10-bit software after %s', async (failure) => {
+  const tools = new MediaTools(resolve('vendor/bin'))
+  const dir = await mkdtemp(join(tmpdir(), 'lumia-av1-'))
+  const signal = new AbortController().signal
+  try {
+    const sourcePath = join(dir, 'ramp.mkv')
+    await tools.ffmpeg(['-f', 'lavfi', '-i', 'testsrc2=s=320x180:r=30:d=0.5,format=yuv420p10le', '-c:v', 'ffv1', sourcePath])
+    const video = { ...asset, hasAudio: false, durationTicks: SECOND / 2, sourcePath }
+    const p = apply(empty, patch(empty, '素材', [{ type: 'addAsset', asset: video }, ...insert(empty, video, 0)]))
+    const hardware = 'av1_test_device'
+    vi.spyOn(tools, 'hardware').mockResolvedValue(hardware)
+    if (failure === 'silent 8-bit output') {
+      const run = tools.ffmpeg.bind(tools)
+      vi.spyOn(tools, 'ffmpeg').mockImplementation(async (args, opts) => {
+        if (!args.includes(hardware)) return run(args, opts)
+        const downgraded = args.map((arg) => arg === 'p010le' ? 'yuv420p' : arg)
+        downgraded.splice(args.indexOf(hardware), 1, 'libsvtav1', '-preset', '10', '-svtav1-params', 'lp=4')
+        return run(downgraded, opts)
+      })
+    }
+    const invalidate = vi.spyOn(tools, 'invalidateHardware')
+    const out = await exportVideo(tools, p, {
+      ...options, resolution: 720, fps: { num: 30, den: 1 }, codec: 'av1', bitDepth: 10, hardware: true, audio: false,
+    }, [], join(dir, 'out.mp4'), signal, () => {}, effectPaths('apps/desktop', false))
+    expect(invalidate).toHaveBeenCalledWith('av1', hardware, 10)
+    if (failure === 'silent 8-bit output') expect(out.warnings[0]).toContain('导出编码或位深错误')
+    expect(out.encoder).toBe('libsvtav1')
+    expect(out.warnings[0]).toContain('改用软件编码')
+    expect((await tools.probe(out.output)).streams[0]).toMatchObject({ codec_name: 'av1', pix_fmt: 'yuv420p10le', nb_frames: '15' })
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+}, 30000)
 test('ffmpeg progress handles split records', () => {
   const seen: number[] = []
   const reader = progressReader(2, (v) => seen.push(v))

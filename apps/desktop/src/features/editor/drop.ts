@@ -1,9 +1,9 @@
 import type { DragEvent } from 'react'
-import { dropPosition, type DropSpot } from '@lumia/editor-core'
-import { SECOND, allClips, frame, snapFrame, type Kind } from '@lumia/core-schema'
-import { add, importMedia, set, state } from './state'
+import { dropPosition, insertEffect, type DropSpot } from '@lumia/editor-core'
+import { SECOND, allClips, frame, snapFrame, videoEffectType, type Kind } from '@lumia/core-schema'
+import { add, commit, importMedia, notify, seek, set, state } from './state'
 
-export const gutter = 116
+export const gutter = 128
 export function spotAt(content: HTMLElement, y: number): DropSpot {
   const rows = content.querySelectorAll<HTMLElement>('[data-lane]')
   for (const [index, row] of rows.entries()) {
@@ -17,6 +17,20 @@ export function spotAt(content: HTMLElement, y: number): DropSpot {
 export function clearGuide(content: HTMLElement) {
   const guide = content.querySelector<HTMLElement>('.drop-guide')
   if (guide) guide.hidden = true
+  clearSnapLine(content)
+}
+
+export function showSnapLine(content: HTMLElement, tick: number) {
+  const line = content.querySelector<HTMLElement>('.snap-line')
+  if (!line) return
+  const { zoom } = state()
+  line.hidden = false
+  line.style.left = gutter + (tick / SECOND) * zoom + 'px'
+}
+
+export function clearSnapLine(content: HTMLElement) {
+  const line = content.querySelector<HTMLElement>('.snap-line')
+  if (line) line.hidden = true
 }
 
 export function showGuide(
@@ -47,17 +61,19 @@ export function dropOnTimeline(event: DragEvent<HTMLDivElement>, final: boolean)
   const data = event.dataTransfer
   const { project, zoom, draggingAsset, tick } = state()
   const external = data.types.includes('Files')
-  if (!external && !data.types.includes('application/x-lumia')) return
+  const effect = data.types.includes('application/x-lumia-effect')
+  if (!external && !effect && !data.types.includes('application/x-lumia')) return
   event.preventDefault()
   const asset =
     draggingAsset ?? project.assets.find((item) => item.id === data.getData('application/x-lumia'))
-  if (!external && !asset) return
+  if (!external && !effect && !asset) return
   const spot = spotAt(content, event.clientY)
   const x = event.clientX - content.getBoundingClientRect().left - gutter
   const step = frame(project.fps)
   const span = asset ? Math.floor(asset.durationTicks / step) * step : SECOND
   let at = Math.max(0, (x / zoom) * SECOND)
-  if (project.settings.snapping) {
+  let snappedPoint: number | undefined
+  if (project.settings.snapping && !event.altKey) {
     let distance = (8 / zoom) * SECOND
     const points = [
       0,
@@ -71,6 +87,7 @@ export function dropOnTimeline(event: DragEvent<HTMLDivElement>, final: boolean)
         if (candidate >= 0 && Math.abs(original - candidate) < distance) {
           distance = Math.abs(original - candidate)
           at = candidate
+          snappedPoint = point
         }
       }
     }
@@ -79,13 +96,23 @@ export function dropOnTimeline(event: DragEvent<HTMLDivElement>, final: boolean)
   if (final) {
     clearGuide(content)
     set({ draggingAsset: undefined })
-    if (external && data.files.length) void importMedia([...data.files], { at, spot })
+    if (effect) {
+      try {
+        const { type, seconds } = JSON.parse(data.getData('application/x-lumia-effect'))
+        if (![.5, 1, 2, 3, 5, 10].includes(seconds)) throw Error('无效的特效时长')
+        const ops = insertEffect(project, videoEffectType.parse(type), at, seconds * SECOND, spot)
+        const last = ops.at(-1)
+        if (last?.type === 'insert' && commit('拖入特效', ops, [last.clip.id])) seek(at)
+      } catch (error) { notify(error) }
+    } else if (external && data.files.length) void importMedia([...data.files], { at, spot })
     else if (asset) add(asset, at, spot)
     return
   }
-  const kind = asset?.kind ?? (data.items[0]?.type.startsWith('audio/') ? 'audio' : 'video')
+  const kind = effect ? 'effect' : asset?.kind ?? (data.items[0]?.type.startsWith('audio/') ? 'audio' : 'video')
   try {
     showGuide(content, spot, kind, at, at + span)
+    if (snappedPoint !== undefined) showSnapLine(content, snappedPoint)
+    else clearSnapLine(content)
     data.dropEffect = 'copy'
   } catch {
     clearGuide(content)

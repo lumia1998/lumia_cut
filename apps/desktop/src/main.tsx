@@ -18,6 +18,7 @@ import {
   ShieldCheck,
   Sparkles,
   ImagePlus,
+  WandSparkles,
 } from 'lucide-react'
 import { duration } from '@lumia/core-schema'
 import { Button, Logo, Tool } from './components/ui'
@@ -26,6 +27,7 @@ import { Inspector } from './features/editor/Inspector'
 import { Preview } from './features/editor/Preview'
 import { Timeline } from './features/editor/Timeline'
 import { Dialogs } from './features/export-hub/Dialogs'
+import { useExportQueue } from './features/editor/exportQueueState'
 import { commit, initialize, isBusy, saveNow, set, useEditor } from './features/editor/state'
 import { loadFonts } from './features/editor/graphics'
 import './styles/theme.css'
@@ -33,6 +35,7 @@ import { initAssistant, useAI } from './features/editor/assistantState'
 import { AssistantDialogs } from './features/editor/Assistant'
 import './styles/assistant.css'
 import './styles/studio.css'
+import './styles/visual.css'
 
 type LayoutSizes = { left?: number; right?: number; timeline?: number }
 const LAYOUT_KEY = 'lumiacut.layout.v1'
@@ -54,6 +57,27 @@ function loadLayout(): LayoutSizes {
 function App() {
   const [workshop, show] = useState(false)
   const [layout, setLayout] = useState<LayoutSizes>(loadLayout)
+  const [viewport, setViewport] = useState({ width: window.innerWidth, height: window.innerHeight })
+  useEffect(() => {
+    const update = () => setViewport({ width: window.innerWidth, height: window.innerHeight })
+    window.addEventListener('resize', update)
+    return () => window.removeEventListener('resize', update)
+  }, [])
+  // Outer margins (16px) and two splitters (14px) take 30px. Never let sidebars squeeze preview below minimum.
+  const minPreview = viewport.width < 1180 ? 300 : 360
+  const available = Math.max(480, viewport.width - 30 - minPreview)
+  const compact = viewport.width <= 1280
+  const maxLeft = Math.max(240, Math.min(520, available - 240))
+  const left = Math.max(
+    240,
+    Math.min(layout.left ?? (compact ? 286 : Math.min(420, Math.round(viewport.width * 0.24))), maxLeft),
+  )
+  const maxRight = Math.max(240, Math.min(520, available - left))
+  const right = Math.max(
+    240,
+    Math.min(layout.right ?? (compact ? 256 : Math.min(370, Math.round(viewport.width * 0.22))), maxRight),
+  )
+  const maxTimeline = Math.max(180, viewport.height - 360)
   const active = useStudio((s) => s.active)
   const aiStatus = useAI((s) => s.status)
   useEffect(() => {
@@ -77,20 +101,20 @@ function App() {
       const startY = e.clientY
       const startSize =
         axis === 'left'
-          ? (layout.left ?? prevEl?.getBoundingClientRect().width ?? 330)
+          ? (prevEl?.getBoundingClientRect().width ?? left)
           : axis === 'right'
-            ? (layout.right ?? nextEl?.getBoundingClientRect().width ?? 300)
-            : (layout.timeline ?? nextEl?.getBoundingClientRect().height ?? 290)
+            ? (nextEl?.getBoundingClientRect().width ?? right)
+            : (nextEl?.getBoundingClientRect().height ?? 290)
       document.body.classList.add(axis === 'timeline' ? 'resizing-y' : 'resizing-x')
       const move = (ev: PointerEvent) => {
         if (axis === 'left') {
-          const max = Math.min(560, Math.max(300, window.innerWidth - 560))
+          const max = Math.max(240, Math.min(520, available - right))
           setLayout((s) => ({ ...s, left: Math.round(Math.max(240, Math.min(max, startSize + (ev.clientX - startX)))) }))
         } else if (axis === 'right') {
-          const max = Math.min(560, Math.max(300, window.innerWidth - 560))
+          const max = Math.max(240, Math.min(520, available - left))
           setLayout((s) => ({ ...s, right: Math.round(Math.max(240, Math.min(max, startSize - (ev.clientX - startX)))) }))
         } else {
-          const max = Math.round(window.innerHeight * 0.62)
+          const max = Math.min(600, maxTimeline)
           setLayout((s) => ({
             ...s,
             timeline: Math.round(Math.max(180, Math.min(max, startSize - (ev.clientY - startY)))),
@@ -99,10 +123,15 @@ function App() {
       }
       const stop = () => {
         window.removeEventListener('pointermove', move)
+        window.removeEventListener('pointerup', stop)
+        window.removeEventListener('pointercancel', stop)
+        window.removeEventListener('blur', stop)
         document.body.classList.remove('resizing-x', 'resizing-y')
       }
       window.addEventListener('pointermove', move)
-      window.addEventListener('pointerup', stop, { once: true })
+      window.addEventListener('pointerup', stop)
+      window.addEventListener('pointercancel', stop)
+      window.addEventListener('blur', stop)
     }
   const back = async () => {
     try {
@@ -116,7 +145,9 @@ function App() {
   const projectSave = useEditor((s) => s.save)
   const dirty = useStudio((s) => !!s.note || (s.draft !== undefined && s.draft !== s.view?.markdown))
   const save = workshop && dirty ? '待保存' : projectSave
-  const busy = useEditor((s) => isBusy(s.job))
+  const busy = useEditor((s) => isBusy(s.job) || !!s.queueActive)
+  const hasQueue = useExportQueue((s) => s.running || s.items.length > 0)
+  const queueActive = useEditor((s) => s.queueActive)
   const Status = save === '已保存' ? Check : save === '保存失败' ? CircleAlert : Save
   const aiProvider = aiStatus?.settings.provider ?? 'local'
   const magpieReady = Boolean(aiStatus?.magpie?.ok)
@@ -136,11 +167,11 @@ function App() {
           ? '本地 AI / Magpie 可用'
           : '本地 AI'
         : `${aiProvider.toUpperCase()}`
-  const mainStyle: CSSProperties = {
-    ...(layout.left ? ({ '--left-pane': `${layout.left}px` } as CSSProperties) : {}),
-    ...(layout.right ? ({ '--right-pane': `${layout.right}px` } as CSSProperties) : {}),
-    ...(layout.timeline ? ({ '--timeline-height': `${layout.timeline}px` } as CSSProperties) : {}),
-  }
+  const mainStyle = {
+    '--left-pane': `${left}px`,
+    '--right-pane': `${right}px`,
+    '--timeline-height': layout.timeline ? `${Math.min(maxTimeline, layout.timeline)}px` : undefined,
+  } as CSSProperties
   return (
     <main style={mainStyle} className={workshop ? 'in-workshop' : undefined}>
       <header className="topbar">
@@ -218,9 +249,17 @@ function App() {
             }}
           >
             <Layers3 size={15} />
-            <span className="truncate">技能: {active?.name ?? '未挂载'}</span>
+            <span className="truncate">{active?.name ?? '未挂载'}</span>
             <ChevronDown size={13} />
           </Button>
+          {!workshop && (
+            <Tool
+              label="创作工作台"
+              icon={WandSparkles}
+              size={17}
+              onClick={() => set({ modal: 'production', productionTab: 'multicam', playing: false })}
+            />
+          )}
           {!workshop && (
             <Tool
               label="封面工坊"
@@ -252,7 +291,7 @@ function App() {
           <Tool label="项目设置" icon={Settings2} size={17} onClick={() => set({ modal: 'settings' })} />
           <Button
             className="primary export"
-            disabled={busy || !duration(project.tracks)}
+            disabled={(busy && !queueActive) || (!hasQueue && !duration(project.tracks))}
             onClick={() => {
               set({ playing: false, modal: 'export' })
             }}

@@ -90,6 +90,7 @@ export class StudioMedia {
   private previews = new Map<string, string>()
   private generated = new Set<string>()
   private links: Links
+  private fullDownloads = new Set<string>()
   constructor(
     readonly skills: Skills,
     readonly tools: MediaTools,
@@ -367,6 +368,43 @@ export class StudioMedia {
       }
     }
     return { skill, notice: ['已分析 ' + completed + ' 段', ...notices].join('。') }
+  }
+  async importFull(
+    url: string,
+    cookie: string | undefined,
+    proxy: import('@lumia/core-schema').ProxySize,
+    task: Task,
+  ) {
+    const project = this.directory()
+    if (cookie && (await stat(cookie)).size > 8 * 1024 * 1024) throw Error('Cookies 文件过大')
+    const scope = cookie ? await checksum(cookie, task.signal) : ''
+    // Leave space for yt-dlp's fragment names under Windows' working directory limit.
+    const key = createHash('sha256').update(JSON.stringify([url, scope])).digest('hex').slice(0, 24)
+    const dir = join(project, 'cache', 'downloads', key)
+    if (this.fullDownloads.has(dir)) throw Error('此视频正在导入')
+    this.fullDownloads.add(dir)
+    try {
+      await mkdir(dir, { recursive: true })
+      task.report(0, '检查整段视频与续传进度')
+      const input = await this.links.downloadFull(dir, url, cookie, task.signal, step(task, 0, 0.74))
+      const output = join(project, 'media', randomUUID() + '.mp4')
+      const asset = await importOne(this.tools, project, input.file, proxy, task.signal, step(task, 0.75, 1))
+      task.signal.throwIfAborted()
+      if (asset.kind !== 'video' || (input.duration && asset.durationTicks / SECOND + 2 < input.duration)) {
+        await rm(input.file, { force: true })
+        throw Error('视频不完整，请重新下载')
+      }
+      if (project !== this.directory()) throw Error('工程已更换，返回原工程后可继续导入')
+      await mkdir(join(project, 'media'), { recursive: true })
+      await rename(input.file, output)
+      if (asset.proxyPath === input.file) asset.proxyPath = output
+      asset.sourcePath = output
+      asset.name = input.name
+      await rm(dir, { recursive: true, force: true, maxRetries: 3 }).catch(() => {})
+      return asset
+    } finally {
+      this.fullDownloads.delete(dir)
+    }
   }
   async importRange(
     url: string,

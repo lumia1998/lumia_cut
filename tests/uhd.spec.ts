@@ -3,6 +3,44 @@ import { join } from 'node:path'
 import { mkdir } from 'node:fs/promises'
 import { button, launch, media, loadAssets, selectOutput, verifyExport } from './helpers'
 
+test('AV1 and HEVC 10-bit exports retain the requested format, including across codec changes', async ({}, info) => {
+  const dir = info.outputPath('ten-bit')
+  await mkdir(dir, { recursive: true })
+  const source = join(dir, 'ramp.mkv')
+  media(['-y', '-f', 'lavfi', '-i', 'testsrc2=s=1280x720:r=30:d=1,format=yuv420p10le', '-c:v', 'ffv1', source])
+  const { app, page } = await launch(dir)
+  try {
+    await loadAssets(app, page, [source])
+    await button(page, '添加 ramp.mkv').click()
+    await page.setViewportSize({ width: 1090, height: 720 })
+    for (const [codec, depth, hardware] of [
+      ['av1', 10, true], ['hevc', 10, true], ['av1', 10, false], ['h264', 8, true], ['av1', 8, true],
+    ] as const) {
+      const file = join(dir, [codec, depth, hardware].join('-') + '.mp4')
+      await selectOutput(app, file)
+      await button(page, '导出').click()
+      await page.getByLabel('编码格式').selectOption(codec)
+      const depthSelect = page.getByLabel('编码位深')
+      if (depth === 10) await depthSelect.selectOption('10')
+      else if (codec === 'h264') await expect(depthSelect).toHaveCount(0)
+      else await expect(depthSelect).toHaveValue('8')
+      await page.getByLabel('分辨率').selectOption('720')
+      await page.getByLabel('帧率').selectOption('30')
+      await page.getByLabel('硬件加速').setChecked(hardware)
+      await page.getByLabel('AAC 音频').uncheck()
+      await button(page, '开始导出').click()
+      await verifyExport(page)
+      const [video] = JSON.parse(media(['-show_streams', '-of', 'json', file], 'ffprobe')).streams
+      expect(video).toMatchObject({
+        codec_name: codec, pix_fmt: depth === 10 ? 'yuv420p10le' : 'yuv420p', nb_frames: '30', width: 1280, height: 720,
+      })
+      console.log(codec, depth, hardware, video.tags.encoder, video.pix_fmt)
+    }
+  } finally {
+    await app.close()
+  }
+})
+
 for (const rate of [30, 60])
   test('4K' + rate + ' source plays from a 1080p proxy and exports from the original', async ({}, info) => {
     test.setTimeout(200000)

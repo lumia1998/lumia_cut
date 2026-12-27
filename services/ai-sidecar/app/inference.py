@@ -62,7 +62,7 @@ def align(job, samples, raw, language, report):
     def factory(folder):
         return load_align_model(language,device(),model_name=str(folder),model_cache_only=True)
     model, metadata = pool.load('align-'+language, factory,report,job.check)
-    result = force_align(raw,model,metadata,samples,device(),return_char_alignments=True)
+    result = force_align(raw,model,metadata,samples,device(),return_char_alignments=language == 'zh')
     return result['segments']
 
 
@@ -118,6 +118,18 @@ def reconcile_chinese(primary, alternate):
     return primary
 
 
+def transcription_cache(key):
+    # Keep existing checkpoints addressable even when Windows limits mkdir to 248 characters.
+    cache = ROOT / 'assets-cache' / key
+    if os.name == 'nt':
+        path = os.path.abspath(cache)
+        if not path.startswith(('\\\\?\\', '\\\\.\\')):
+            path = '\\\\?\\UNC\\' + path[2:] if path.startswith('\\\\') else '\\\\?\\' + path
+        cache = Path(path)
+    cache.mkdir(parents=True, exist_ok=True)
+    return cache
+
+
 def transcribe(job, payload):
     file = Path(payload['path']).resolve(strict=True)
     if not file.is_relative_to((ROOT/'projects').resolve()) or file.suffix!='.wav' or 'cache' not in file.parts:
@@ -125,10 +137,9 @@ def transcribe(job, payload):
     requested=payload.get('language','auto')
     from .models import inventory
     verify_zh = any(m['name']=='sensevoice' and m['ready'] for m in inventory())
-    key = 'asr-v3-' + digest(file) + '-' + requested + ('-dual' if verify_zh else '') + '-' + str(payload['duration'])
-    cache = ROOT/'assets-cache'/key
-    cache.mkdir(parents=True,exist_ok=True)
-    tool = pool.load('whisper',load_whisper,lambda v,s:job.report(v*.12,s),job.check)
+    key = 'asr-v4-' + digest(file) + '-' + requested + ('-dual' if verify_zh else '') + '-' + str(payload['duration'])
+    cache = transcription_cache(key)
+    tool = None
     language=None if requested=='auto' else requested
     segments=[]
     with wave.open(str(file),'rb') as wav:
@@ -152,6 +163,8 @@ def transcribe(job, payload):
             samples = np.frombuffer(chunk,dtype='<i2').astype('float32')/32768
             parts=[]
             if np.max(np.abs(samples),initial=0)>0.002:
+                if tool is None:
+                    tool = pool.load('whisper', load_whisper, lambda v, s: progress(v * .12, s), job.check)
                 iterator,info=tool.transcribe(samples,language=language,beam_size=5,word_timestamps=True,
                     vad_filter=True,condition_on_previous_text=False, vad_parameters={'min_silence_duration_ms':450})
                 if (language or info.language)=='zh':
@@ -175,13 +188,16 @@ def transcribe(job, payload):
                 if parts:
                     language=language or info.language
                 if parts and language in ('zh','en'):
-                    progress(.55,'字级对齐')
+                    progress(.55, '单词对齐' if language == 'en' else '字级对齐')
                     parts=align(job,samples,parts,language,lambda v,s:progress(.55+.4*v,s))
             batch=convert(parts,index*CHUNK*SECOND,min(payload['duration'],round(total*SECOND/RATE)))
             job.check()
             temp=checkpoint.with_suffix('.tmp')
-            temp.write_text(json.dumps(dict(segments=batch,language=language),ensure_ascii=False),'utf8')
-            temp.replace(checkpoint)
+            try:
+                temp.write_text(json.dumps(dict(segments=batch,language=language),ensure_ascii=False),'utf8')
+                temp.replace(checkpoint)
+            finally:
+                temp.unlink(missing_ok=True)
             segments.extend(batch)
     if not segments:
         raise ValueError('未检测到可转写的语音')
@@ -250,7 +266,9 @@ def cutout(job,payload):
     def factory(folder):
         config=ort.SessionOptions()
         config.intra_op_num_threads=6
-        return ort.InferenceSession(str(folder/'onnx/model.onnx'),config,providers=onnx_providers())
+        config.enable_mem_pattern=False
+        config.enable_cpu_mem_arena=False
+        return ort.InferenceSession(str(folder/'onnx/model.onnx'),config,providers=['CPUExecutionProvider'])
     model=pool.load('birefnet',factory,lambda p,s:job.report(p*.6,s),job.check)
     job.report(.68,'分离主体')
     with Image.open(path) as original:
@@ -274,6 +292,9 @@ def cutout(job,payload):
 
 
 def run(job,payload):
+    if payload['type']=='track-face':
+        from .faces import track_face
+        return track_face(job,payload)
     if payload['type'] in ('analyze-shot','separate-audio','semantic-index','semantic-search'):
         from .studio import dispatch
         return dispatch(job,payload)

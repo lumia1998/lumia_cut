@@ -467,17 +467,14 @@ export class Studio {
         if (c.cookies && !cookie) return {}
         return { reference: await this.media.link(c.url, cookie, c.at, task) }
       }
+      case 'importFull':
       case 'importRange': {
         const cookie = c.cookies ? await this.pick('选择 cookies.txt', ['txt']) : undefined
         if (c.cookies && !cookie) return {}
-        const media = await this.media.importRange(
-          c.url,
-          cookie,
-          c.startTicks,
-          c.endTicks,
-          this.host.project()?.settings.proxy ?? 1080,
-          task,
-        )
+        const proxy = this.host.project()?.settings.proxy ?? 1080
+        const media = c.action === 'importFull'
+          ? await this.media.importFull(c.url, cookie, proxy, task)
+          : await this.media.importRange(c.url, cookie, c.startTicks, c.endTicks, proxy, task)
         this.host.files.set(media.id, media)
         return { media }
       }

@@ -2,11 +2,13 @@ import { spawn } from 'node:child_process'
 import { createReadStream } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { join } from 'node:path'
+import type { ExportOptions } from '@lumia/core-schema'
 import manifest from '../../../../vendor/media-tools.json'
 
 export async function checksum(file: string, signal?: AbortSignal) {
   const hash = createHash('sha256')
-  for await (const data of createReadStream(file, { signal })) hash.update(data)
+  // Avoid thousands of async reads per bundled binary in the Electron main process.
+  for await (const data of createReadStream(file, { signal, highWaterMark: 1024 * 1024 })) hash.update(data)
   return hash.digest('hex')
 }
 
@@ -17,8 +19,21 @@ interface Options {
   cwd?: string
 }
 export type Tool = keyof typeof manifest.files
+type Codec = NonNullable<ExportOptions['codec']>
+export const softwareEncoders: Record<Codec, string> = {
+  h264: 'libx264',
+  hevc: 'libx265',
+  av1: 'libsvtav1',
+}
+
+export function encoderPixelFormat(bitDepth: ExportOptions['bitDepth'], hardware: boolean) {
+  if (bitDepth !== 10) return 'yuv420p'
+  return hardware ? 'p010le' : 'yuv420p10le'
+}
+
 export class MediaTools {
   private ready?: Promise<void>
+  private readonly hardwareEncoders = new Map<string, string>()
   constructor(readonly folder: string) {}
   verify() {
     this.ready ??= this.validate().catch((error) => {
@@ -95,9 +110,17 @@ export class MediaTools {
     )
     return JSON.parse(stdout)
   }
-  async hardware(signal: AbortSignal,codec:'h264'|'hevc'='h264') {
-    for (const engine of ['nvenc','qsv','amf','mf']) {
-      const encoder=codec+'_'+engine
+  invalidateHardware(codec: Codec, encoder: string, bitDepth: ExportOptions['bitDepth'] = 8) {
+    const key = codec + ':' + bitDepth
+    if (this.hardwareEncoders.get(key) === encoder) this.hardwareEncoders.delete(key)
+  }
+  async hardware(signal: AbortSignal, codec: Codec = 'h264', bitDepth: ExportOptions['bitDepth'] = 8) {
+    signal.throwIfAborted()
+    const key = codec + ':' + bitDepth
+    const cached = this.hardwareEncoders.get(key)
+    if (cached) return cached
+    for (const engine of ['nvenc', 'qsv', 'amf', 'mf']) {
+      const encoder = codec + '_' + engine
       signal.throwIfAborted()
       try {
         await this.ffmpeg(
@@ -112,18 +135,22 @@ export class MediaTools {
             '1',
             '-c:v',
             encoder,
+            '-pix_fmt',
+            encoderPixelFormat(bitDepth, true),
             '-f',
             'null',
             '-',
           ],
           { timeout: 7000, signal },
         )
+        signal.throwIfAborted()
+        this.hardwareEncoders.set(key, encoder)
         return encoder
       } catch {
         signal.throwIfAborted()
       }
     }
-    return codec==='hevc'?'libx265':'libx264'
+    return softwareEncoders[codec]
   }
 }
 export interface Probe {

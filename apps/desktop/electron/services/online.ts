@@ -9,6 +9,8 @@ import {
   annotation,
   assistantSettings,
   filterPreset,
+  mouthRate,
+  SECOND,
   transitionType,
   type AiInput,
   type AiJob,
@@ -35,6 +37,30 @@ import {
   runAgentLoop,
   stripV1,
 } from './agent'
+
+// SAPI viseme IDs 0–21, from silence through bilabials, grouped by mouth opening.
+const mouthOpening = [0, 3, 4, 4, 3, 2, 2, 1, 2, 4, 3, 4, 2, 2, 2, 1, 1, 1, 1, 1, 2, 0]
+
+export function speechPoses(events: string, durationTicks: number) {
+  const cues = events.trim().split(/\r?\n/).map((row) => row.split(',').map(Number))
+    .filter(([at, duration, id]) => at >= 0 && duration > 0 && mouthOpening[id] !== undefined)
+    .sort(([a], [b]) => a - b)
+  const last = cues.at(-1)
+  if (!last || !cues.some(([, , id]) => mouthOpening[id] > 0)) return
+  // Some Windows voices report positions on a 16 kHz clock for a 22.05 kHz WAV.
+  // Durations are real milliseconds. Check the tail against the decoded file.
+  const length = durationTicks * 1000 / SECOND
+  const scale = [1, 16000 / 22050].find((ratio) =>
+    Math.abs(last[0] * ratio + last[1] - length) <= 40)
+  if (!scale || length > 86400000) return
+  const poses = Array<string>(Math.ceil(durationTicks * mouthRate / SECOND)).fill('.')
+  const frame = (ms: number) => Math.min(poses.length, Math.round(ms * mouthRate / 1000))
+  for (const [at, duration, id] of cues) {
+    const start = at * scale
+    poses.fill(String(mouthOpening[id]), frame(start), frame(start + duration))
+  }
+  return poses.join('')
+}
 
 const defaults: AssistantSettings = {
   provider: 'local',
@@ -84,15 +110,6 @@ const freesound = z.object({
   ),
 })
 
-export function detectPngHasAlphaChannel(bytes: Buffer): boolean {
-  // PNG signature + IHDR chunk: byte 25 is color type (4 = gray+alpha, 6 = RGBA)
-  if (bytes.length >= 26 && bytes.subarray(0, 8).equals(Buffer.from('89504e470d0a1a0a', 'hex'))) {
-    const colorType = bytes[25]
-    return colorType === 4 || colorType === 6
-  }
-  return false
-}
-
 export class Online {
   settings: AssistantSettings = { ...defaults }
   private credentials: Record<string, string> = {}
@@ -105,6 +122,8 @@ export class Online {
     { endpoint: string; isMagpie: boolean; models: DiscoveredModel[]; imageModels: DiscoveredModel[] }
   >()
   private sessionIds = new Map<string, string>()
+  private catalogRequests = new Map<string, number>()
+  private speechCatalog?: { endpoint: string; models: DiscoveredModel[] }
   constructor(readonly root: string) {}
   get configured() {
     return Object.keys(this.credentials)
@@ -176,10 +195,23 @@ export class Online {
     provider: 'magpie' | 'ollama' | 'openai' | 'gemini' | 'anthropic',
     endpoint?: string,
     timeoutMs?: number,
+    imagesOnly = false,
   ) {
+    const scope = imagesOnly ? provider + ':images' : provider
+    const request = (this.catalogRequests.get(scope) ?? 0) + 1
+    this.catalogRequests.set(scope, request)
     const key = this.optionalKey(provider)
     const result = await probeProviderEndpoint(provider, endpoint, key, timeoutMs)
-    if (result.ok && (result.discovered || result.imageModels)) {
+    if (this.catalogRequests.get(scope) !== request) return result
+    const current = this.discoveredCatalog.get(provider)
+    if (provider === 'magpie' && !imagesOnly) {
+      this.speechCatalog = result.ok && result.speechModels
+        ? { endpoint: result.endpoint.replace(/\/+$/, ''), models: result.speechModels }
+        : undefined
+    }
+    if (imagesOnly) {
+      if (current) current.imageModels = result.imageModels ?? []
+    } else if (result.ok && (result.discovered || result.imageModels)) {
       this.discoveredCatalog.set(provider, {
         endpoint: result.endpoint.replace(/\/+$/, ''),
         isMagpie: Boolean(result.isMagpie),
@@ -264,19 +296,20 @@ export class Online {
       }
     return items
   }
-  async download(id: string, signal: AbortSignal) {
+  async download(id: string, directory: string, signal: AbortSignal) {
     const item = this.downloads.get(id)
     if (!item) throw Error('请重新搜索素材')
     const folder = join(this.root, 'assets-cache')
     await mkdir(folder, { recursive: true })
-    const file = join(folder, id + '.' + item.ext)
+    const filename = randomUUID() + '.' + item.ext
+    const file = join(directory, 'media', filename)
     const response = await fetch(item.url, {
       signal: AbortSignal.any([signal, AbortSignal.timeout(90000)]),
       redirect: 'error',
     })
     if (!response.ok || !response.body) throw Error('素材下载失败')
-    const temp = file + '.part'
-    const handle = await open(temp, 'w')
+    const temp = join(folder, filename + '.part')
+    const handle = await open(temp, 'wx')
     try {
       let size = 0
       for await (const chunk of response.body as unknown as AsyncIterable<Uint8Array>) {
@@ -293,17 +326,47 @@ export class Online {
     return file
   }
 
+  requestedImageSize(provider: 'openai' | 'gemini' | 'magpie', protocol?: ImageApiProtocol) {
+    const useSettings = !this.settings.imageProvider || this.settings.imageProvider === provider
+    const chosen = protocol ?? (useSettings ? this.settings.imageProtocol : undefined) ?? 'auto'
+    if (chosen === 'gemini-v1beta' || (provider === 'gemini' && chosen === 'auto')) return undefined
+    return '1024x1024'
+  }
+
   async image(
     provider: 'openai' | 'gemini' | 'magpie',
     prompt: string,
     signal: AbortSignal,
     options?: { transparent?: boolean; model?: string; protocol?: ImageApiProtocol },
   ): Promise<Buffer> {
+    signal.throwIfAborted()
+    try {
+      return await this.requestImage(provider, prompt, signal, options)
+    } catch (error) {
+      signal.throwIfAborted()
+      if (error instanceof Error && error.name === 'TimeoutError')
+        throw Error('等待绘图结果超时，请先在服务端核对生成记录，再决定是否重试')
+      if (error instanceof TypeError && error.message === 'fetch failed')
+        throw Error('绘图连接中断，请检查服务状态并刷新绘图模型，重试前请核对生成记录')
+      throw error
+    }
+  }
+
+  private async requestImage(
+    provider: 'openai' | 'gemini' | 'magpie',
+    prompt: string,
+    signal: AbortSignal,
+    options?: { transparent?: boolean; model?: string; protocol?: ImageApiProtocol },
+  ): Promise<Buffer> {
     const transparent = options?.transparent ?? this.settings.imageTransparent ?? true
-    const configuredModel = options?.model?.trim() || this.settings.imageModel?.trim() || ''
-    const chosenProtocol: ImageApiProtocol = options?.protocol ?? this.settings.imageProtocol ?? 'auto'
+    const useImageSettings = !this.settings.imageProvider || this.settings.imageProvider === provider
+    const configuredModel = options?.model?.trim() || (useImageSettings && this.settings.imageModel?.trim()) || ''
+    const size = this.requestedImageSize(provider, options?.protocol)
     const key = provider === 'magpie' ? this.optionalKey('magpie') : this.key(provider)
-    const customBase = (this.settings.imageEndpoint?.trim() || this.settings.endpoint?.trim() || '').replace(/\/+$/, '')
+    const customBase = (
+      (useImageSettings && this.settings.imageEndpoint?.trim()) ||
+      (this.settings.provider === provider && this.settings.endpoint?.trim()) || ''
+    ).replace(/\/+$/, '')
 
     const resolveImageBase = async (target: 'openai' | 'gemini' | 'magpie'): Promise<string> => {
       if (target === 'magpie') return normalizeGatewayUrl(await detectMagpieEndpoint(customBase))
@@ -314,7 +377,7 @@ export class Online {
     }
 
     const base = await resolveImageBase(provider)
-    const sessionId = provider === 'magpie' ? this.sessionFor('image:' + (configuredModel || 'default')) : undefined
+    const sessionId = provider === 'magpie' ? this.sessionFor('image:' + base + ':' + configuredModel) : undefined
 
     const callGeminiImage = async (): Promise<Buffer> => {
       const model = configuredModel || 'gemini-2.5-flash-image'
@@ -328,7 +391,7 @@ export class Online {
       }
       if (sessionId) headers['x-session-affinity'] = sessionId
 
-      const makeBody = (withNativeAlpha: boolean) => ({
+      const body = {
         contents: [
           {
             parts: [
@@ -342,31 +405,21 @@ export class Online {
         ],
         generationConfig: {
           responseModalities: ['IMAGE'],
-          ...(withNativeAlpha
+          ...(transparent
             ? {
                 responseMimeType: 'image/png',
                 imageConfig: { background: 'TRANSPARENT' },
               }
             : {}),
         },
-      })
-      let response = await fetch(endpoint, {
+      }
+      const response = await fetch(endpoint, {
         method: 'POST',
         headers,
-        body: JSON.stringify(makeBody(transparent)),
+        body: JSON.stringify(body),
         redirect: 'error',
         signal: AbortSignal.any([signal, AbortSignal.timeout(180000)]),
       })
-      // Fallback gracefully if an older Gemini image model rejects imageConfig.background
-      if (!response.ok && response.status === 400 && transparent) {
-        response = await fetch(endpoint, {
-          method: 'POST',
-          headers,
-          body: JSON.stringify(makeBody(false)),
-          redirect: 'error',
-          signal: AbortSignal.any([signal, AbortSignal.timeout(180000)]),
-        })
-      }
       if (!response.ok) throw Error('生成图片失败 ' + response.status)
       const json = (await response.json()) as {
         candidates?: { content?: { parts?: { inlineData?: { data?: string } }[] } }[]
@@ -376,7 +429,7 @@ export class Online {
       return validateImageBytes(Buffer.from(data, 'base64'))
     }
 
-    const callOpenAiImages = async (): Promise<{ ok: true; bytes: Buffer } | { ok: false; status: number }> => {
+    const callOpenAiImages = async (): Promise<Buffer> => {
       // OpenAI / GPT Image (gpt-image-1 / 1.5 / 2) / Magpie unified /v1/images/generations bridge
       const endpoint = normalizeGatewayUrl(ensureV1(base) + '/images/generations')
       const headers: Record<string, string> = { 'Content-Type': 'application/json' }
@@ -386,31 +439,26 @@ export class Online {
       }
       if (sessionId) headers['x-session-affinity'] = sessionId
       const model = configuredModel || 'gpt-image-1'
-      const makeBody = (withAlpha: boolean): Record<string, unknown> => ({
+      const body = {
         model,
-        size: '1024x1024',
+        size,
         prompt,
-        ...(withAlpha ? { background: 'transparent', output_format: 'png' } : {}),
-      })
-      let response = await fetch(endpoint, {
+        ...(transparent ? { background: 'transparent', output_format: 'png' } : {}),
+      }
+      const response = await fetch(endpoint, {
         method: 'POST',
         headers,
-        body: JSON.stringify(makeBody(transparent)),
+        body: JSON.stringify(body),
         redirect: 'error',
         signal: AbortSignal.any([signal, AbortSignal.timeout(180000)]),
       })
-      // Some upstream Magpie drawing models (Flux/Seedream/DALL-E) reject background/output_format;
-      // retry cleanly without them (local BiRefNet cutout handles alpha if needed).
-      if (!response.ok && response.status === 400 && transparent) {
-        response = await fetch(endpoint, {
-          method: 'POST',
-          headers,
-          body: JSON.stringify(makeBody(false)),
-          redirect: 'error',
-          signal: AbortSignal.any([signal, AbortSignal.timeout(180000)]),
-        })
+      if (!response.ok) {
+        if (response.status === 404 && provider === 'magpie') {
+          throw Error('生成图片失败 404，请检查网关和模型名称。需要 Gemini 接口时，请在设置中选择 Gemini v1beta 绘图协议')
+        }
+        const hint = response.status === 400 && transparent ? '，请检查模型参数或选择「生成后去背景」' : ''
+        throw Error('生成图片失败 ' + response.status + hint)
       }
-      if (!response.ok) return { ok: false, status: response.status }
       const json = (await response.json()) as {
         data?: { b64_json?: string; url?: string }[]
         candidates?: { content?: { parts?: { inlineData?: { data?: string } }[] } }[]
@@ -433,30 +481,14 @@ export class Online {
         }
       }
       if (!image) throw Error('无效的图片响应')
-      return { ok: true, bytes: validateImageBytes(image) }
+      return validateImageBytes(image)
     }
 
-    if (chosenProtocol === 'gemini-v1beta' || (provider === 'gemini' && chosenProtocol === 'auto')) {
+    if (!size) {
       return callGeminiImage()
     }
-    if (chosenProtocol === 'images-generations' || provider === 'openai') {
-      const res = await callOpenAiImages()
-      if (!res.ok) throw Error('生成图片失败 ' + res.status)
-      return res.bytes
-    }
-
-    // provider === 'magpie' && chosenProtocol === 'auto':
-    // Prefer Magpie's unified /v1/images/generations bridge (maps GPT Image, Gemini Nano Banana, Flux, etc.);
-    // fall back to /v1beta/models/<model>:generateContent if a Gemini model isn't routed on /v1/images/generations.
-    const primary = await callOpenAiImages()
-    if (primary.ok) return primary.bytes
-    if (
-      /gemini|banana|imagen/i.test(configuredModel) &&
-      [400, 404, 405, 501].includes(primary.status)
-    ) {
-      return callGeminiImage()
-    }
-    throw Error('生成图片失败 ' + primary.status)
+    // A protocol or format change requires a new, explicit generation request.
+    return callOpenAiImages()
   }
 
   canUseRemoteLlm(): boolean {
@@ -538,14 +570,12 @@ export class Online {
     const specs = mcp?.agentToolSpecs(isWorkshop ? 'workshop' : 'editor').filter((tool) => allowed(tool.name)) ?? []
     const accumulator = mcp?.project ? new ProposalAccumulator(mcp.project) : null
 
-    const cachedImageModels =
-      this.discoveredCatalog.get(this.settings.imageProvider ?? 'magpie')?.imageModels ??
-      this.discoveredCatalog.get('magpie')?.imageModels ??
-      []
+    const imageProvider = this.settings.imageProvider ?? 'magpie'
+    const cachedImageModels = this.discoveredCatalog.get(imageProvider)?.imageModels ?? []
     const imageHint =
       !isWorkshop && (cachedImageModels.length || this.settings.imageModel)
         ? '\n当前可用画图模型（调用 propose_generate_sticker 时可选用）：provider=' +
-          (this.settings.imageProvider ?? 'gemini') +
+          imageProvider +
           (this.settings.imageModel ? '，默认模型=' + this.settings.imageModel : '') +
           (cachedImageModels.length
             ? '，已发现模型=' + cachedImageModels.slice(0, 12).map((m) => m.id).join(', ')
@@ -558,6 +588,7 @@ export class Online {
         'AI 学习与手动打标是平行关系：用户用自然语言描述目标片段或技巧时，请主动调用工具直接落盘凭证与结构化技巧标注，再用简洁中文汇报结果。\n' +
         (ctx ? '当前上下文：' + JSON.stringify(ctx) : '')
       : '你是 LumiaCut 专业智能剪辑助手。你可以先调用只读工具（load_skill_evidences / get_skill_recipe / read_transcript / search_sfx_semantic / list_builtin_sfx / search_fx_templates）查看挂载的博主风格配方和素材，再连续调用多个 propose_* 工具（分割、裁剪、转场、变速、滤镜、花字、关键帧、音效、透明贴纸生成等）编排完整剪辑方案。\n' +
+        '需要字幕、对白气泡时优先用本地模板（search_fx_templates 搜索气泡），将 bubble 参数用于添加文字、花字或批量字幕样式。复杂插画和透明贴纸可用生图。' +
         '所有 propose_* 修改都会合并为一个可审核提案供用户一键确认，切勿声称已直接改盘，而是说明生成了哪些修改提案以及引用了哪条风格凭证。' +
         imageHint +
         '\n' +
@@ -712,12 +743,39 @@ export class Online {
     }
   }
 
+  private cachedLocalVoices?: string[]
+
+  async listLocalVoices(): Promise<string[]> {
+    if (this.cachedLocalVoices) return this.cachedLocalVoices
+    const script = [
+      'Add-Type -AssemblyName System.Speech',
+      '$s = New-Object System.Speech.Synthesis.SpeechSynthesizer',
+      '$s.GetInstalledVoices() | Where-Object { $_.Enabled } | ForEach-Object { $_.VoiceInfo.Name }',
+      '$s.Dispose()',
+    ].join('; ')
+    try {
+      const { stdout } = await execFileAsync(
+        'powershell.exe',
+        ['-NoProfile', '-NonInteractive', '-Command', script],
+        { windowsHide: true, timeout: 15000 },
+      )
+      const voices = stdout
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter(Boolean)
+      this.cachedLocalVoices = voices.length ? voices : ['默认系统语音']
+      return this.cachedLocalVoices
+    } catch {
+      return ['默认系统语音']
+    }
+  }
+
   async synthesizeSpeech(
     text: string,
     options: { provider: 'local' | 'magpie' | 'openai'; voice?: string; model?: string; speed?: number },
     outDir: string,
     signal: AbortSignal,
-  ): Promise<{ file: string; label: string }> {
+  ): Promise<{ file: string; label: string; visemes?: string }> {
     await mkdir(outDir, { recursive: true })
     const speed = Math.max(0.5, Math.min(2, options.speed ?? 1))
 
@@ -726,32 +784,42 @@ export class Online {
       const txtPath = join(outDir, 'tts-' + randomUUID() + '.txt')
       await writeFile(txtPath, text, 'utf8')
       const rate = Math.max(-6, Math.min(6, Math.round((speed - 1) * 5)))
+      const escapedVoice = options.voice ? options.voice.replace(/'/g, "''") : ''
       const script = [
+        "$ErrorActionPreference = 'Stop'",
         'Add-Type -AssemblyName System.Speech',
         '$s = New-Object System.Speech.Synthesis.SpeechSynthesizer',
         `$s.Rate = ${rate}`,
-        options.voice
-          ? `$v = $s.GetInstalledVoices() | Where-Object { $_.VoiceInfo.Name -like '*${options.voice.replace(/'/g, '')}*' } | Select-Object -First 1; if ($v) { $s.SelectVoice($v.VoiceInfo.Name) }`
+        escapedVoice && escapedVoice !== '默认系统语音'
+          ? `$v = $s.GetInstalledVoices() | Where-Object { $_.VoiceInfo.Name -eq '${escapedVoice}' -or $_.VoiceInfo.Name -like '*${escapedVoice}*' } | Select-Object -First 1; if ($v) { $s.SelectVoice($v.VoiceInfo.Name) }`
           : '$v = $s.GetInstalledVoices() | Where-Object { $_.VoiceInfo.Culture.Name -like "zh*" } | Select-Object -First 1; if ($v) { $s.SelectVoice($v.VoiceInfo.Name) }',
         `$text = Get-Content -LiteralPath '${txtPath.replace(/'/g, "''")}' -Raw -Encoding UTF8`,
         `$s.SetOutputToWaveFile('${wavPath.replace(/'/g, "''")}')`,
-        '$s.Speak($text)',
-        '$s.Dispose()',
+        'Register-ObjectEvent -InputObject $s -EventName VisemeReached -SourceIdentifier pose',
+        'try { $s.Speak($text) } finally { Unregister-Event -SourceIdentifier pose; $s.Dispose() }',
+        'Get-Event | Where-Object SourceIdentifier -eq pose | ForEach-Object { $e = $_.SourceEventArgs; "{0},{1},{2}" -f [int]$e.AudioPosition.TotalMilliseconds, [int]$e.Duration.TotalMilliseconds, $e.Viseme }',
       ].join('; ')
       try {
-        await execFileAsync(
+        const { stdout } = await execFileAsync(
           'powershell.exe',
           ['-NoProfile', '-NonInteractive', '-Command', script],
           { windowsHide: true, timeout: 60000, signal },
         )
+        return { file: wavPath, label: '本地配音', visemes: stdout }
+      } catch (error) {
+        await rm(wavPath, { force: true }).catch(() => {})
+        throw error
       } finally {
         await rm(txtPath, { force: true }).catch(() => {})
       }
-      return { file: wavPath, label: '本地配音' }
     }
 
     // Magpie or OpenAI-compatible POST /v1/audio/speech
-    const customBase = (this.settings.endpoint?.trim() || '').replace(/\/+$/, '')
+    const customBase = (
+      (this.settings.provider === options.provider && this.settings.endpoint.trim()) ||
+      (options.provider === 'magpie' && this.settings.imageProvider === 'magpie' && this.settings.imageEndpoint?.trim()) ||
+      ''
+    ).replace(/\/+$/, '')
     const base =
       options.provider === 'magpie'
         ? normalizeGatewayUrl(await detectMagpieEndpoint(customBase))
@@ -766,30 +834,24 @@ export class Online {
     if (options.provider === 'magpie') {
       headers['x-session-affinity'] = this.sessionFor('tts:' + (options.voice ?? 'alloy'))
     }
-    const model = options.model?.trim() || 'gpt-4o-mini-tts'
+    const catalog = options.provider === 'magpie' && this.speechCatalog?.endpoint === base.replace(/\/+$/, '')
+      ? this.speechCatalog.models : undefined
+    if (catalog && !catalog.length) throw Error('Magpie 未启用语音合成，请切换到本机配音或在网关添加语音模型后刷新')
+    const model = options.model?.trim() || catalog?.[0]?.id || 'gpt-4o-mini-tts'
     const voice = options.voice?.trim() || 'alloy'
-    let ext = 'wav'
-    let response = await fetch(endpoint, {
+    const response = await fetch(endpoint, {
       method: 'POST',
       headers,
       body: JSON.stringify({ model, input: text, voice, speed, response_format: 'wav' }),
       redirect: 'error',
       signal: AbortSignal.any([signal, AbortSignal.timeout(120000)]),
     })
-    if (!response.ok && response.status === 400) {
-      ext = 'mp3'
-      response = await fetch(endpoint, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({ model, input: text, voice, speed, response_format: 'mp3' }),
-        redirect: 'error',
-        signal: AbortSignal.any([signal, AbortSignal.timeout(120000)]),
-      })
-    }
-    if (!response.ok) throw Error('AI 语音合成失败 ' + response.status)
+    if (options.provider === 'magpie' && response.status === 404)
+      throw Error('Magpie 语音接口或模型不可用（404），请切换到本机配音或检查网关语音配置')
+    if (!response.ok) throw Error('AI 语音合成失败 ' + response.status + '，请检查密钥、模型或切换到本机配音')
     const buf = Buffer.from(await response.arrayBuffer())
     if (buf.length < 128) throw Error('语音合成返回数据为空')
-    const outPath = join(outDir, 'tts-' + randomUUID() + '.' + ext)
+    const outPath = join(outDir, 'tts-' + randomUUID() + '.wav')
     await writeFile(outPath, buf)
     return { file: outPath, label: `${options.provider === 'magpie' ? 'Magpie' : 'OpenAI'} 配音 (${voice})` }
   }

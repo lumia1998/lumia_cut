@@ -1,5 +1,6 @@
 import {
   allClips,
+  isSubtitle,
   approvedFont,
   duration,
   presetFilter,
@@ -7,6 +8,7 @@ import {
   initialTransform,
   SECOND,
   snapFrame,
+  timecode,
   transitionCatalog,
   type Bookmark,
   type Clip,
@@ -15,13 +17,14 @@ import {
   type PatchProposal,
   type Project,
   type Scene,
+  type TextClip,
   type TimelineOperation as Op,
   type Transcript,
   type TransitionType,
+  type WordMode,
 } from '@lumia/core-schema'
-import { apply, cut, insert, makeTrack, patch, remove, replace, setClipSpeed, uid } from './index'
+import { apply, cut, editableTexts, insert, makeTrack, patch, remove, replace, setClipSpeed, subtitleStyle, uid } from './index'
 import { sourceTick, timelineTick, transformAt, updateTransform } from './motion'
-import { followMedia } from './retime'
 
 export function assistantPatch(p: Project, intent: string, ops: Op[]): PatchProposal {
   if (!ops.length) throw Error('当前选区无法执行这个操作')
@@ -61,7 +64,7 @@ export function parseCommand(p: Project, selected: string[], tick: number, text:
     const nextSpeed = n > 0 && number?.[2] === '倍' ? n : target.speed ?? 1
     return assistantPatch(p, '调整速度', setClipSpeed(p, target, nextSpeed, reversed))
   }
-  if (/转场/.test(normalized) && target.kind !== 'audio') {
+  if (/转场/.test(normalized) && target.kind !== 'audio' && target.kind !== 'effect') {
     const type: TransitionType = normalized.includes('闪白')
       ? 'fade-white'
       : normalized.includes('黑')
@@ -80,7 +83,7 @@ export function parseCommand(p: Project, selected: string[], tick: number, text:
       }),
     ])
   }
-  if (/滤镜/.test(normalized) && target.kind !== 'audio') {
+  if (/滤镜/.test(normalized) && target.kind !== 'audio' && target.kind !== 'effect') {
     const preset: FilterPreset = normalized.includes('黑白')
       ? 'bw'
       : normalized.includes('复古') || normalized.includes('胶片')
@@ -147,46 +150,259 @@ export function proposalGroups(change: PatchProposal) {
     return [change.operations]
   return groups
 }
+type PlaybackClip = Extract<Clip, { kind: 'video' | 'audio' }>
+type SpeechTime = { start: number; end: number }
+
+function speechInterval(p: Project, media: PlaybackClip | undefined, interval: SpeechTime, align = true) {
+  function map(at: number) {
+    const tick = media ? timelineTick(media, at) : at
+    return align ? snapFrame(tick, p.fps) : tick
+  }
+  const from = map(interval.start)
+  const to = map(interval.end)
+  return {
+    start: Math.max(media?.start ?? 0, Math.min(from, to)),
+    end: Math.min(media?.end ?? Infinity, Math.max(from, to)),
+  }
+}
+
+function spokenExcerpt(line: { text: string; words: { text: string }[] }, indices: number[], language: string) {
+  if (!indices.length || indices.length === line.words.length) return line.text
+  let cursor = 0
+  const boundaries: number[] = []
+  for (const word of line.words) {
+    const index = line.text.indexOf(word.text, cursor)
+    if (index < 0) return indices.map((n) => line.words[n].text).join(language.startsWith('en') ? ' ' : '')
+    boundaries.push(index)
+    cursor = index + word.text.length
+  }
+  boundaries[0] = 0
+  return indices.map((i) => line.text.slice(boundaries[i], boundaries[i + 1])).join('').trim()
+}
+
+// Keep the source indices when a sentence appears on both sides of a cut.
+export function transcriptCues(p: Project, t: Transcript, selected: string[]) {
+  const source = allClips(p.tracks).filter((c): c is PlaybackClip =>
+    (c.kind === 'video' || c.kind === 'audio') && c.assetId === t.assetId)
+  const chosen = source.filter((clip) => selected.includes(clip.id))
+  const ranges = chosen.length ? chosen : source.filter((clip) => clip.trackId === source[0].trackId)
+  const cues: {
+    media?: PlaybackClip
+    segment: number
+    start: number
+    end: number
+    text: string
+    words: (SpeechTime & { text: string; index: number })[]
+  }[] = []
+  const last = new Map<string, number>()
+  const step = frame(p.fps)
+  for (const media of ranges.length ? ranges.sort((a, b) => a.start - b.start) : [undefined]) {
+    const track = media?.trackId ?? ''
+    for (let n = 0; n < t.segments.length; n++) {
+      const segment = media?.reversed ? t.segments.length - 1 - n : n
+      const line = t.segments[segment]
+      if (media && (line.end <= media.in || line.start >= media.out)) continue
+      const interval = speechInterval(p, media, line)
+      const start = Math.max(last.get(track) ?? 0, interval.start)
+      const end = interval.end
+      if (end - start < step) continue
+      const words = line.words.map((word, index) => {
+        const time = speechInterval(p, media, word, false)
+        return { index, text: word.text, start: Math.max(start, time.start), end: Math.min(end, time.end) }
+      }).filter((word) => word.end > word.start && word.text.length > 0)
+      if (line.words.length && !words.length) continue
+      const text = spokenExcerpt(line, words.map((word) => word.index), t.language)
+      cues.push({ media, segment, start, end, words, text })
+      last.set(track, end)
+    }
+  }
+  return cues
+}
+
+type TranscriptCue = ReturnType<typeof transcriptCues>[number]
+
+export function transcriptOccurrences(cues: TranscriptCue[]) {
+  const bySegment = new Map<number, TranscriptCue[][]>()
+  for (const cue of cues) {
+    const groups = bySegment.get(cue.segment) ?? []
+    const previousGroup = groups.findLast((group) => group[0].media?.trackId === cue.media?.trackId)
+    const previous = previousGroup?.at(-1)
+    const a = previous?.media
+    const b = cue.media
+    // Adjacent cuts in one take belong together. A replay of the source is a new occurrence.
+    if (a && b && a.trackId === b.trackId && a.end === b.start &&
+        !!a.reversed === !!b.reversed && (a.reversed ? a.in === b.out : a.out === b.in)) {
+      previousGroup!.push(cue)
+    } else {
+      groups.push([cue])
+    }
+    bySegment.set(cue.segment, groups)
+  }
+  return bySegment
+}
+
+function sliceClip(clip: Clip, start: number, end: number) {
+  let piece = clip
+  if (start > clip.start) {
+    const right = cut(piece, start, 'split')[1]
+    if (right?.type !== 'insert') throw Error('切点超出片段范围')
+    piece = right.clip
+  }
+  if (end < clip.end) {
+    const left = cut(piece, end, 'split')[0]
+    if (left?.type !== 'replace') throw Error('切点超出片段范围')
+    piece = left.clip
+  }
+  return piece
+}
+
+// Collapse only the edited lane, linked media and captions belonging to those clips.
+function removeSpeechRanges(p: Project, trackId: string, gaps: SpeechTime[]) {
+  const items = allClips(p.tracks)
+  const primary = items.filter((c) => c.trackId === trackId && c.end > gaps[0].start)
+  const links = new Set(primary.flatMap((c) => c.linkId ? [c.linkId] : []))
+  const affected = new Set(items.filter((c) => c.trackId === trackId || (c.linkId && links.has(c.linkId))))
+  const media = [...affected].filter((c): c is PlaybackClip => c.kind === 'video' || c.kind === 'audio')
+  const step = frame(p.fps)
+  const ops: Op[] = []
+  function collapse(time: number) {
+    let removed = 0
+    for (const gap of gaps) {
+      if (time <= gap.start) break
+      removed += Math.min(time, gap.end) - gap.start
+    }
+    return time - removed
+  }
+  for (const clip of items) {
+    if (clip.end <= gaps[0].start) continue
+    if (clip.kind === 'text' && clip.caption) {
+      const { assetId, sourceTrackId } = clip.caption
+      const linked = media.some((c) => c.assetId === assetId && (!sourceTrackId || c.trackId === sourceTrackId)
+        && clip.start < c.end && clip.end > c.start)
+      if (!linked && !affected.has(clip)) continue
+      const start = collapse(clip.start)
+      const end = collapse(clip.end)
+      if (end - start < step) {
+        ops.push({ type: 'remove', id: clip.id })
+        continue
+      }
+      if (end - start === clip.end - clip.start) {
+        ops.push(replace({ ...clip, start, end }))
+        continue
+      }
+      const updated = { ...clip, start, end, out: clip.in + end - start }
+      if (clip.karaoke?.words.length) {
+        const indices: number[] = []
+        const map = (tick: number) => clip.in + collapse(clip.start + tick - clip.in) - start
+        const words = clip.karaoke.words.flatMap((word, index) => {
+          const from = Math.max(clip.in, map(word.start))
+          const to = Math.min(updated.out, map(word.end))
+          if (to <= from) return []
+          indices.push(index)
+          return [{ ...word, start: from, end: to }]
+        })
+        const language = p.transcripts.find((t) => t.assetId === assetId)?.language ?? 'zh'
+        const text = spokenExcerpt({ text: clip.text, words: clip.karaoke.words }, indices, language)
+        if (!words.length || !text) {
+          ops.push({ type: 'remove', id: clip.id })
+          continue
+        }
+        updated.text = text
+        updated.karaoke = { ...clip.karaoke, words }
+      }
+      ops.push(replace(updated))
+      continue
+    }
+    if (!affected.has(clip)) continue
+    const pieces: Clip[] = []
+    let cursor = clip.start
+    let shift = 0
+    function keep(end: number) {
+      if (end - cursor < step) return
+      const piece = sliceClip(clip, cursor, end)
+      pieces.push({ ...piece, id: pieces.length ? uid() : clip.id, start: cursor - shift, end: end - shift })
+    }
+    for (const gap of gaps) {
+      if (gap.start >= clip.end) break
+      keep(gap.start)
+      cursor = Math.max(cursor, gap.end)
+      shift += gap.end - gap.start
+    }
+    keep(clip.end)
+    if (!pieces.length) ops.push({ type: 'remove', id: clip.id })
+    else {
+      ops.push(replace(pieces[0]))
+      for (const piece of pieces.slice(1)) ops.push({ type: 'insert', clip: piece })
+    }
+  }
+  return ops
+}
+
+export function occurrenceWords(occurrence: TranscriptCue[]) {
+  const words = new Map<number, TranscriptCue['words'][number]>()
+  for (const cue of occurrence) {
+    for (const word of cue.words) {
+      const existing = words.get(word.index)
+      if (existing) existing.end = Math.max(existing.end, word.end)
+      else words.set(word.index, { ...word })
+    }
+  }
+  return [...words.values()].sort((a, b) => a.index - b.index)
+}
+
+export function removeTranscriptOccurrence(p: Project, occurrence: TranscriptCue[], wordIndices?: number[]) {
+  const first = occurrence[0]
+  const last = occurrence.at(-1)
+  if (!first?.media || !last) throw Error('时间线上未找到对应音视频片段')
+  const gaps: SpeechTime[] = []
+  let intent = '剪除第' + (first.segment + 1) + '句'
+  if (wordIndices) {
+    const step = frame(p.fps)
+    const words = occurrenceWords(occurrence).filter((w) => wordIndices.includes(w.index))
+    if (!words.length) throw Error('请先选择要剪除的字词')
+    for (const word of words.sort((a, b) => a.start - b.start)) {
+      const start = Math.max(first.start, Math.floor(word.start / step) * step)
+      const end = Math.min(last.end, Math.ceil(word.end / step) * step)
+      const previous = gaps.at(-1)
+      if (previous && start <= previous.end) previous.end = Math.max(previous.end, end)
+      else gaps.push({ start, end })
+    }
+    intent = '剪除所选 ' + words.length + ' 个字词'
+  } else {
+    gaps.push({ start: first.start, end: last.end })
+  }
+  const ops = removeSpeechRanges(p, first.media.trackId, gaps)
+  const range = timecode(gaps[0].start, p.fps) + ' → ' + timecode(gaps.at(-1)!.end, p.fps)
+  return { ...assistantPatch(p, intent + ' · ' + range, ops), atomic: true }
+}
+
 export function captions(
   p: Project,
   t: Transcript,
   selected: string[],
   options?: { karaoke?: boolean; highlightColor?: string },
 ) {
-  const source = allClips(p.tracks).filter((c) => 'assetId' in c && c.assetId === t.assetId)
-  const chosen = source.filter((clip) => selected.includes(clip.id))
-  const focus = chosen[0] ?? source[0]
-  const ranges = focus ? (chosen.length ? chosen : source.filter((clip) => clip.trackId === focus.trackId)) : [undefined]
-  const lane = makeTrack('text')
-  const ops: Op[] = [{ type: 'addTrack', track: lane }]
-  let last = 0
-  for (const media of ranges.sort((left, right) => (left?.start ?? 0) - (right?.start ?? 0))) {
-    const map = (at: number) => snapFrame(media ? timelineTick(media, at) : at, p.fps)
-    const reverse = media && 'reversed' in media && media.reversed
-    const parts = [...t.segments.entries()]
-    if (reverse) parts.reverse()
-    for (const [i, segment] of parts) {
-    if (media && (segment.end <= media.in || segment.start >= media.out)) continue
-    const start = Math.max(last, media?.start ?? 0, map(reverse ? segment.end : segment.start))
-    const end = Math.min(media?.end ?? Infinity, map(reverse ? segment.start : segment.end))
-    if (end - start < frame(p.fps)) continue
-    const relWords = segment.words
-      .map((w) => ({
-        start: Math.max(0, map(reverse ? w.end : w.start) - start),
-        end: Math.min(end - start, map(reverse ? w.start : w.end) - start),
-        text: w.text.slice(0, 80),
-      }))
-      .filter((w) => w.end > w.start && w.text.length > 0)
-      .sort((left, right) => left.start - right.start)
-    if (segment.words.length && !relWords.length) continue
-    const line = relWords.length && relWords.length < segment.words.length
-      ? relWords.map((word) => word.text).join(t.language === 'en' ? ' ' : '') : segment.text
+  const lanes = new Map<string, ReturnType<typeof makeTrack>>()
+  const ops: Op[] = []
+  for (const { media, segment, start, end, text, words } of transcriptCues(p, t, selected)) {
+    const source = media?.trackId ?? ''
+    let lane = lanes.get(source)
+    if (!lane) {
+      lane = makeTrack('text')
+      lanes.set(source, lane)
+      ops.push({ type: 'addTrack', track: lane })
+    }
+    const relWords = words.map((word) => ({
+      start: word.start - start,
+      end: word.end - start,
+      text: word.text.slice(0, 80),
+    }))
     const karaoke =
       options?.karaoke || relWords.length > 0
         ? {
             enabled: Boolean(options?.karaoke),
             highlightColor: options?.highlightColor ?? '#FFE600',
-            words: relWords.length ? relWords : buildProportionalKaraokeWords(segment.text.slice(0, 500), end - start),
+            words: relWords.length && relWords.length <= 160 ? relWords : buildProportionalKaraokeWords(text, end - start),
           }
         : undefined
     ops.push({
@@ -195,43 +411,69 @@ export function captions(
         id: uid(),
         kind: 'text',
         version: 1,
-        caption: { assetId: t.assetId, segment: i },
+        caption: { assetId: t.assetId, segment, sourceTrackId: media?.trackId },
         ...(karaoke ? { karaoke } : {}),
         trackId: lane.id,
         start,
         end,
         in: 0,
         out: end - start,
-        transform: { ...initialTransform, y: 0.35 },
-        text: line.slice(0, 500),
+        transform: { ...initialTransform, y: 0.35 - [...lanes.keys()].indexOf(source) * 0.09 },
+        text: text.slice(0, 500),
         color: 'white',
         bold: true,
         fontSize: 60,
         align: 'center',
       },
     })
-    last = end
-    }
   }
-  if (ops.length === 1) throw Error('所选区间没有字幕')
+  if (!ops.length) throw Error('所选区间没有字幕')
   return ops
 }
 
-export function buildProportionalKaraokeWords(text: string, durationTicks: number) {
-  const tokens = text
-    .trim()
-    .split(/(\s+)/)
-    .flatMap((part) => (/^\s+$/.test(part) ? [part] : /[a-zA-Z0-9]{2,}/.test(part) ? [part] : Array.from(part)))
-    .filter((tok) => tok.length > 0)
-    .slice(0, 150)
-  if (!tokens.length || durationTicks <= 0) return []
+export function buildProportionalKaraokeWords(text: string, durationTicks: number, offset = 0) {
+  const line = text.slice(0, 500)
+  const words = line.match(/[a-zA-Z0-9]{1,80}|[\s\S]/gu) ?? []
+  if (!words.length || durationTicks <= 0) return []
+  const parts = words.length > 160 ? Array.from(line) : words
+  const tokens: string[] = []
+  const chunkSize = Math.ceil(parts.length / 160)
+  for (let i = 0; i < parts.length; i += chunkSize) {
+    tokens.push(parts.slice(i, i + chunkSize).join(''))
+  }
   const totalWeight = tokens.reduce((s, tok) => s + Math.max(1, tok.trim().length), 0)
   let acc = 0
   return tokens.map((tok, i) => {
     const start = Math.round((acc / totalWeight) * durationTicks)
     acc += Math.max(1, tok.trim().length)
     const end = i === tokens.length - 1 ? durationTicks : Math.max(start + 1, Math.round((acc / totalWeight) * durationTicks))
-    return { start, end, text: tok }
+    return { start: offset + start, end: offset + end, text: tok }
+  })
+}
+
+export function editText(clip: TextClip, text: string): TextClip {
+  if (!clip.karaoke || text === clip.text) return { ...clip, text }
+  const words = buildProportionalKaraokeWords(text, clip.end - clip.start, clip.in)
+  return { ...clip, text, karaoke: { ...clip.karaoke, words } }
+}
+
+export function timedCaption(clip: TextClip, mode: WordMode, highlightColor: string): TextClip {
+  const words = clip.karaoke?.words.length
+    ? clip.karaoke.words
+    : buildProportionalKaraokeWords(clip.text, clip.end - clip.start, clip.in)
+  return { ...clip, karaoke: { enabled: true, mode, words, highlightColor } }
+}
+
+export function copyCaptionStyle(p: Project, source: TextClip, trackOnly: boolean) {
+  const style = subtitleStyle(source)
+  const targets = editableTexts(p, !trackOnly).filter((c) =>
+    c.id !== source.id && (!trackOnly || c.trackId === source.trackId))
+  return targets.map((c) => {
+    const next = { ...c, ...style }
+    if (source.karaoke?.enabled)
+      return replace(timedCaption(next, source.karaoke.mode ?? 'classic', source.karaoke.highlightColor))
+    if (next.karaoke && source.karaoke) next.karaoke = { ...next.karaoke, enabled: false }
+    return replace(next)
   })
 }
 
@@ -269,7 +511,6 @@ export function removeSilenceGaps(
   )
   const target = candidates.find((c) => selected.includes(c.id)) ?? candidates[0]
   if (!target) throw Error('时间线上未找到对应音视频片段')
-  const speed = target.speed ?? 1
 
   // Collect speech intervals from word-level timestamps when available, otherwise segment-level
   const rawSpans: [number, number][] = []
@@ -299,42 +540,29 @@ export function removeSilenceGaps(
   const removedTotal = target.out - target.in - keptTotal
   if (removedTotal < minGap) throw Error('未检测到超过 0.65 秒的静音/气口停顿')
 
-  const ops: Op[] = [{ type: 'remove', id: target.id }]
+  const gaps: SpeechTime[] = []
   let cursor = target.start
   if (target.reversed) merged.reverse()
   for (const [segIn, segOut] of merged) {
-    const begin = Math.max(target.in, snapFrame(segIn, p.fps))
-    const finish = Math.min(target.out, snapFrame(segOut, p.fps))
-    const srcSpan = finish - begin
-    const tlSpan = speed === 1 ? srcSpan : Math.max(step, snapFrame(srcSpan / speed, p.fps))
-    if (srcSpan < step) continue
-    ops.push({
-      type: 'insert',
-      clip: {
-        ...target,
-        id: uid(),
-        start: cursor,
-        end: cursor + tlSpan,
-        in: begin,
-        out: finish,
-      },
-    })
-    cursor += tlSpan
+    const { start, end } = speechInterval(p, target, { start: segIn, end: segOut })
+    if (end - start < step) continue
+    if (start > cursor) gaps.push({ start: cursor, end: start })
+    cursor = end
   }
-
-  const delta = target.end - cursor
   if (cursor === target.start) throw Error('保留区间过短')
-  const parts = ops.flatMap((op) => op.type === 'insert' && (op.clip.kind === 'video' || op.clip.kind === 'audio') ? [op.clip] : [])
-  ops.push(...followMedia(p, target, parts, true))
+  if (cursor < target.end) gaps.push({ start: cursor, end: target.end })
+  if (!gaps.length) throw Error('静音间隔短于一帧')
+  const delta = gaps.reduce((total, gap) => total + gap.end - gap.start, 0)
+  const ops = removeSpeechRanges(p, target.trackId, gaps)
   const savedSec = (delta / SECOND).toFixed(1)
-  return assistantPatch(p, `一键去气口（精简 ${savedSec}s 静音）`, ops)
+  return { ...assistantPatch(p, `一键去气口（精简 ${savedSec}s 静音）`, ops), atomic: true }
 }
 
 export function detectBeatBookmarks(
   p: Project,
   clip: Extract<Clip, { kind: 'video' | 'audio' }>,
   asset: MediaAsset,
-  options?: { sensitivity?: number; minSpacingTicks?: number },
+  options?: { sensitivity?: number; minSpacingTicks?: number; maxMarks?: number },
 ): Bookmark[] {
   const peaks = asset.waveform
   if (!peaks || peaks.length < 8) throw Error('该素材缺少音频波形数据，无法自动卡点')
@@ -357,14 +585,15 @@ export function detectBeatBookmarks(
 
   const marks: Bookmark[] = []
   let lastTick = -Infinity
-  for (let k = 1; k < onset.length - 1; k++) {
+  for (let i = 1; i < onset.length - 1; i++) {
+    const k = clip.reversed ? onset.length - 1 - i : i
     const val = onset[k]
     if (val < threshold || val < onset[k - 1] || val < onset[k + 1]) continue
     const binIndex = startBin + k
     const sourceTickPos = (binIndex / totalBins) * asset.durationTicks
     if (sourceTickPos < clip.in || sourceTickPos >= clip.out) continue
     const at = snapFrame(timelineTick(clip, sourceTickPos), p.fps)
-    if (at - lastTick < minSpacing) continue
+    if (at >= clip.end || at - lastTick < minSpacing) continue
     lastTick = at
     marks.push({
       id: uid(),
@@ -372,7 +601,7 @@ export function detectBeatBookmarks(
       color: 'amber',
       note: `节拍卡点 #${marks.length + 1}`,
     })
-    if (marks.length >= 64) break
+    if (marks.length >= (options?.maxMarks ?? 64)) break
   }
   if (!marks.length) throw Error('未检测到明显鼓点/重音，可尝试手动按 M 打书签卡点')
   return marks
@@ -412,10 +641,11 @@ export function parseSubtitleFile(content: string): { start: number; end: number
   }
   // Check for LRC format: [mm:ss.xx] lyrics
   const lrcItems: { start: number; text: string }[] = []
+  const timestamp = /\[(\d{1,2}):(\d{2})(?:\.(\d{1,3}))?\]/g
   for (const line of clean.split('\n')) {
-    const matches = [...line.matchAll(/\[(\d{1,2}):(\d{2})(?:\.(\d{1,3}))?\]/g)]
+    const matches = [...line.matchAll(timestamp)]
     if (!matches.length) continue
-    const text = line.replace(/\[[^\]]+\]/g, '').trim()
+    const text = line.replace(timestamp, '').trim()
     if (!text) continue
     for (const m of matches) {
       const frac = m[3] ? Number(m[3].padEnd(3, '0')) / 1000 : 0
@@ -452,6 +682,7 @@ export function importSubtitlesOps(
         kind: 'text',
         version: 1,
         trackId: lane.id,
+        subtitle: true,
         start,
         end,
         in: 0,
@@ -473,56 +704,92 @@ export function importSubtitlesOps(
   return ops
 }
 
+function captionChunks(text: string, maxChars: number) {
+  const chunks: string[] = []
+  for (const sentence of text.split(/(?<=[，。！？；,.!?;])\s*|\n+/)) {
+    let chunk = ''
+    let length = 0
+    for (const token of sentence.trim().match(/[a-zA-Z0-9]+(?:['’-][a-zA-Z0-9]+)*|./gu) ?? []) {
+      if (length && length + Array.from(token).length > maxChars) {
+        if (chunk.trim()) chunks.push(chunk.trim())
+        chunk = ''
+        length = 0
+      }
+      if (!length && !token.trim()) continue
+      chunk += token
+      length += Array.from(token).length
+    }
+    if (chunk.trim()) chunks.push(chunk.trim())
+  }
+  return chunks
+}
+
+function timedChunks(clip: TextClip, chunks: string[]) {
+  const words = clip.karaoke?.words
+  if (!words?.length) return
+  let index = 0
+  const parts = []
+  for (const text of chunks) {
+    let cursor = 0
+    const group = []
+    while (index < words.length) {
+      const word = words[index]
+      if (!word.text.trim()) {
+        index++
+        continue
+      }
+      const at = text.indexOf(word.text, cursor)
+      if (at < 0) break
+      cursor = at + word.text.length
+      group.push(word)
+      index++
+    }
+    if (!group.length) return
+    parts.push({ text, words: group, start: Math.min(...group.map((word) => word.start)) })
+  }
+  if (index !== words.length) return
+  return parts.sort((a, b) => a.start - b.start)
+}
+
 export function splitShortCaptions(p: Project, maxChars = 14): Op[] {
+  if (!Number.isInteger(maxChars) || maxChars < 1) throw Error('每句字数必须是正整数')
   const step = frame(p.fps)
   const ops: Op[] = []
-  const textClips = allClips(p.tracks).filter((c): c is Extract<Clip, { kind: 'text' }> => c.kind === 'text')
-  for (const c of textClips) {
+  for (const c of editableTexts(p)) {
     const raw = c.text.trim()
-    if (raw.length <= maxChars) continue
-    // Split on punctuation first, then chunk long pieces cleanly
-    const pieces = raw
-      .split(/(?<=[，。！？；,.!?;])\s*|\n+/)
-      .map((s) => s.trim())
-      .filter(Boolean)
-    const chunks: string[] = []
-    for (const piece of pieces) {
-      if (piece.length <= maxChars) {
-        chunks.push(piece)
-      } else {
-        for (let i = 0; i < piece.length; i += maxChars) {
-          chunks.push(piece.slice(i, i + maxChars))
-        }
-      }
-    }
+    if (Array.from(raw).length <= maxChars) continue
+    const chunks = captionChunks(raw, maxChars)
     if (chunks.length <= 1) continue
-    const totalChars = chunks.reduce((s, t) => s + t.length, 0)
+    const timed = timedChunks(c, chunks)
+    const totalChars = chunks.reduce((s, t) => s + Array.from(t).length, 0)
     const totalTicks = c.end - c.start
     if (totalTicks < step * chunks.length) continue
     ops.push({ type: 'remove', id: c.id })
     let cursor = c.start
+    let used = 0
     for (let i = 0; i < chunks.length; i++) {
+      const text = timed?.[i].text ?? chunks[i]
+      used += Array.from(text).length
+      const boundary = timed?.[i + 1]
+      const offset = boundary ? boundary.start - c.in : totalTicks * used / totalChars
       const nextEnd =
         i === chunks.length - 1
           ? c.end
-          : Math.min(c.end - step * (chunks.length - 1 - i), cursor + Math.max(step, snapFrame((totalTicks * chunks[i].length) / totalChars, p.fps)))
-      ops.push({
-        type: 'insert',
-        clip: {
-          ...c,
-          id: uid(),
-          text: chunks[i],
-          start: cursor,
-          end: nextEnd,
-          in: 0,
-          out: nextEnd - cursor,
-          keyframes: undefined,
-        },
-      })
+          : Math.min(c.end - step * (chunks.length - 1 - i), Math.max(cursor + step, snapFrame(c.start + offset, p.fps)))
+      const piece = sliceClip(c, cursor, nextEnd)
+      if (piece.kind !== 'text') throw Error('字幕片段类型错误')
+      const updated = editText(piece, text)
+      if (timed && updated.karaoke) {
+        const words = timed[i].words.map((word) => ({
+          ...word, start: Math.max(piece.in, word.start), end: Math.min(piece.out, word.end),
+        }))
+        if (words.every((word) => word.end > word.start)) updated.karaoke.words = words
+      }
+      ops.push({ type: 'insert', clip: { ...updated, id: uid() } })
       cursor = nextEnd
     }
   }
-  if (!ops.length) throw Error(`当前没有超过 ${maxChars} 字的长字幕需要拆分`)
+  if (!ops.length) throw Error(`未锁定轨道中没有可拆分的长字幕（每句 ${maxChars} 字）`)
   return ops
 }
 
@@ -566,13 +833,44 @@ function formatTime(tick: number, ass: boolean) {
     String(total % unit).padStart(ass ? 2 : 3, '0')
   )
 }
+function escapeAss(text: string) {
+  return text.replace(/[{}]/g, '').replaceAll('\\', '＼').replace(/\r?\n/g, '\\N')
+}
+
+function karaokeAss(clip: TextClip) {
+  const timing = clip.karaoke
+  if (!timing?.enabled || !timing.words.length) return escapeAss(clip.text)
+  const rgb = timing.highlightColor.slice(1, 7)
+  let result = '{\\1c&H' + rgb.slice(4) + rgb.slice(2, 4) + rgb.slice(0, 2) + '&}'
+  let cursor = 0
+  let elapsed = 0
+  const cs = (at: number) => Math.round((Math.max(clip.in, Math.min(clip.out, at)) - clip.in) * 100 / SECOND)
+  for (const word of timing.words) {
+    if (!word.text) continue
+    const index = clip.text.indexOf(word.text, cursor)
+    if (index < 0) continue
+    const start = cs(word.start)
+    const end = cs(word.end)
+    const between = escapeAss(clip.text.slice(cursor, index))
+    if (start > elapsed) result += '{\\k' + (start - elapsed) + '}'
+    result += between
+    // Reversed media and overlapping words need an explicit syllable start.
+    if (start < elapsed) result += '{\\kt' + start + '}'
+    result += '{\\kf' + Math.max(0, end - start) + '}' + escapeAss(word.text)
+    cursor = index + word.text.length
+    elapsed = end
+  }
+  return result + escapeAss(clip.text.slice(cursor))
+}
+
 export function subtitleFile(p: Project, assetId: string, format: 'srt' | 'ass', font: string) {
   const transcript = p.transcripts.find((t) => t.assetId === assetId)
   if (!transcript) throw Error('逐字稿不存在')
   const edited = allClips(p.tracks)
     .filter((c): c is Extract<Clip, { kind: 'text' }> => c.kind === 'text' && c.caption?.assetId === assetId)
     .sort((a, b) => a.start - b.start)
-  const lines = edited.length ? edited : transcript.segments
+  const lines = edited.length ? edited : transcriptCues(p, transcript, [])
+  if (!lines.length) throw Error('当前时间线没有可导出的字幕')
   if (format === 'srt')
     return lines
       .map((s, i) => [String(i + 1), formatTime(s.start, false) + ' --> ' + formatTime(s.end, false), s.text.trim(), ''].join('\r\n'))
@@ -602,15 +900,7 @@ export function subtitleFile(p: Project, assetId: string, format: 'srt' | 'ass',
           ? s.fontFamily
           : undefined
       const style = 'fontSize' in s ? '{\\fs' + s.fontSize + '\\b' + Number(s.bold) + (safeFn ? '\\fn' + safeFn : '') + '}' : ''
-      const text =
-        'karaoke' in s && s.karaoke?.enabled && s.karaoke.words.length
-          ? s.karaoke.words
-              .map((w) => {
-                const cs = Math.max(1, Math.round(((w.end - w.start) * 100) / SECOND))
-                return `{\\kf${cs}}${w.text.replace(/[{}]/g, '').replaceAll('\\', '＼')}`
-              })
-              .join('')
-          : s.text.replace(/[{}]/g, '').replaceAll('\\', '＼').replace(/\r?\n/g, '\\N')
+      const text = 'kind' in s ? karaokeAss(s) : escapeAss(s.text)
       return 'Dialogue: 0,' + formatTime(s.start, true) + ',' + formatTime(s.end, true) + ',Default,,0,0,0,,' + style + text
     }),
   ].join('\r\n')
@@ -622,13 +912,15 @@ export function autoDuckBgm(p: Project, duckGain = 0.25, rampMs = 200): PatchPro
   const voiceWindows: [number, number][] = []
   for (const clip of p.tracks.main.clips) {
     if (clip.kind !== 'video') continue
+    const addVoice = (start: number, end: number) => {
+      const interval = speechInterval(p, clip, { start, end }, false)
+      if (interval.end > interval.start) voiceWindows.push([interval.start, interval.end])
+    }
     const record = p.transcripts.find((t) => t.assetId === clip.assetId)
     if (record?.segments.length) {
       for (const seg of record.segments) {
         if (seg.end <= clip.in || seg.start >= clip.out) continue
-        const s = timelineTick(clip, Math.max(clip.in, seg.start))
-        const e = timelineTick(clip, Math.min(clip.out, seg.end))
-        if (e > s) voiceWindows.push([s, e])
+        addVoice(seg.start, seg.end)
       }
       continue
     }
@@ -643,11 +935,11 @@ export function autoDuckBgm(p: Project, duckGain = 0.25, rampMs = 200): PatchPro
         const loud = asset.waveform[i] >= thresh
         if (loud && openStart < 0) openStart = srcTick
         else if (!loud && openStart >= 0) {
-          voiceWindows.push([timelineTick(clip, openStart), timelineTick(clip, srcTick)])
+          addVoice(openStart, srcTick)
           openStart = -1
         }
       }
-      if (openStart >= 0) voiceWindows.push([timelineTick(clip, openStart), clip.end])
+      if (openStart >= 0) addVoice(openStart, clip.out)
     }
   }
   if (!voiceWindows.length) throw Error('主轨未检测到人声或逐字稿区间，无法自动压低背景音')
@@ -681,6 +973,106 @@ export function autoDuckBgm(p: Project, duckGain = 0.25, rampMs = 200): PatchPro
     ops.push(replace({ ...bgm, volumeKeys: keys }))
   }
   return assistantPatch(p, `自动压低背景音（${merged.length} 段人声闪避）`, ops)
+}
+
+function availableSceneName(p: Project, base: string) {
+  const used = new Set([p.sceneName, ...p.otherScenes.map((scene) => scene.name)])
+  if (!used.has(base)) return base
+  let suffix = 2
+  while (used.has(base + ' ' + suffix)) suffix++
+  return base + ' ' + suffix
+}
+
+export function createBeatScene(p: Project, audioId: string): PatchProposal {
+  const lane = p.tracks.audio.find((track) => track.clips.some((clip) => clip.id === audioId))
+  const music = lane?.clips.find((clip) => clip.id === audioId)
+  if (!lane || lane.hidden || music?.kind !== 'audio') throw Error('请选择可见音轨上的音乐片段')
+  const asset = p.assets.find((source) => source.id === music.assetId)
+  if (!asset) throw Error('请先重新链接音乐素材')
+  const shots = p.tracks.main.clips
+    .filter((clip) => clip.kind === 'video' || clip.kind === 'image')
+    .sort((a, b) => a.start - b.start)
+  if (p.tracks.main.hidden || !shots.length) throw Error('请先在可见主轨放入视频或图片')
+
+  const step = frame(p.fps)
+  const length = Math.floor((music.end - music.start) / step) * step
+  const marks = p.bookmarks.filter((mark) => mark.at > music.start && mark.at < music.end &&
+    (!mark.note.trim() || /节拍|卡点|beat/i.test(mark.note)))
+  const usableCuts = (beats: Bookmark[]) => [...new Set(beats.map((mark) => snapFrame(mark.at - music.start, p.fps)))]
+    .filter((at) => at >= step && length - at >= step)
+    .sort((a, b) => a - b)
+  let cuts = usableCuts(marks)
+  if (!cuts.length && asset.waveform?.length) {
+    cuts = usableCuts(detectBeatBookmarks(p, music, asset, { maxMarks: Infinity }))
+  }
+  if (!cuts.length) throw Error('请在音乐片段内按 M 添加节拍书签')
+
+  // Use each source range once. On later beats continue from unused footage in track order.
+  const available = shots.map((clip) => Math.floor((clip.end - clip.start) / step) * step)
+  const slots: { index: number; start: number; end: number }[] = []
+  let cursor = 0
+  let next = 0
+  intervals: for (const end of [...cuts, length]) {
+    while (cursor < end) {
+      // Prefer one uninterrupted take. Join shorter leftovers only when no full take fits.
+      let index = next
+      for (let i = 0; i < shots.length; i++) {
+        const candidate = (next + i) % shots.length
+        if (available[candidate] >= end - cursor) {
+          index = candidate
+          break
+        }
+        if (available[candidate] > available[index]) index = candidate
+      }
+      if (!available[index]) break intervals
+      const span = Math.min(end - cursor, available[index])
+      slots.push({ index, start: cursor, end: cursor + span })
+      available[index] -= span
+      cursor += span
+      next = (index + 1) % shots.length
+    }
+  }
+  const usedBeats = cuts.filter((at) => at < cursor)
+  if (!usedBeats.length) throw Error('素材不足以完成一次切镜，请补充画面或缩短节拍间隔')
+
+  // Spread repeated takes across the source, keeping ramps, reverse and in/out points intact.
+  const uses = shots.map(() => 0)
+  for (const slot of slots) uses[slot.index]++
+  const offsets = shots.map((shot) => shot.start)
+  const main = makeTrack('video')
+  main.muted = true
+  for (const { index, start, end } of slots) {
+    const from = offsets[index]
+    const to = from + end - start
+    const clip = structuredClone(sliceClip(shots[index], from, to))
+    clip.id = uid()
+    clip.trackId = main.id
+    clip.start = start
+    clip.end = end
+    delete clip.linkId
+    main.clips.push(clip)
+    if (--uses[index]) {
+      const gap = Math.floor(available[index] / uses[index] / step) * step
+      offsets[index] = to + gap
+      available[index] -= gap
+    }
+  }
+  const audio = makeTrack('audio')
+  audio.gain = lane.gain
+  audio.pan = lane.pan
+  const sound = structuredClone(sliceClip(music, music.start, music.start + cursor))
+  delete sound.linkId
+  audio.clips.push({ ...sound, id: uid(), trackId: audio.id, start: 0, end: cursor })
+  const scene: Scene = {
+    id: uid(), name: availableSceneName(p, '卡点场景'),
+    tracks: { main, audio: [audio], overlay: [] },
+    bookmarks: usedBeats.map((at, i) => ({
+      id: uid(), at, color: 'amber', note: '节拍卡点 #' + (i + 1),
+    })),
+  }
+  const summary = `已生成 ${slots.length} 个卡点镜头` + (slots.length > usedBeats.length + 1 ? '，短素材已拼接补齐节拍' : '') +
+    (cursor < length ? '，音乐已按画面长度裁短' : '')
+  return assistantPatch(p, summary, [{ type: 'importScene', scene }])
 }
 
 export function autoCutToBeats(p: Project, clipId?: string, maxCuts = 32): PatchProposal {
@@ -851,9 +1243,9 @@ export function proposeInsertBroll(p: Project, brollAssetId?: string): PatchProp
       (seg) => seg.end > clip.in && seg.start < clip.out && (seg.text.length >= 16 || /原理|比如|例如|数据|画面|展示|关键/.test(seg.text)),
     )
     if (dense.length) {
+      if (clip.reversed) dense.reverse()
       for (const seg of dense.slice(0, 6)) {
-        const start = snapFrame(timelineTick(clip, Math.max(clip.in, seg.start)), p.fps)
-        const end = snapFrame(timelineTick(clip, Math.min(clip.out, seg.end)), p.fps)
+        const { start, end } = speechInterval(p, clip, seg)
         if (end - start >= SECOND && (!slots.length || start - slots[slots.length - 1].start >= 4 * SECOND)) {
           slots.push({ start, dur: Math.min(4 * SECOND, end - start) })
         }
@@ -890,88 +1282,147 @@ export function proposeInsertBroll(p: Project, brollAssetId?: string): PatchProp
   return assistantPatch(p, `智能补充画面（插入 ${ops.length - 1} 段 B-Roll）`, ops)
 }
 
+function trimCaptionWords(clip: TextClip, language: string): TextClip | undefined {
+  const timing = clip.karaoke
+  if (!timing?.words.length) return clip
+  const indices: number[] = []
+  const words = timing.words.flatMap((word, index) => {
+    const start = Math.max(word.start, clip.in)
+    const end = Math.min(word.end, clip.out)
+    if (end <= start) return []
+    indices.push(index)
+    return [{ ...word, start, end }]
+  })
+  if (!words.length) return
+  const text = spokenExcerpt({ text: clip.text, words: timing.words }, indices, language)
+  if (text) return { ...clip, text, karaoke: { ...timing, words } }
+}
+
+type CutdownRange = { start: number; end: number }
+
+function cutdownTracks(p: Project, ranges: CutdownRange[]): Scene['tracks'] {
+  const step = frame(p.fps)
+  const sources = [p.tracks.main, ...p.tracks.audio, ...p.tracks.overlay.filter((lane) =>
+    lane.kind === 'text' || lane.kind === 'video')]
+  const ids = new Map(sources.map((lane) => [lane.id, uid()]))
+  const languages = new Map(p.transcripts.map((t) => [t.assetId, t.language]))
+  const destinations = sources.map((lane) => ({ ...lane, id: ids.get(lane.id)!, clips: [] as Clip[] }))
+  const ordered = sources.map((lane) => [...lane.clips].sort((a, b) => a.start - b.start))
+  const positions = sources.map(() => 0)
+  let cursor = 0
+  for (const range of ranges) {
+    // Each cut can be moved independently with its own detached soundtrack.
+    const links = new Map<string, string>()
+    for (const [index, clips] of ordered.entries()) {
+      const target = destinations[index]
+      while (clips[positions[index]]?.end <= range.start) positions[index]++
+      for (let i = positions[index]; i < clips.length && clips[i].start < range.end; i++) {
+        const clip = clips[i]
+        const start = Math.max(clip.start, range.start)
+        const end = Math.min(clip.end, range.end)
+        if (end - start < step || (clip.kind === 'text' && !isSubtitle(clip))) continue
+        let piece = sliceClip(clip, start, end)
+        if (piece.kind === 'text') {
+          const trimmed = trimCaptionWords(piece, languages.get(piece.caption?.assetId ?? '') ?? 'zh')
+          if (!trimmed) continue
+          piece = trimmed
+        }
+        const copy = structuredClone(piece)
+        copy.id = uid()
+        copy.trackId = target.id
+        copy.start = cursor + start - range.start
+        copy.end = cursor + end - range.start
+        if (copy.linkId) {
+          if (!links.has(copy.linkId)) links.set(copy.linkId, uid())
+          copy.linkId = links.get(copy.linkId)
+        }
+        target.clips.push(copy)
+      }
+    }
+    cursor += range.end - range.start
+  }
+  const retained = new Set(destinations.filter((lane) => lane.clips.length).map((lane) => lane.id))
+  for (const lane of destinations) {
+    if (lane.kind !== 'text') continue
+    for (const clip of lane.clips) {
+      if (clip.kind !== 'text' || !clip.caption?.sourceTrackId) continue
+      const source = ids.get(clip.caption.sourceTrackId)
+      if (source && retained.has(source)) clip.caption.sourceTrackId = source
+      else delete clip.caption.sourceTrackId
+    }
+  }
+  return {
+    main: destinations[0],
+    audio: destinations.filter((lane) => lane.kind === 'audio' && lane.clips.length),
+    overlay: destinations.slice(1 + p.tracks.audio.length).filter((lane) => lane.clips.length),
+  }
+}
+
 export function generateCutdownVersions(p: Project, targetsSec: number[] = [15, 30, 60]): PatchProposal {
   const totalSec = duration(p.tracks) / SECOND
-  const mainClips = p.tracks.main.clips.filter((c): c is Extract<Clip, { kind: 'video' | 'image' }> => c.kind === 'video' || c.kind === 'image')
-  if (!mainClips.length) throw Error('请先在主轨添加素材再生成多时长版本')
+  const mainClips = p.tracks.main.clips.filter((c) => c.kind === 'video' || c.kind === 'image').sort((a, b) => a.start - b.start)
+  if (p.tracks.main.hidden || !mainClips.length) throw Error('请先在可见主轨添加素材再生成多时长版本')
   const step = frame(p.fps)
   const ops: Op[] = []
 
-  type Seg = { clip: Extract<Clip, { kind: 'video' | 'image' }>; inTick: number; outTick: number; score: number }
+  type Seg = CutdownRange & { score: number }
   const segments: Seg[] = []
   for (let idx = 0; idx < mainClips.length; idx++) {
     const clip = mainClips[idx]
     const tr = clip.kind === 'video' ? p.transcripts.find((t) => t.assetId === clip.assetId) : undefined
     const matchingSegs = (tr?.segments ?? []).filter((s) => s.end > clip.in && s.start < clip.out)
-    if (matchingSegs.length) {
+    const before = segments.length
+    if (matchingSegs.length && clip.kind === 'video') {
+      if (clip.reversed) matchingSegs.reverse()
+      let previousEnd = clip.start
       matchingSegs.forEach((s, si) => {
-        const sIn = Math.max(clip.in, snapFrame(s.start, p.fps))
-        const sOut = Math.min(clip.out, snapFrame(s.end, p.fps))
-        if (sOut - sIn < step * 5) return
+        const interval = speechInterval(p, clip, s)
+        const start = Math.max(previousEnd, interval.start)
+        if (interval.end - start < step) return
+        previousEnd = interval.end
         let score = 1
         if (idx === 0 && si === 0) score += 5
         if (idx === mainClips.length - 1 && si === matchingSegs.length - 1) score += 3
         if (/[!！?？]|核心|关键|总结|第一|最后/.test(s.text)) score += 2.5
-        segments.push({ clip, inTick: sIn, outTick: sOut, score })
+        segments.push({ start, end: interval.end, score })
       })
-    } else {
-      const span = clip.out - clip.in
-      const chunk = Math.min(span, 4 * SECOND)
-      for (let pos = clip.in; pos + step * 5 <= clip.out; pos += chunk) {
-        const end = Math.min(clip.out, pos + chunk)
-        const score = (pos === clip.in && idx === 0 ? 5 : 1) + (end === clip.out && idx === mainClips.length - 1 ? 3 : 0)
-        segments.push({ clip, inTick: pos, outTick: end, score })
+    }
+    if (segments.length === before) {
+      const chunk = snapFrame(4 * SECOND, p.fps)
+      for (let pos = clip.start; pos + step <= clip.end; pos += chunk) {
+        const end = Math.min(clip.end, pos + chunk)
+        const score = (pos === clip.start && idx === 0 ? 5 : 1) + (end === clip.end && idx === mainClips.length - 1 ? 3 : 0)
+        segments.push({ start: pos, end, score })
       }
     }
   }
   if (!segments.length) throw Error('未能拆出有效素材段落')
 
-  for (const sec of targetsSec) {
-    const targetTicks = Math.round(sec * SECOND)
+  const ranked = [...segments].sort((a, b) => b.score - a.score || a.start - b.start)
+  for (const sec of new Set(targetsSec)) {
+    const targetTicks = snapFrame(sec * SECOND, p.fps)
+    if (!Number.isFinite(targetTicks) || targetTicks < step) throw Error('精剪时长至少为一帧')
     if (totalSec <= sec * 0.7 && targetsSec.length > 1 && sec !== Math.min(...targetsSec)) continue
-    const ranked = segments
-      .map((s, order) => ({ ...s, order }))
-      .sort((a, b) => b.score - a.score || a.order - b.order)
-    const chosen: (Seg & { order: number })[] = []
-    let acc = 0
+    const chosen: CutdownRange[] = []
+    let remaining = targetTicks
     for (const seg of ranked) {
-      const len = seg.outTick - seg.inTick
-      if (acc + len <= targetTicks + SECOND || !chosen.length) {
-        chosen.push(seg)
-        acc += len
-      }
-      if (acc >= targetTicks) break
+      const span = Math.min(remaining, Math.floor((seg.end - seg.start) / step) * step)
+      if (span < step) continue
+      chosen.push({ start: seg.start, end: seg.start + span })
+      remaining -= span
+      if (remaining < step) break
     }
-    chosen.sort((a, b) => a.order - b.order)
-    const mainLane = makeTrack('video')
-    let cursor = 0
-    for (const seg of chosen) {
-      const remain = Math.max(step, targetTicks - cursor)
-      const rawLen = seg.outTick - seg.inTick
-      const useLen = Math.min(rawLen, remain)
-      const span = Math.max(step, Math.floor(useLen / step) * step)
-      if (span < step) break
-      const basePiece =
-        seg.clip.kind === 'video'
-          ? { ...seg.clip, speed: undefined, speedCurve: undefined }
-          : { ...seg.clip }
-      mainLane.clips.push({
-        ...basePiece,
-        id: uid(),
-        trackId: mainLane.id,
-        start: cursor,
-        end: cursor + span,
-        in: seg.inTick,
-        out: seg.inTick + span,
-        keyframes: undefined,
-      })
-      cursor += span
-      if (cursor >= targetTicks) break
+    chosen.sort((a, b) => a.start - b.start)
+    const ranges: CutdownRange[] = []
+    for (const part of chosen) {
+      const previous = ranges.at(-1)
+      if (previous && previous.end === part.start) previous.end = part.end
+      else ranges.push(part)
     }
     const newScene: Scene = {
       id: uid(),
-      name: `${sec}秒精剪版`,
-      tracks: { main: mainLane, overlay: [], audio: [] },
+      name: availableSceneName(p, `${sec}秒精剪版`),
+      tracks: cutdownTracks(p, ranges),
       bookmarks: [],
     }
     ops.push({ type: 'addScene', scene: newScene })

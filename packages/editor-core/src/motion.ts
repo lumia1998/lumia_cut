@@ -1,4 +1,63 @@
-import { elapsedFraction, integratedSpeed, pose, sourceFraction, type Clip, type Keyframe } from '@lumia/core-schema'
+import {
+  elapsedFraction, frame, integratedSpeed, pose, snapFrame, sourceFraction,
+  type Clip, type ClipCrop, type ClipMask, type FrameRate, type Keyframe, type MaskKey,
+} from '@lumia/core-schema'
+
+// Mask keys use elapsed timeline time, independent of source speed and direction.
+export function maskKeyAt(mask: ClipMask, at: number): MaskKey {
+  const keys = mask.keys
+  if (!keys?.length) {
+    const { centerX = .5, centerY = .5, angle = 0, radius, feather, aspect = 1 } = mask
+    return { at, centerX, centerY, angle, radius, feather, aspect }
+  }
+  if (at <= keys[0].at) return { ...keys[0], at }
+  const i = keys.findIndex((key) => key.at > at)
+  if (i < 0) return { ...keys[keys.length - 1], at }
+  const a = keys[i - 1]
+  const b = keys[i]
+  const u = (at - a.at) / (b.at - a.at)
+  const lerp = (x: number, y: number) => x + (y - x) * u
+  return {
+    at, centerX: lerp(a.centerX, b.centerX), centerY: lerp(a.centerY, b.centerY),
+    angle: lerp(a.angle, b.angle), radius: lerp(a.radius, b.radius),
+    feather: lerp(a.feather, b.feather), aspect: lerp(a.aspect, b.aspect),
+  }
+}
+
+export function resolveMaskAt(mask: ClipMask | undefined, localTick: number): ClipMask | undefined {
+  if (!mask || mask.shape === 'none') return undefined
+  if (!mask.keys?.length || mask.shape === 'pen') return mask
+  const { centerX, centerY, angle, radius, feather, aspect } = maskKeyAt(mask, localTick)
+  return { ...mask, centerX, centerY, angle, radius, feather, aspect }
+}
+
+type Dimensions = { width: number; height: number }
+
+export function cropWindow(crop?: ClipCrop) {
+  const { left = 0, top = 0, right = 0, bottom = 0 } = crop ?? {}
+  return { left, top, width: 1 - left - right, height: 1 - top - bottom }
+}
+
+export function pictureLayout(source: Dimensions, canvas: Dimensions, crop?: ClipCrop) {
+  const visible = cropWindow(crop)
+  const w = source.width * visible.width
+  const h = source.height * visible.height
+  const factor = Math.min(canvas.width / w, canvas.height / h)
+  return { width: w * factor, height: h * factor }
+}
+
+export function frameScale(picture: Dimensions, canvas: Dimensions, rotation: number, mode: 'fit' | 'fill') {
+  const radians = rotation * Math.PI / 180
+  const cos = Math.abs(Math.cos(radians))
+  const sin = Math.abs(Math.sin(radians))
+  // To fill, project the canvas corners back onto the picture's axes.
+  const scale = mode === 'fill'
+    ? Math.max((canvas.width * cos + canvas.height * sin) / picture.width,
+        (canvas.width * sin + canvas.height * cos) / picture.height)
+    : Math.min(canvas.width / (picture.width * cos + picture.height * sin),
+        canvas.height / (picture.width * sin + picture.height * cos))
+  return Math.round(scale * 1e8) / 1e8
+}
 
 export function sourceBoundary(clip: Clip, at: number) {
   const speed = 'speed' in clip ? clip.speed ?? 1 : 1
@@ -21,6 +80,58 @@ export function sourceTick(c: Clip, at: number) {
   if ('reversed' in c && c.reversed) return Math.max(c.in, boundary - 1)
   return Math.min(c.out - 1, boundary)
 }
+
+export function remapKeyframes(source: Clip, target: Clip, fps: FrameRate) {
+  return remapTimedKeys(source.keyframes ?? [], source, target, fps)
+}
+
+// Mask and volume curves follow elapsed edit time, even on reversed sources.
+// A trim can add a sample at the exclusive end. Keep that endpoint for interpolation.
+export function fitLocalCurves<T extends Clip>(clip: T, duration: number, fps: FrameRate): T {
+  const original = clip.end - clip.start
+  if (duration === original) return clip
+  const step = frame(fps)
+  const lastFrame = Math.floor((duration - 1) / step) * step
+  function fit<K extends { at: number }>(keys: K[]) {
+    const mapped = new Map<number, K>()
+    for (const key of keys) {
+      const at = key.at >= original ? duration : Math.min(lastFrame, snapFrame(duration * key.at / original, fps))
+      mapped.set(at, { ...key, at })
+    }
+    return [...mapped.values()]
+  }
+  if ('volumeKeys' in clip && clip.volumeKeys?.length) clip = { ...clip, volumeKeys: fit(clip.volumeKeys) }
+  if ('mask' in clip && clip.mask?.keys?.length) clip = { ...clip, mask: { ...clip.mask, keys: fit(clip.mask.keys) } }
+  return clip
+}
+
+export function remapTimedKeys<T extends { at: number }>(keys: T[], source: Clip, target: Clip, fps: FrameRate) {
+  const duration = target.end - target.start
+  const step = frame(fps)
+  const lastFrame = Math.floor((duration - 1) / step) * step
+  const mapped = new Map<number, T>()
+  for (const key of keys) {
+    if (key.at < source.in || key.at >= source.out) continue
+    // A reversed sample sits one tick before its playback boundary.
+    const boundary = 'reversed' in source && source.reversed ? key.at + 1 : key.at
+    const progress = (timelineTick(source, boundary) - source.start) / (source.end - source.start)
+    const offset = Math.min(lastFrame, snapFrame(duration * progress, fps))
+    const at = sourceTick(target, target.start + offset)
+    mapped.set(at, { ...structuredClone(key), at })
+  }
+  return [...mapped.values()].sort((a, b) => a.at - b.at)
+}
+
+export function linearKeyValue(keys: { at: number; value: number }[] | undefined, time: number, fallback: number) {
+  if (!keys?.length) return fallback
+  if (time <= keys[0].at) return keys[0].value
+  const index = keys.findIndex((key) => key.at > time)
+  if (index < 0) return keys[keys.length - 1].value
+  const a = keys[index - 1]
+  const b = keys[index]
+  return a.value + (b.value - a.value) * ((time - a.at) / (b.at - a.at))
+}
+
 export function easedProgress(x: number, key: Pick<Keyframe, 'easing' | 'handles'>) {
   switch (key.easing) {
     case 'bezier': {

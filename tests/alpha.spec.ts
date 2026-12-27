@@ -1,7 +1,68 @@
 import { expect, test } from '@playwright/test'
 import { join } from 'node:path'
-import { mkdir } from 'node:fs/promises'
-import { button, launch, media, selectOutput, verifyExport } from './helpers'
+import { mkdir, stat, unlink, writeFile } from 'node:fs/promises'
+import { button, launch, loadAssets, media, selectOutput, verifyExport } from './helpers'
+
+test('ProRes alpha survives preview and export', async ({}, info) => {
+  const dir = info.outputPath('matte')
+  await mkdir(dir, { recursive: true })
+  const source = join(dir, 'half.mov')
+  media([
+    '-y', '-f', 'lavfi', '-i', 'color=red@0.5:s=320x180:r=24:d=1,format=rgba',
+    '-c:v', 'prores_ks', '-profile:v', '4', '-pix_fmt', 'yuva444p10le', source,
+  ])
+  const { app, page } = await launch(join(dir, 'profile'))
+  try {
+    await loadAssets(app, page, [source])
+    await button(page, '添加 half.mov').click()
+    await page.keyboard.press('Control+s')
+    await expect(page.locator('.save')).toContainText('已保存')
+    const { project } = await page.evaluate(() => window.lumia.open())
+    const webm = project.assets[0].proxyPath!
+    expect(webm).toMatch(/\.webm$/)
+    // Simulate a previously saved project whose opaque H.264 proxy is still on disk.
+    const legacy = webm.replace(/\.webm$/, '.mp4')
+    media(['-y', '-i', source, '-c:v', 'libx264', '-pix_fmt', 'yuv420p', legacy])
+    await unlink(webm)
+    project.assets[0].proxyPath = legacy
+    await writeFile(join(dir, 'profile', 'lumiacut', 'projects', project.id, 'project.json'), JSON.stringify(project))
+    await page.reload()
+    await expect(page.locator('.asset.video')).toHaveCount(1)
+    await expect.poll(() => stat(webm).then((file) => file.size, () => 0), { timeout: 20000 }).toBeGreaterThan(0)
+    const alpha = await page.evaluate(async (id) => {
+      const video = document.createElement('video')
+      video.crossOrigin = 'anonymous'
+      await new Promise<void>((resolve, reject) => {
+        video.onloadeddata = () => { video.currentTime = 0.5 }
+        video.onseeked = () => resolve()
+        video.onerror = () => reject(Error(video.error?.message))
+        video.src = 'lumia://preview/' + id
+      })
+      const context = document.createElement('canvas').getContext('2d')!
+      context.drawImage(video, 0, 0, 1, 1)
+      return context.getImageData(0, 0, 1, 1).data[3]
+    }, project.assets[0].id)
+    expect(alpha).toBeGreaterThan(120)
+    expect(alpha).toBeLessThan(136)
+    const output = join(dir, 'result.mp4')
+    await selectOutput(app, output)
+    await button(page, '导出').click()
+    await page.getByLabel('分辨率').selectOption('720')
+    await page.getByLabel('硬件加速').uncheck()
+    await button(page, '开始导出').click()
+    await verifyExport(page)
+    // Half-opacity red over the default black background has limited-range luma near 49.
+    const stats = media([
+      '-i', output, '-vf', 'crop=100:100,signalstats,metadata=print:key=lavfi.signalstats.YAVG:file=-',
+      '-frames:v', '1', '-f', 'null', '-',
+    ])
+    const brightness = Number(stats.match(/YAVG=([0-9.]+)/)?.[1])
+    expect(brightness).toBeGreaterThan(38)
+    expect(brightness).toBeLessThan(60)
+  } finally {
+    await app.close()
+  }
+})
 
 test('import a sticker directly, export the title on its own as RGBA and ProRes 4444', async ({}, info) => {
   const directory = info.outputPath('transparent')
@@ -19,7 +80,7 @@ test('import a sticker directly, export the title on its own as RGBA and ProRes 
     await button(page, '保存设置').click()
     await button(page, '特效与贴纸').click()
     await button(page, '导入贴纸').click()
-    await expect(page.locator('.clip.image')).toHaveCount(1)
+    await expect(page.locator('.clip.image')).toHaveCount(1, { timeout: 30000 })
     await expect(page.getByLabel('缩放', { exact: true })).toHaveValue('32')
     await button(page, '旋入花字').click()
     await page.getByLabel('幅度', { exact: true }).fill('120')

@@ -2,6 +2,7 @@ import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { randomBytes, randomUUID } from 'node:crypto'
 import { join } from 'node:path'
 import { existsSync } from 'node:fs'
+import { readFile } from 'node:fs/promises'
 import { setTimeout as wait } from 'node:timers/promises'
 import { aiJob, aiResult, type AiInput, type AiJob, type AiStatus, type MediaAsset } from '@lumia/core-schema'
 import { inputFile, withTemp } from './media'
@@ -15,6 +16,7 @@ export class Sidecar {
   private stopping = false
   private restarts = 0
   private active = new Map<string, AbortController>()
+  private processing = 0
   constructor(
     readonly dir: string,
     readonly root: string,
@@ -24,6 +26,23 @@ export class Sidecar {
   ) {}
   get state() {
     return this.address ? ('ready' as const) : this.boot ? ('starting' as const) : ('offline' as const)
+  }
+  get busy() {
+    return this.active.size > 0 || this.processing > 0
+  }
+  async modelFiles() {
+    const config = join(this.root, 'model-directory.json')
+    const directory = existsSync(config)
+      ? JSON.parse(await readFile(config, 'utf8')).directory as string
+      : join(this.root, 'models')
+    const manifest = JSON.parse(await readFile(join(this.dir, 'models.lock.json'), 'utf8')) as
+      Record<string, { revision: string; files: Record<string, unknown> }>
+    return Object.entries(manifest).flatMap(([key, model]) =>
+      Object.keys(model.files).flatMap((name) => {
+        const path = join(directory, key, model.revision, name)
+        return [path, path + '.part']
+      }),
+    )
   }
   private async request(path: string, body?: unknown, timeout = 15000) {
     if (!this.address) throw Error('本地 AI 服务已中断，请重试')
@@ -41,15 +60,24 @@ export class Sidecar {
     if (!response.ok) throw Error('本地 AI 请求失败 ' + response.status)
     return response.json()
   }
-  async models(): Promise<AiStatus['models']> {
-    if (this.stopping || !this.address) return []
+  async runtime(): Promise<Pick<AiStatus, 'models' | 'modelDirectory' | 'devices'>> {
+    if (this.stopping || !this.address) return { models: [] }
     const address = this.address
     try {
-      return await this.request('/models')
+      return await this.request('/runtime')
     } catch (error) {
-      if (this.stopping || address !== this.address || this.child?.exitCode !== null) return []
+      if (this.stopping || address !== this.address || this.child?.exitCode !== null) return { models: [] }
       throw error
     }
+  }
+  async updateDownloadSettings() {
+    if (this.boot) await this.boot
+    if (!this.address || this.stopping) return
+    const settings = this.extraEnv?.()
+    await this.request('/download-settings', {
+      mirror: settings?.LUMIA_HF_MIRROR ?? process.env.LUMIA_HF_MIRROR ?? '',
+      proxy: settings?.LUMIA_PROXY ?? process.env.LUMIA_PROXY ?? '',
+    })
   }
   async start() {
     if (this.boot) return this.boot
@@ -157,6 +185,14 @@ export class Sidecar {
     this.active.get(id)?.abort()
   }
   async process(payload: Record<string, unknown>, signal: AbortSignal, report: (p: number, s: string) => void) {
+    this.processing++
+    try {
+      return await this.processLocal(payload, signal, report)
+    } finally {
+      this.processing--
+    }
+  }
+  private async processLocal(payload: Record<string, unknown>, signal: AbortSignal, report: (p: number, s: string) => void) {
     await this.start()
     signal.throwIfAborted()
     const { id } = await this.request('/jobs', payload)
@@ -172,9 +208,16 @@ export class Sidecar {
         await wait(250, undefined, { signal })
       }
       throw Error('本地分析超时')
-    } finally {
-      if (signal.aborted || Date.now() - started >= 3600000)
-        await this.request(endpoint + '/cancel', {}).catch(() => {})
+    } catch (error) {
+      // Wait for the worker to close FFmpeg and settle any in-flight directory switch.
+      let status = await this.request(endpoint + '/cancel', {}).catch(() => undefined)
+      const deadline = Date.now() + 40000
+      while (status?.status === 'running' && Date.now() < deadline) {
+        await wait(150)
+        status = await this.request(endpoint, undefined, 2000).catch(() => undefined)
+      }
+      if (status?.status === 'succeeded') return status.result
+      throw error
     }
   }
   submit(

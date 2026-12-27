@@ -28,9 +28,14 @@ def session(job, key, file):
     def load(folder):
         settings = ort.SessionOptions()
         settings.intra_op_num_threads = 6
-        return ort.InferenceSession(
-            str(folder / file), settings, providers=onnx_providers()
-        )
+        providers = onnx_providers()
+        # The pinned HTDemucs graph fails at ConvTranspose on DirectML.
+        if key == "demucs":
+            providers = [p for p in providers if p != "DmlExecutionProvider"]
+        if "DmlExecutionProvider" in providers:
+            settings.enable_mem_pattern = False
+            settings.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+        return ort.InferenceSession(str(folder / file), settings, providers=providers)
 
     return pool.load(key, load, lambda v, s: job.report(v * 0.3, s), job.check)
 

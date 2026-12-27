@@ -15,7 +15,12 @@ test('mounted evidence and semantic tools use read-only context',async()=>{
   expect(mcp.summary()?.skill).toBe('风格')
   expect(await mcp.call('load_skill_evidences',{query:'镜头'})).toEqual([{id:'workshop',query:'镜头',limit:3}])
   expect(await mcp.call('search_sfx_semantic',{query:'掌声'})).toEqual([{name:'掌声'}])
-  expect(mcp.call('search_fx_templates',{query:'花字'})).toHaveLength(6)
+  expect(mcp.call('search_fx_templates',{query:'花字'})).toHaveLength(14)
+  expect(mcp.call('search_fx_templates',{query:'气泡'})).toHaveLength(18)
+  const command = { text: '明天出发', at: SECOND, bubble: { template: 'comic' }, keywords: { terms: ['出发'], color: '#ff8022' } }
+  const added = apply(mcp.project, proposal.parse(mcp.call('propose_add_text', command)))
+  expect(added.tracks.overlay[0].clips[0]).toMatchObject({ bubble: command.bubble, keywords: command.keywords })
+  expect(() => mcp.call('propose_add_text', { ...command, bubble: { template: '<script>' } })).toThrow()
   expect(()=>mcp.call('load_skill_evidences',{query:'',limit:100})).toThrow()
   expect(mcp.toolSpecs(true).some(t=>t.name.startsWith('search_'))).toBe(false)
 })

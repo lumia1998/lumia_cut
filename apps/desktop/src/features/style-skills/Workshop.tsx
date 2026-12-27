@@ -104,7 +104,7 @@ function SkillList({ back, select }: { back: () => void; select: (c: StudioComma
   return (
     <aside className="panel skill-list">
       <div className="panel-title">
-        <h2>我的风格技能</h2>
+        <h2>风格技能</h2>
         <div className="grow" />
         {view && (
           <>

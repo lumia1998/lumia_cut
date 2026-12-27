@@ -1,10 +1,95 @@
 import { expect, test } from 'vitest'
-import { allClips, frame, initialTransform, keyframes, SECOND, type Keyframe } from '@lumia/core-schema'
-import { apply, createProject, cut, drag, insert, patch, replace, setKey, transformAt, updateTransform } from './index'
+import { allClips, clipMask, frame, initialTransform, keyframes, SECOND, videoEffect, type Keyframe } from '@lumia/core-schema'
+import {
+  apply, createProject, cut, drag, effectSeconds, effectStrength, insert, insertEffect, patch,
+  remapKeyframes, remapTimedKeys, replace, resolveMaskAt, setKey, sourceTick, transformAt, updateTransform,
+} from './index'
 
 const empty = createProject()
 const base = apply(empty, patch(empty, '图形', insert(empty, 'shape', SECOND)))
 const clip = allClips(base.tracks)[0]
+const fxProject = apply(empty, patch(empty, '特效', insertEffect(empty, 'film', SECOND, 4 * SECOND)))
+const fxClip = allClips(fxProject.tracks).find((item) => item.kind === 'effect')!
+const animatedFx = {
+  ...fxClip,
+  fx: {
+    ...fxClip.fx,
+    intensityKeys: [{ at: 0, value: 0 }, { at: SECOND * 2, value: 1 }],
+    speedKeys: [{ at: 0, value: 1 }, { at: SECOND * 2, value: 3 }],
+  },
+}
+
+test('timeline-local mask and volume keys retain the sampled boundary after split, trim and reverse', () => {
+  const mask = clipMask.parse({ shape: 'circle', radius: .2, keys: [
+    { at: SECOND / 2, centerX: .1, centerY: .3, angle: -60, radius: .25, feather: .05, aspect: 1 },
+    { at: SECOND * 1.5, centerX: .9, centerY: .7, angle: 60, radius: .75, feather: .15, aspect: 2 },
+  ] })
+  const volumeKeys = [{ at: 0, value: 0 }, { at: SECOND * 2, value: 1 }]
+  const original = { ...clip, kind: 'video' as const, assetId: 'sample', mask, volumeKeys, reversed: true }
+  const boundary = clip.start + SECOND
+  const [left, right] = cut(original, boundary, 'split')
+  if (left.type !== 'replace' || right.type !== 'insert' || left.clip.kind !== 'video' || right.clip.kind !== 'video')
+    throw Error('missing split video')
+  expect(cut(original, boundary, 'right')).toEqual([left])
+  expect(cut(original, boundary, 'left')).toEqual([replace({ ...right.clip, id: original.id })])
+  expect(left.clip.volumeKeys?.at(-1)).toEqual({ at: SECOND, value: .5 })
+  expect(right.clip.volumeKeys?.[0]).toEqual({ at: 0, value: .5 })
+  expect(left.clip.mask?.keys?.at(-1)).toMatchObject({ at: SECOND, centerX: .5, angle: 0, radius: .5, aspect: 1.5 })
+  expect(right.clip.mask?.keys?.map((k) => k.at)).toEqual([0, SECOND / 2])
+  for (const part of [left.clip, right.clip]) {
+    for (const fraction of [0, .25, .5, 1]) {
+      const local = Math.round((part.end - part.start) * fraction)
+      const sampled = clipMask.parse(resolveMaskAt(part.mask, local))
+      const expected = resolveMaskAt(mask, local + part.start - original.start)!
+      for (const field of ['angle', 'centerX', 'centerY', 'radius', 'aspect', 'feather'] as const)
+        expect(sampled[field]).toBeCloseTo(expected[field]!, 9)
+    }
+  }
+  expect(mask.keys?.map((k) => k.at)).toEqual([SECOND / 2, SECOND * 1.5])
+})
+
+test('effect speed integrates from source zero while intensity interpolates independently', () => {
+  expect(effectSeconds(fxClip, SECOND * 2)).toBe(1)
+  expect(effectStrength(fxClip, SECOND * 2)).toBe(.65)
+  expect(effectSeconds(animatedFx, SECOND)).toBe(0)
+  expect(effectSeconds(animatedFx, SECOND * 2)).toBe(1.5)
+  expect(effectSeconds(animatedFx, SECOND * 3)).toBe(4)
+  expect(effectSeconds(animatedFx, SECOND * 4)).toBe(7)
+  expect(effectStrength(animatedFx, SECOND * 2)).toBe(.5)
+  expect(effectStrength(animatedFx, SECOND * 4)).toBe(1)
+  const late = { ...fxClip, fx: { ...fxClip.fx, speedKeys: [{ at: SECOND, value: 2 }] } }
+  expect(effectSeconds(late, SECOND * 1.5)).toBe(1)
+  expect(effectSeconds(late, SECOND * 3)).toBe(4)
+})
+
+test('effect keys keep their phase across a split and move, and copy independently to another duration', () => {
+  const p = apply(fxProject, patch(fxProject, '切分', cut(animatedFx, 2 * SECOND, 'split')))
+  const right = allClips(p.tracks).find((item) => item.start === 2 * SECOND)
+  if (right?.kind !== 'effect') throw Error('missing split effect')
+  const [moved] = drag(p, [right.id], right, 'move', SECOND, 0, 0)
+  if (moved.kind !== 'effect') throw Error('missing moved effect')
+  for (const offset of [0, SECOND / 2, SECOND]) {
+    expect(effectStrength(moved, moved.start + offset)).toBe(effectStrength(animatedFx, right.start + offset))
+    expect(effectSeconds(moved, moved.start + offset)).toBe(effectSeconds(animatedFx, right.start + offset))
+  }
+  const target = { ...fxClip, in: SECOND, out: 3 * SECOND, end: 3 * SECOND }
+  const keys = remapTimedKeys(animatedFx.fx.speedKeys, animatedFx, target, p.fps)
+  expect(keys).toEqual([{ at: SECOND, value: 1 }, { at: SECOND * 2, value: 3 }])
+  expect(keys[0]).not.toBe(animatedFx.fx.speedKeys[0])
+})
+
+test('effect key validation limits count, order and parameter ranges', () => {
+  const keys = Array.from({ length: 128 }, (_, at) => ({ at, value: 1 }))
+  expect(videoEffect.safeParse({ ...fxClip.fx, intensityKeys: keys }).success).toBe(true)
+  for (const invalid of [
+    { speedKeys: [...keys, { at: 128, value: 1 }] },
+    { speedKeys: [keys[0], keys[0]] },
+    { intensityKeys: [keys[1], keys[0]] },
+    { speedKeys: [{ at: 0, value: 0 }] },
+    { intensityKeys: [{ at: 0, value: 1.01 }] },
+  ]) expect(videoEffect.safeParse({ ...fxClip.fx, ...invalid }).success).toBe(false)
+})
+
 const start = { ...initialTransform, x: -0.25, opacity: 0.6 }
 const end = { ...initialTransform, x: 0.25, rotation: 90, scale: 2 }
 const cases: [Keyframe['easing'], number][] = [
@@ -48,6 +133,22 @@ test('rejects duplicate, fractional, out-of-range or unordered keyframes', () =>
   ]) {
     expect(keyframes.safeParse(invalid).success).toBe(false)
   }
+})
+
+test('pasting visible keys maps playback position across trims, reversal and a shorter target', () => {
+  const source = {
+    ...clip, kind: 'video' as const, assetId: 'video', speed: 2, reversed: true,
+    start: SECOND, end: 3 * SECOND, in: SECOND, out: 5 * SECOND,
+  }
+  const animated = setKey(setKey(source, SECOND, start), 2 * SECOND, end)
+  const keys = animated.keyframes!
+  const trimmed = { ...animated, keyframes: [{ ...keys[0], at: 0 }, ...keys] }
+  expect(remapKeyframes(trimmed, source, base.fps)).toEqual(keys)
+  const target = { ...clip, start: 0, end: SECOND, in: 2 * SECOND, out: 3 * SECOND }
+  const pasted = remapKeyframes(trimmed, target, base.fps)
+  expect(pasted.map((key) => key.at)).toEqual([target.in, sourceTick(target, SECOND / 2)])
+  expect(pasted.map((key) => key.pose.x)).toEqual([start.x, end.x])
+  expect(pasted[0].pose).not.toBe(keys[1].pose)
 })
 test('volume-only updateTransform preserves keyframes without inserting new keys', () => {
   const animated = setKey(clip, SECOND, start)

@@ -1,4 +1,6 @@
 import time
+import wave
+from types import SimpleNamespace
 from fastapi.testclient import TestClient
 import pytest
 from app import main
@@ -53,6 +55,38 @@ def test_queue_progress_cancel_and_retry(client,monkeypatch):
 def test_ranges():
     data=convert([dict(start=0,end=1,text='好',chars=[dict(char='好',start=.2,end=.7)])],120000,200000)
     assert data[0]['words']==[{'text':'好','start':144000,'end':200000}]
+
+
+def test_long_transcription_path_writes_and_reuses_checkpoint(tmp_path, monkeypatch):
+    from app import inference, models
+
+    root = tmp_path / ('深层工程' * max(1, (181 - len(str(tmp_path))) // 4))
+    audio = root / 'projects' / 'demo' / 'cache' / 'clip.wav'
+    audio.parent.mkdir(parents=True)
+    with wave.open(str(audio), 'wb') as wav:
+        wav.setparams((1, 2, inference.RATE, 0, 'NONE', ''))
+        wav.writeframes(b'\x40\x10' * inference.RATE)
+
+    monkeypatch.setattr(inference, 'ROOT', root)
+    monkeypatch.setattr(models, 'inventory', lambda: [{'name': 'sensevoice', 'ready': True}])
+    segment = SimpleNamespace(start=0, end=1, text='你好', words=[])
+    model = SimpleNamespace(transcribe=lambda *a, **kw: ([segment], SimpleNamespace(language='zh')))
+    monkeypatch.setattr(inference.pool, 'load', lambda *a: model)
+    monkeypatch.setattr(inference, 'align', lambda job, samples, parts, *args: parts)
+    payload = dict(type='transcribe', path=str(audio), duration=inference.SECOND, language='zh')
+    result = inference.transcribe(main.Job(main.Payload(**payload)), payload)
+    assert result['segments'][0]['text'] == '你好'
+
+    key = f'asr-v4-{models.digest(audio)}-zh-dual-{inference.SECOND}'
+    assert len(str(root / 'assets-cache' / key / '0.json')) > 260
+    cache = inference.transcription_cache(key)
+    try:
+        assert [file.name for file in cache.iterdir()] == ['0.json']
+        monkeypatch.setattr(inference.pool, 'load', lambda *a: pytest.fail('Should use cached transcript'))
+        assert inference.transcribe(main.Job(main.Payload(**payload)), payload) == result
+    finally:
+        (cache / '0.json').unlink(missing_ok=True)
+        cache.rmdir()
 
 
 def test_bad_model_never_activated(tmp_path):

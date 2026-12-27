@@ -16,6 +16,7 @@ import {
   Plus,
   Search,
   Shapes,
+  WandSparkles,
   Square,
   Trash2,
   Type,
@@ -23,14 +24,15 @@ import {
   X,
 } from 'lucide-react'
 import { SECOND, type MediaAsset } from '@lumia/core-schema'
-import { Button, MediaArt, Tool, Waveform } from '../../components/ui'
-import { add, commit, importMedia, isBusy, notify, set, useEditor, relink } from './state'
+import { Button, ContextMenu, MediaArt, Tool, Waveform } from '../../components/ui'
+import { add, commit, importMedia, isBusy, notify, relink, relinkMissingFolder, set, useEditor } from './state'
 
 const pages = [
   { name: '素材与抓片', label: '素材', icon: FolderOpen },
   { name: '逐字稿', label: '逐字稿', icon: Captions },
   { name: '音效与 BGM', label: '音频', icon: AudioLines },
   { name: '特效与贴纸', label: '元素', icon: Shapes },
+  { name: '画面特效与运镜', label: '特效', icon: WandSparkles },
   { name: '转场', label: '转场', icon: Blend },
   { name: '滤镜', label: '滤镜', icon: Palette },
   { name: '高能与批注', label: '批注', icon: MessageSquareText },
@@ -39,7 +41,9 @@ const pages = [
 const icons = { video: Film, image: FileImage, audio: FileMusic }
 function AssetCard({ asset }: { asset: MediaAsset }) {
   const version = useEditor((s) => s.mediaVersion)
+  const [menu, setMenu] = useState<{ x: number; y: number } | null>(null)
   const [hoverVideo, setHoverVideo] = useState(false)
+  const [failedThumbnail, setFailedThumbnail] = useState<number>()
   const hoverTimer = useRef<number | undefined>(undefined)
   const Icon = icons[asset.kind]
   const seconds = Math.ceil(asset.durationTicks / SECOND)
@@ -47,12 +51,22 @@ function AssetCard({ asset }: { asset: MediaAsset }) {
     clearTimeout(hoverTimer.current)
     setHoverVideo(false)
   }
+  const remove = () => {
+    if (commit('移除素材', [{ type: 'removeAsset', id: asset.id }])) {
+      notify(`已移除素材「${asset.name}」（可按 Ctrl+Z 撤销）`, 'ok')
+    }
+  }
   useEffect(() => () => clearTimeout(hoverTimer.current), [])
   return (
     <div
       className={'asset ' + asset.kind}
+      onContextMenu={(event) => {
+        event.preventDefault()
+        cancelHover()
+        setMenu({ x: event.clientX, y: event.clientY })
+      }}
       onPointerEnter={() => {
-        if (asset.kind === 'video') {
+        if (!menu && asset.kind === 'video') {
           clearTimeout(hoverTimer.current)
           hoverTimer.current = window.setTimeout(() => setHoverVideo(true), 350)
         }
@@ -87,8 +101,15 @@ function AssetCard({ asset }: { asset: MediaAsset }) {
               playsInline
               className="thumb-video"
             />
+          ) : failedThumbnail === version ? (
+            <Icon size={20} />
           ) : asset.thumbnail ? (
-            <img src={'lumia://thumbnail/' + asset.id + '?v=' + version} alt="" draggable={false} />
+            <img
+              src={'lumia://thumbnail/' + asset.id + '?v=' + version}
+              alt=""
+              draggable={false}
+              onError={() => setFailedThumbnail(version)}
+            />
           ) : (
             <Waveform peaks={asset.waveform ?? []} />
           )}
@@ -127,29 +148,46 @@ function AssetCard({ asset }: { asset: MediaAsset }) {
           )}
         </div>
       </button>
-      <button type="button" className="asset-delete asset-relink" aria-label={'重新链接 ' + asset.name}
-        title="重新链接原片" onClick={() => void relink(asset)}>
-        <Link2 size={12} />
-      </button>
-      <button
-        type="button"
-        className="asset-delete"
-        title="从工程移除素材（可 Ctrl+Z 撤销）"
-        aria-label={'移除 ' + asset.name}
-        onClick={() => {
-          if (commit('移除素材', [{ type: 'removeAsset', id: asset.id }])) {
-            notify(`已移除素材「${asset.name}」（可按 Ctrl+Z 撤销）`, 'ok')
-          }
-        }}
-      >
-        <Trash2 size={12} />
-      </button>
+      <div className="asset-actions">
+        <button
+          type="button"
+          className="asset-delete"
+          title="从工程移除素材（可 Ctrl+Z 撤销）"
+          aria-label={'移除 ' + asset.name}
+          onClick={remove}
+        >
+          <Trash2 size={12} />
+        </button>
+        <button
+          type="button"
+          className="asset-delete asset-relink"
+          aria-label={'重新链接 ' + asset.name}
+          title="重新链接原片"
+          onClick={() => void relink(asset)}
+        >
+          <Link2 size={12} />
+        </button>
+      </div>
+      {menu && (
+        <ContextMenu label="素材快捷菜单" position={menu} onClose={() => setMenu(null)}>
+          <button type="button" role="menuitem" onClick={() => { setMenu(null); add(asset) }}>
+            <Plus size={14} /> 添加到时间线
+          </button>
+          <button type="button" role="menuitem" onClick={() => { setMenu(null); void relink(asset) }}>
+            <Link2 size={14} /> 重新链接原片
+          </button>
+          <button type="button" role="menuitem" className="danger" onClick={() => { setMenu(null); remove() }}>
+            <Trash2 size={14} /> 从工程移除
+          </button>
+        </ContextMenu>
+      )}
     </div>
   )
 }
 import { TranscriptPanel } from './Assistant'
 import { TtsPanel } from './CreatorTools'
 import { EffectTools } from './Effects'
+import { VideoEffects } from './VisualTools'
 import { FiltersPanel, SubtitleStylesStrip, TransitionsPanel } from './Presets'
 import { SemanticAudio, SkillAssets } from '../style-skills/Assets'
 export function Library() {
@@ -167,6 +205,7 @@ export function Library() {
       a.name.toLowerCase().includes(query.toLowerCase()),
   )
   const browsing = index === 0 || index === 2
+  const showFilters = index === 0 && (p.assets.length > 0 || kindFilter !== 'all')
   return (
     <section className="panel library" aria-label="资源区">
       <nav className="rail">
@@ -188,7 +227,7 @@ export function Library() {
         ))}
       </nav>
       <div
-        className="resource-body"
+        className={'resource-body' + (index === 2 ? ' audio-library' : '')}
         onDragOver={(e) => {
           e.preventDefault()
           if (e.dataTransfer.types.includes('Files')) drop(true)
@@ -215,7 +254,7 @@ export function Library() {
               onChange={(e) => search(e.target.value)}
             />
           ) : (
-            <h2>{index === 0 ? '素材库' : pages[index].name}</h2>
+            <h2>{index === 0 ? '素材库' : pages[index].label}</h2>
           )}
           <div className="grow" />
           {browsing && (
@@ -241,7 +280,7 @@ export function Library() {
         {browsing&&<Button className="secondary mx-3 mb-3" onClick={()=>set({modal:'online'})}>在线素材</Button>}
         {browsing && (
           <div className={'shelf ' + (over ? 'over' : '')}>
-            {!assets.length && !query ? (
+            {!assets.length && !query && !showFilters ? (
               <div className="dropzone">
                 <MediaArt />
                 <Button className="primary" disabled={busy} onClick={() => set({ modal: 'import' })}>
@@ -253,17 +292,28 @@ export function Library() {
             ) : (
               <>
                 <div className="flex items-center justify-between gap-2 mb-2">
-                  <Button
-                    className="small primary"
-                    disabled={busy}
-                    onClick={() => set({ modal: 'import' })}
-                  >
-                    <Upload size={14} />
-                    导入
-                  </Button>
+                  <div className="flex items-center gap-1">
+                    <Button
+                      className="small primary"
+                      disabled={busy}
+                      onClick={() => set({ modal: 'import' })}
+                    >
+                      <Upload size={14} />
+                      导入
+                    </Button>
+                    {index === 0 && (
+                      <Tool
+                        icon={Link2}
+                        label="按文件夹批量重链素材"
+                        size={14}
+                        disabled={busy}
+                        onClick={() => void relinkMissingFolder()}
+                      />
+                    )}
+                  </div>
                   <span>{assets.length} 项</span>
                 </div>
-                {index === 0 && p.assets.length > 0 && (
+                {showFilters && (
                   <div className="asset-filters" role="group" aria-label="按类型筛选素材">
                     {(
                       [
@@ -277,6 +327,7 @@ export function Library() {
                         key={k}
                         type="button"
                         className={kindFilter === k ? 'active' : ''}
+                        aria-pressed={kindFilter === k}
                         onClick={() => setKindFilter(k)}
                       >
                         {label}
@@ -310,9 +361,10 @@ export function Library() {
             <EffectTools />
           </div>
         )}
-        {index === 4 && <TransitionsPanel />}
-        {index === 5 && <FiltersPanel />}
-        {index === 6 && (
+        {index === 4 && <VideoEffects />}
+        {index === 5 && <TransitionsPanel />}
+        {index === 6 && <FiltersPanel />}
+        {index === 7 && (
           <div className="notes">
             <Button className="secondary" onClick={() => set({ modal: 'bookmark', bookmarkId: undefined })}>
               <Plus size={16} />
@@ -329,7 +381,7 @@ export function Library() {
             ))}
           </div>
         )}
-        {index === 7 && <SkillAssets />}
+        {index === 8 && <SkillAssets />}
       </div>
     </section>
   )

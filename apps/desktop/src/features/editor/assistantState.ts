@@ -25,6 +25,7 @@ interface Assistant {
   messages: Message[]
   workshopMessages: Message[]
   status?: AiStatus
+  refreshing?: boolean
   jobs: AiJob[]
   pending?: PatchProposal
   lastDecisions?: StyleDecision[]
@@ -98,12 +99,27 @@ function message(
     })
   }
 }
+let statusRequest = 0
+let lastRefresh = 0
 export async function refresh(start = false) {
+  const request = ++statusRequest
+  const previous = ai().status
+  aiSet({ refreshing: true })
   try {
-    aiSet({ status: await window.lumia.aiStatus(start) })
+    const status = await window.lumia.aiStatus(start)
+    // Saving preferences may have already installed a newer catalog.
+    if (request === statusRequest && ai().status === previous) aiSet({ status })
   } catch (error) {
-    notify(error)
+    if (request === statusRequest) notify(error)
+  } finally {
+    if (request === statusRequest) {
+      lastRefresh = Date.now()
+      aiSet({ refreshing: false })
+    }
   }
+}
+export function refreshImageCatalog(maxAge: number) {
+  if (!document.hidden && !ai().refreshing && Date.now() - lastRefresh >= maxAge) void refresh()
 }
 const inputs = new Map<string, AiInput>()
 export async function enqueue(input: AiInput) {
@@ -121,6 +137,8 @@ export function analyze(t: Transcript) {
     text: t.segments.map((s) => s.start + ' ' + s.text).join('\n'),
   })
 }
+// A retry of the same confirmed proposal should only request the missing images.
+const generated = new WeakMap<TimelineOperation, MediaAsset>()
 async function withMedia(change: PatchProposal, project: Project, generate: boolean) {
   const operations: TimelineOperation[] = change.operations.filter((op) => op.type !== 'builtinSound' && op.type !== 'generateSticker')
   let working = operations.length ? apply(project, { ...change, operations }) : project
@@ -129,22 +147,27 @@ async function withMedia(change: PatchProposal, project: Project, generate: bool
   for (const op of change.operations) {
     if (op.type !== 'builtinSound' && op.type !== 'generateSticker') continue
     if (state().project !== project) throw Error('工程已变化，请重新生成提案')
+    if (generate && !ai().pending?.operations.includes(op)) throw Error('提案已关闭')
     if (!generate && op.type === 'generateSticker') {
       deferred.push(op)
       continue
     }
     const media = op.type === 'builtinSound'
       ? sounds.get(op.soundId) ?? await window.lumia.useBuiltinSfx(op.soundId, project.settings.proxy)
-      : await prepareSticker(op, project)
+      : generated.get(op) ?? await prepareSticker(op, project)
     if (op.type === 'builtinSound') sounds.set(op.soundId, media)
+    else generated.set(op, media)
     const known = working.assets.find((asset) => asset.hash === media.hash)
-    const edits = insert(working, known ?? media, op.at, op.type === 'generateSticker' ? { boundary: 0 } : undefined)
+    const placement = op.type === 'generateSticker' ? op.placement : undefined
+    const edits = insert(working, known ?? media, op.at, op.type === 'generateSticker' ? { boundary: 0 } : undefined, placement?.duration)
     if (!known) edits.unshift({ type: 'addAsset', asset: media })
     const last = edits.at(-1)
     if (last?.type === 'insert') {
       if (op.type === 'builtinSound') last.clip.transform.volume = 10 ** (op.gainDb / 20)
       else if (last.clip.kind === 'image') {
-        last.clip.transform.scale = 0.32
+        last.clip.transform.scale = placement?.scale ?? .32
+        last.clip.transform.x = placement?.x ?? 0
+        last.clip.transform.y = placement?.y ?? 0
         last.clip.blendMode = op.blendMode
       }
     }
@@ -294,10 +317,10 @@ export function decide(index: number, accept: boolean) {
     return
   }
   if (accept) {
-    if (ops.length > 1 && ops.some((op) => op.type === 'generateSticker')) {
+    if (ops.some((op) => op.type === 'generateSticker' && (ops.length > 1 || op.placement))) {
       aiSet({ planning: true, preview: undefined })
       void withMedia({ ...pending, operations: ops }, p, true).then((result) => {
-        if (ai().pending?.id !== pending.id) return
+        if (ai().pending !== pending) return
         acceptAgent(result)
         aiSet({ pending: undefined, confirmed: undefined, undoRevision: state().project.revision })
         message('已应用', 'assistant', pending.intent)

@@ -12,7 +12,7 @@ import {
   resolveProtocol,
   runAgentLoop,
 } from './agent'
-import { detectPngHasAlphaChannel, Online } from './online'
+import { Online } from './online'
 import { Mcp } from './mcp'
 import type { Studio } from './studio'
 
@@ -179,6 +179,7 @@ test('probeProviderEndpoint queries /v1/models and ?kind=image, works on LAN IPs
       ],
     }),
   )
+  send.mockResolvedValueOnce(Response.json({ data: [{ id: 'channel/voice', kind: 'speech' }] }))
   const probe = await probeProviderEndpoint('magpie', 'http://192.168.1.50:3425/v1', 'magpie-secret')
   expect(probe.ok).toBe(true)
   expect(probe.isMagpie).toBe(true)
@@ -191,9 +192,11 @@ test('probeProviderEndpoint queries /v1/models and ?kind=image, works on LAN IPs
   expect(probe.discovered?.[2].recommendedProtocol).toBe('responses')
   expect(probe.imageModels?.map((m) => m.id)).toEqual(['google/gemini-2.5-flash-image', 'openai/gpt-image-2'])
   expect(probe.imageModels?.every((m) => m.kind === 'image' && m.opaqueModelId === true)).toBe(true)
-  expect(send).toHaveBeenCalledTimes(2)
+  expect(probe.speechModels).toMatchObject([{ id: 'channel/voice', kind: 'audio', opaqueModelId: true }])
+  expect(send).toHaveBeenCalledTimes(3)
   expect(send.mock.calls[0][0]).toBe('http://192.168.1.50:3425/v1/models')
   expect(send.mock.calls[1][0]).toBe('http://192.168.1.50:3425/v1/models?kind=image')
+  expect(send.mock.calls[2][0]).toBe('http://192.168.1.50:3425/v1/models?kind=speech')
   expect(send.mock.calls[0][1].headers).toMatchObject({
     Authorization: 'Bearer magpie-secret',
     'x-api-key': 'magpie-secret',
@@ -208,8 +211,10 @@ test('probeProviderEndpoint queries /v1/models and ?kind=image, works on LAN IPs
     }),
   )
   send.mockResolvedValueOnce(Response.json({ object: 'list', data: [] }))
+  send.mockResolvedValueOnce(Response.json({ data: [{ id: 'chatgpt/foo' }] }))
   const custom = await probeProviderEndpoint('openai', 'http://10.0.0.8:4425')
   expect(custom.ok).toBe(true)
+  expect(custom.speechModels).toEqual([])
   expect(custom.isMagpie).toBe(true)
   expect(custom.name).toBe('magpie')
   expect(custom.discovered?.[0].opaqueModelId).toBe(true)
@@ -218,6 +223,7 @@ test('probeProviderEndpoint queries /v1/models and ?kind=image, works on LAN IPs
 test('probeProviderEndpoint recognizes empty Magpie catalog via GET /api/hello', async () => {
   const send = vi.fn()
   vi.stubGlobal('fetch', send)
+  send.mockResolvedValueOnce(Response.json({ object: 'list', data: [] }))
   send.mockResolvedValueOnce(Response.json({ object: 'list', data: [] }))
   send.mockResolvedValueOnce(Response.json({ object: 'list', data: [] }))
   send.mockResolvedValueOnce(Response.json({ name: 'magpie', version: '0.10.0' }))
@@ -229,7 +235,8 @@ test('probeProviderEndpoint recognizes empty Magpie catalog via GET /api/hello',
   expect(probe.models).toEqual([])
   expect(send.mock.calls[0][0]).toBe('http://192.168.1.50:3425/v1/models')
   expect(send.mock.calls[1][0]).toBe('http://192.168.1.50:3425/v1/models?kind=image')
-  expect(send.mock.calls[2][0]).toBe('http://192.168.1.50:3425/api/hello')
+  expect(probe.speechModels).toEqual([])
+  expect(send.mock.calls[3][0]).toBe('http://192.168.1.50:3425/api/hello')
 
   // Non-Magpie empty endpoint is NOT marked as magpieEmpty
   send.mockResolvedValueOnce(Response.json({ object: 'list', data: [] }))
@@ -411,13 +418,12 @@ test('ProposalAccumulator merges multiple propose_* edits across virtual project
   expect(allClips(applied.tracks).some((c) => c.kind === 'text' && c.hexColor === '#ffaa00')).toBe(true)
 })
 
-test('Gemini Nano Banana & GPT Image 2 request native transparent PNG and detect alpha channel', async () => {
+test('Gemini Nano Banana & GPT Image 2 request native transparent PNG', async () => {
   // 1x1 RGBA PNG (colorType=6 at byte 25)
   const rgbaPng = Buffer.from(
     'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
     'base64',
   )
-  expect(detectPngHasAlphaChannel(rgbaPng)).toBe(true)
 
   const adapter = new Online('.')
   Object.assign(adapter, { credentials: { gemini: 'key', openai: 'key' } })
@@ -448,7 +454,7 @@ test('Gemini Nano Banana & GPT Image 2 request native transparent PNG and detect
   expect(String(send.mock.calls[1][1].body)).toContain('"output_format":"png"')
 })
 
-test('Magpie image generation supports LAN gateway IP, /v1/images/generations, retry without alpha, and Gemini v1beta fallback', async () => {
+test('Magpie LAN image generation sends one POST per explicit request, including after 400 and 404', async () => {
   const rgbaPng = Buffer.from(
     'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
     'base64',
@@ -480,29 +486,43 @@ test('Magpie image generation supports LAN gateway IP, /v1/images/generations, r
   expect(send.mock.calls[0][1].headers.Authorization).toBe('Bearer mp-lan-key')
   expect(JSON.parse(String(send.mock.calls[0][1].body)).model).toBe('openai/gpt-image-2')
 
-  // 2. Upstream Flux/custom model rejects background/output_format with 400 -> retries cleanly without them
+  // The user must explicitly choose a different background mode after a rejection.
+  send.mockClear()
   send.mockResolvedValueOnce(new Response('unsupported param', { status: 400 }))
+  await expect(adapter.image('magpie', '炫彩粒子', new AbortController().signal, {
+    model: 'flux/flux-pro',
+    transparent: true,
+  })).rejects.toThrow(/400.*生成后去背景/)
+  expect(send).toHaveBeenCalledTimes(1)
+  expect(String(send.mock.calls[0][1].body)).toContain('"background":"transparent"')
   send.mockResolvedValueOnce(Response.json({ data: [{ b64_json: rgbaPng.toString('base64') }] }))
   const bytes2 = await adapter.image('magpie', '炫彩粒子', new AbortController().signal, {
     model: 'flux/flux-pro',
-    transparent: true,
+    transparent: false,
   })
   expect(bytes2.equals(rgbaPng)).toBe(true)
-  expect(String(send.mock.calls[2][1].body)).toContain('"background":"transparent"')
-  expect(String(send.mock.calls[3][1].body)).not.toContain('"background"')
+  expect(send).toHaveBeenCalledTimes(2)
+  expect(String(send.mock.calls[1][1].body)).not.toContain('"background"')
 
-  // 3. Gemini image model on Magpie: tries /v1/images/generations first, falls back to /v1beta/models/<encoded>:generateContent on 404
+  // A protocol change is also a new, explicit request.
+  send.mockClear()
   send.mockResolvedValueOnce(new Response('not found', { status: 404 }))
+  await expect(adapter.image('magpie', '卡通星星贴纸', new AbortController().signal, {
+    model: 'google/gemini-2.5-flash-image',
+  })).rejects.toThrow(/404/)
+  expect(send).toHaveBeenCalledTimes(1)
+  expect(send.mock.calls[0][0]).toBe('http://192.168.1.50:3425/v1/images/generations')
   send.mockResolvedValueOnce(
     Response.json({ candidates: [{ content: { parts: [{ inlineData: { data: rgbaPng.toString('base64') } }] } }] }),
   )
   const bytes3 = await adapter.image('magpie', '卡通星星贴纸', new AbortController().signal, {
     model: 'google/gemini-2.5-flash-image',
     transparent: true,
+    protocol: 'gemini-v1beta',
   })
   expect(bytes3.equals(rgbaPng)).toBe(true)
-  expect(send.mock.calls[4][0]).toBe('http://192.168.1.50:3425/v1/images/generations')
-  expect(send.mock.calls[5][0]).toBe(
+  expect(send).toHaveBeenCalledTimes(2)
+  expect(send.mock.calls[1][0]).toBe(
     'http://192.168.1.50:3425/v1beta/models/google/gemini-2.5-flash-image:generateContent',
   )
 })

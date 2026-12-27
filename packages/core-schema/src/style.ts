@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import { gpuTransitions } from './visual'
 
 export const approvedFont = z.enum(['OPPO Sans', 'Noto Sans CJK SC', 'Noto Serif CJK SC', 'Smiley Sans', 'LXGW WenKai'])
 export const projectFont = z.string().trim().min(1).max(120).transform((family) =>
@@ -6,6 +7,7 @@ export const projectFont = z.string().trim().min(1).max(120).transform((family) 
 )
 export const transitionType = z.enum([
   'crossfade', 'fade-black', 'fade-white', 'wipe-left', 'wipe-right', 'slide-left', 'zoom', 'glitch',
+  ...gpuTransitions,
 ])
 export const filterPreset = z.enum(['none', 'cinematic', 'vivid', 'warm', 'cool', 'bw', 'vintage', 'cyber'])
 export const soundId = z.string().regex(/^[a-zA-Z0-9_-]{1,80}$/)

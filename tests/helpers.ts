@@ -1,6 +1,6 @@
 import { _electron as electron, expect, type ElectronApplication, type Page } from '@playwright/test'
 import { execFileSync } from 'node:child_process'
-import { mkdir } from 'node:fs/promises'
+import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 
 export function media(args: string[], tool = 'ffmpeg') {
@@ -38,6 +38,24 @@ export async function fixtures(folder: string, length = 4, height = 1080) {
   media(['-y', '-f', 'lavfi', '-i', 'anullsrc=r=48000:cl=stereo', '-t', String(length), audio])
   return [video, image, audio]
 }
+export async function installedModels() {
+  if (process.env.LUMIA_MODEL_DIR) return resolve(process.env.LUMIA_MODEL_DIR)
+  const root = join(process.env.APPDATA!, 'LumiaCut/lumiacut')
+  try {
+    const config = await readFile(join(root, 'model-directory.json'), 'utf8')
+    return JSON.parse(config).directory as string
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+    return join(root, 'models')
+  }
+}
+
+export async function useInstalledModels(profile: string) {
+  const root = join(profile, 'lumiacut')
+  await mkdir(root, { recursive: true })
+  await writeFile(join(root, 'model-directory.json'), JSON.stringify({ directory: await installedModels() }))
+}
+
 export async function launch(folder: string, flags: string[] = []) {
   await mkdir(folder, { recursive: true })
   const packaged = process.env.LUMIA_PACKAGED === '1'
@@ -55,7 +73,7 @@ export async function launch(folder: string, flags: string[] = []) {
       ...process.env,
       LUMIA_HEADLESS: headless ? '1' : '0',
     },
-    executablePath: packaged ? resolve('release/LumiaCut/LumiaCut.exe') : undefined,
+    executablePath: packaged ? resolve(process.env.LUMIA_RELEASE_DIR || 'release', 'LumiaCut/LumiaCut.exe') : undefined,
   })
   app.process().stderr?.on('data', (d) => {
     if (/Error|failed/i.test(d.toString())) console.log(String(d).slice(-500))

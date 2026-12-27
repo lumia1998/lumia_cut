@@ -1,7 +1,9 @@
 import { test, expect, type Page } from '@playwright/test'
-import { join } from 'node:path'
-import { mkdir, symlink, readFile } from 'node:fs/promises'
-import { launch, media, fixtures, button, selectOutput } from './helpers'
+import { join, dirname } from 'node:path'
+import { readFile, readdir } from 'node:fs/promises'
+import { existsSync } from 'node:fs'
+import { createServer } from 'node:http'
+import { launch, media, fixtures, button, selectOutput, useInstalledModels } from './helpers'
 import type { StudioCommand, StudioResult } from '../packages/core-schema/src'
 
 async function run(page: Page, command: StudioCommand): Promise<StudioResult> {
@@ -20,6 +22,103 @@ async function run(page: Page, command: StudioCommand): Promise<StudioResult> {
     command,
   )
 }
+test('a cancelled full import resumes', async ({}, info) => {
+  test.skip(
+    process.env.LUMIA_PACKAGED !== '1' && !process.env.LUMIA_SIDECAR_PYTHON &&
+      !existsSync('services/ai-sidecar/.venv/Scripts/python.exe') &&
+      !existsSync('services/ai-sidecar/runtime/python.exe'),
+    'Requires the local yt-dlp runtime',
+  )
+  const profile = info.outputPath('resume')
+  const [source] = await fixtures(profile, 12, 360)
+  const bytes = await readFile(source)
+  const offsets: number[] = []
+  const server = createServer((request, response) => {
+    const start = Number(request.headers.range?.match(/^bytes=(\d+)-/)?.[1] ?? 0)
+    if (request.method === 'GET') offsets.push(start)
+    response.writeHead(start ? 206 : 200, {
+      'Content-Type': 'video/mp4',
+      'Content-Length': bytes.length - start,
+      'Accept-Ranges': 'bytes',
+      ...(start ? { 'Content-Range': 'bytes ' + start + '-' + (bytes.length - 1) + '/' + bytes.length } : {}),
+    })
+    if (request.method === 'HEAD') return response.end()
+    let pos = start
+    const timer = setInterval(() => {
+      const next = Math.min(bytes.length, pos + 65536)
+      response.write(bytes.subarray(pos, next))
+      pos = next
+      if (pos === bytes.length) response.end()
+    }, 16)
+    response.once('close', () => clearInterval(timer))
+  })
+  const { app, page } = await launch(profile)
+  try {
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const address = server.address()
+    if (!address || typeof address === 'string') throw Error('Missing local HTTP server')
+    const url = 'http://127.0.0.1:' + address.port + '/sample.mp4'
+    const status = await page.evaluate((url) => new Promise<string>((resolve, reject) => {
+      const id = crypto.randomUUID()
+      let stopped = false
+      const off = window.lumia.onStudio((event) => {
+        if (event.id !== id) return
+        if (event.status !== 'running') {
+          off()
+          resolve(event.message && event.status === 'failed' ? event.message : event.status)
+        } else if (!stopped && event.progress > 0.02 && event.stage.includes('MiB')) {
+          stopped = true
+          void window.lumia.stopStudio(id).catch(reject)
+        }
+      })
+      void window.lumia.studio(id, { action: 'importFull', url, cookies: false }).catch(reject)
+    }), url)
+    expect(status).toBe('cancelled')
+    offsets.length = 0
+    const { media: imported } = await run(page, { action: 'importFull', url, cookies: false })
+    expect(offsets.some((value) => value > 0 && value < bytes.length)).toBe(true)
+    expect(imported?.kind).toBe('video')
+    expect((await readFile(imported!.sourcePath)).equals(bytes)).toBe(true)
+    expect(await readdir(join(dirname(imported!.sourcePath), '../cache/downloads'))).toEqual([])
+  } finally {
+    server.close()
+    server.closeAllConnections()
+    await app.close()
+  }
+})
+
+test('import the entire linked video and verify duration and playable proxy', async ({}, info) => {
+  test.skip(!process.env.LUMIA_FULL_LINK, 'Requires a public video URL for full import')
+  test.setTimeout(600000)
+  const { app, page } = await launch(info.outputPath('full'))
+  try {
+    const url = process.env.LUMIA_FULL_LINK!
+    const { reference } = await run(page, { action: 'link', url, cookies: false, at: 0 })
+    await button(page, '导入素材').click()
+    await button(page, '链接导入').click()
+    await page.getByLabel('视频链接').fill(url)
+    await page.getByLabel('下载完整视频').check()
+    await button(page, '导入完整视频').click()
+    const error = page.locator('.link-form [role="alert"]')
+    await expect(page.locator('.asset.video').or(error)).toBeVisible({ timeout: 500000 })
+    expect(await error.allTextContents()).toEqual([])
+    await page.keyboard.press('Control+s')
+    await expect(page.locator('.save')).toContainText('已保存')
+    const { project } = await page.evaluate(() => window.lumia.open())
+    const asset = project.assets[0]
+    expect(asset.kind).toBe('video')
+    expect(asset.proxyPath).toBeTruthy()
+    for (const file of [asset.sourcePath, asset.proxyPath!]) {
+      const probe = JSON.parse(media(['-show_format', '-show_streams', '-of', 'json', file], 'ffprobe'))
+      expect(probe.streams.some((stream: { codec_type: string }) => stream.codec_type === 'video')).toBe(true)
+      console.log('duration', probe.format.duration, 'size', probe.format.size)
+      expect(Math.abs(Number(probe.format.duration) - reference!.duration / 120000)).toBeLessThan(1)
+    }
+  } finally {
+    await app.close()
+  }
+})
+
 test('metadata, buffered download, and exact online evidence', async ({}, info) => {
   test.skip(!process.env.LUMIA_LINK_SAMPLE, 'Requires a public sample URL')
   test.setTimeout(280000)
@@ -57,7 +156,7 @@ test('metadata, buffered download, and exact online evidence', async ({}, info) 
     await button(page, '链接导入').click()
     await page.getByLabel('视频链接').fill(process.env.LUMIA_LINK_SAMPLE!)
     await page.getByLabel('起点（秒）').fill('2')
-    await page.getByLabel('时长（秒）').fill('5')
+    await page.getByLabel(/^时长（秒/).fill('5')
     await button(page, '导入选定片段').click()
     await expect(page.locator('.asset.video')).toHaveCount(1, { timeout: 130000 })
   } finally {
@@ -68,12 +167,7 @@ test('offline models analyze a local evidence and retrieve the indexed sound', a
   test.skip(!process.env.LUMIA_MODELS || !process.env.LUMIA_SPEECH_SAMPLE, 'Needs models and local sample')
   test.setTimeout(260000)
   const profile = info.outputPath('local')
-  await mkdir(join(profile, 'lumiacut'), { recursive: true })
-  await symlink(
-    join(process.env.APPDATA!, 'LumiaCut/lumiacut/models'),
-    join(profile, 'lumiacut/models'),
-    'junction',
-  )
+  await useInstalledModels(profile)
   const [source] = await fixtures(profile, 6, 720)
   const video = join(profile, 'reel.mp4')
   media(['-y', '-i', source, '-i', process.env.LUMIA_SPEECH_SAMPLE!, '-c:v', 'copy', '-c:a', 'aac', video])

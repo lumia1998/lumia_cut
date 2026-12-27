@@ -2,8 +2,76 @@ import { test,expect } from '@playwright/test'
 import { createServer } from 'node:http'
 import { join } from 'node:path'
 import {execFileSync} from 'node:child_process'
-import { mkdir,readFile,symlink } from 'node:fs/promises'
-import {button,fixtures,launch,loadAssets,media,selectOutput,verifyExport} from './helpers'
+import { readFile } from 'node:fs/promises'
+import {button,fixtures,launch,loadAssets,media,selectOutput,useInstalledModels,verifyExport} from './helpers'
+import { assertCleanLayout } from './ui-diagnostics'
+import { SECOND } from '../packages/core-schema/src/time'
+
+test('transcript edits preview, reject, ripple, undo and reopen with the remaining timed words', async ({}, info) => {
+  const dir = info.outputPath('speech-edit')
+  const [, , sound] = await fixtures(dir, 5, 360)
+  const { app, page } = await launch(join(dir, 'profile'))
+  try {
+    await loadAssets(app, page, [sound])
+    await button(page, '添加 静音.wav').click()
+    const saved = async () => {
+      await page.keyboard.press('Control+s')
+      await expect(page.locator('.save')).toContainText('已保存')
+      return page.evaluate(async () => (await window.lumia.open()).project)
+    }
+    const project = await saved()
+    project.transcripts = [{
+      assetId: project.assets[0].id, language: 'en', source: 'WhisperX',
+      segments: [
+        { text: 'First short cut.', start: 0, end: 3 * SECOND, words:
+          ['First', 'short', 'cut'].map((text, i) => ({ text, start: i * SECOND, end: (i + 1) * SECOND })) },
+        { text: 'Second.', start: 3 * SECOND, end: 5 * SECOND, words: [{ text: 'Second', start: 3 * SECOND, end: 5 * SECOND }] },
+      ],
+    }]
+    project.revision++
+    await page.evaluate((p) => window.lumia.save(p, true), project)
+    await page.reload()
+    await button(page, '逐字稿').click()
+    await page.getByLabel('生成卡拉 OK 逐字高亮字幕').check()
+    await button(page, '生成字幕').click()
+    await expect(page.locator('.clip.text')).toHaveCount(2)
+    const baseline = await saved()
+    const removeSentence = button(page, '剪除这句').first()
+    await removeSentence.click()
+    await button(page, '预览提案').click()
+    await expect(button(page, '查看原片')).toBeVisible()
+    await button(page, '拒绝').click()
+    expect((await saved()).tracks).toEqual(baseline.tracks)
+    await button(page, '逐字稿').click()
+    await removeSentence.click()
+    await button(page, '接受').click()
+    await button(page, '确认修改').click()
+    await expect(page.locator('.clip.text')).toHaveCount(1)
+    const clipped = await saved()
+    expect(clipped.tracks.audio[0].clips).toMatchObject([{ start: 0, end: 2 * SECOND, in: 3 * SECOND }])
+    expect(clipped.tracks.overlay[0].clips).toMatchObject([{ start: 0, end: 2 * SECOND, text: 'Second.' }])
+    await button(page, '撤销本次修改').click()
+    expect((await saved()).tracks).toEqual(baseline.tracks)
+    await button(page, '逐字稿').click()
+    await page.locator('.utterance summary').first().click()
+    await button(page, 'short').click()
+    await expect(button(page, 'short')).toHaveAttribute('aria-pressed', 'true')
+    await assertCleanLayout(page, info, 'word-selection')
+    await button(page, '剪除所选字词').click()
+    await button(page, '接受').click()
+    await button(page, '确认修改').click()
+    const edited = await saved()
+    expect(edited.tracks.overlay[0].clips).toMatchObject([
+      { text: 'First cut.', start: 0, end: 2 * SECOND, karaoke: { words: [{ text: 'First' }, { text: 'cut', start: SECOND }] } },
+      { text: 'Second.', start: 2 * SECOND, end: 4 * SECOND },
+    ])
+    await page.reload()
+    await expect(page.locator('.clip.audio')).toHaveCount(2)
+    expect((await saved()).tracks).toEqual(edited.tracks)
+  } finally {
+    await app.close()
+  }
+})
 
 test('proposals must be confirmed, can be rejected, conflict, and undo',async ({},info)=>{
   const {app,page}=await launch(info.outputPath('profile'))
@@ -153,8 +221,7 @@ test('local voice, WhisperX alignment, Qwen, editable captions, sidecar recovery
   test.setTimeout(300000)
   const dir=info.outputPath('speech')
   const profile=join(dir,'profile')
-  await mkdir(join(profile,'lumiacut'),{recursive:true})
-  await symlink(join(process.env.APPDATA!,'LumiaCut/lumiacut/models'),join(profile,'lumiacut/models'),'junction')
+  await useInstalledModels(profile)
   const [source]=await fixtures(dir,6,720)
   const video=join(dir,'voice.mp4')
   media(['-y','-i',source,'-i',process.env.LUMIA_SPEECH_SAMPLE!,'-c:v','copy','-c:a','aac',video])

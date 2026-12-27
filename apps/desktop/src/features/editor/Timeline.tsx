@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type PointerEvent, type RefObject } from 'react'
+import { memo, useLayoutEffect, useMemo, useRef, useState, type PointerEvent, type RefObject } from 'react'
 import {
   AudioLines,
   BookmarkPlus,
@@ -34,23 +34,24 @@ import {
 } from 'lucide-react'
 import {
   addAdjustmentLayer,
+  detachSound,
   detectBeatBookmarks,
   drag,
   dropClip,
-  insert,
   linkClips,
+  makeTrack,
   replace,
   rippleRemove,
   rollEdit,
   setClipSpeed,
   slipEdit,
-  sourceTick,
-  splitClipAtSourceTicks,
+  timelineTick,
   timelineRows,
+  uid,
   unlinkClips,
   type DropSpot,
 } from '@lumia/editor-core'
-import { clearGuide, dropOnTimeline, gutter, showGuide, spotAt } from './drop'
+import { clearGuide, clearSnapLine, dropOnTimeline, gutter, showGuide, showSnapLine, spotAt } from './drop'
 import {
   SECOND,
   duration,
@@ -58,15 +59,16 @@ import {
   frame,
   timecode,
   transitionCatalog,
+  videoEffects,
   type Clip,
   type Project,
   type Track,
 } from '@lumia/core-schema'
-import { Tool, Waveform } from '../../components/ui'
+import { ContextMenu, Tool, Waveform } from '../../components/ui'
 import { swatches } from './graphics'
 import { Ghost, GhostLanes } from './Assistant'
 import { titles } from './Inspector'
-import { addMedia, studio } from '../style-skills/client'
+import { studio } from '../style-skills/client'
 import {
   add,
   notify,
@@ -77,16 +79,20 @@ import {
   copyClipAttributes,
   compound,
   edit,
+  freezeFrame,
+  openPasteDialog,
   pasteClipAttributes,
   scene,
   seek,
   set,
+  splitScenes,
   state,
   update,
   useEditor,
 } from './state'
 
-const trackIcons = { video: Film, audio: AudioLines, text: Type, image: Image, shape: Shapes }
+const trackIcons = { effect: Sparkles, video: Film, audio: AudioLines, text: Type, image: Image, shape: Shapes }
+const trackKinds = ['video', 'audio', 'text', 'shape', 'effect'] as const
 function Toolbar({
   p,
   zoom,
@@ -210,17 +216,18 @@ function Toolbar({
     </div>
   )
 }
-function TrackName({ lane, number }: { lane: Track; number: number }) {
+const TrackName = memo(function TrackName({ lane, number }: { lane: Track; number: number }) {
   const Icon = trackIcons[lane.kind]
   const name = (lane.kind === 'video' ? '画面' : titles[lane.kind]) + ' ' + number
   const change = (field: 'locked' | 'hidden' | 'muted') =>
     commit('轨道选项', [{ type: 'track', id: lane.id, field, value: !lane[field] }])
   return (
     <div className="lane-name" role="group" aria-label={name}>
-      <span className="track-label" title={name}>
+      <button type="button" className="track-label" title={'选择本轨全部片段'} aria-label={'全选' + name}
+        onClick={() => choose(lane.clips.map((clip) => clip.id))}>
         <Icon size={15} />
         {number}
-      </span>
+      </button>
       <div className="flex">
         <Tool
           icon={lane.locked ? LockKeyhole : LockKeyholeOpen}
@@ -248,18 +255,39 @@ function TrackName({ lane, number }: { lane: Track; number: number }) {
       </div>
     </div>
   )
-}
+})
 function scrub(event: PointerEvent, scroll: HTMLDivElement) {
   if (event.button !== 0) return
-  const move = (e: { clientX: number }) => {
-    const x = e.clientX - scroll.getBoundingClientRect().left - gutter + scroll.scrollLeft
-    seek((x / state().zoom) * SECOND)
+  const pointer = event.pointerId
+  let raf = 0
+  let latestX = event.clientX
+  const applyScrub = (clientX: number) => {
+    const x = clientX - scroll.getBoundingClientRect().left - gutter + scroll.scrollLeft
+    seek(Math.max(0, (x / state().zoom) * SECOND))
   }
-  move(event)
+  applyScrub(event.clientX)
+  const move = (e: globalThis.PointerEvent) => {
+    if (e.pointerId !== pointer) return
+    latestX = e.clientX
+    if (!raf) {
+      raf = requestAnimationFrame(() => {
+        raf = 0
+        applyScrub(latestX)
+      })
+    }
+  }
+  const end = (e: globalThis.PointerEvent) => {
+    if (e.pointerId !== pointer) return
+    if (raf) cancelAnimationFrame(raf)
+    window.removeEventListener('pointermove', move)
+    window.removeEventListener('pointerup', end)
+    window.removeEventListener('pointercancel', end)
+    // A fast release can arrive before the final animation frame.
+    if (e.type === 'pointerup' && (raf || e.clientX !== latestX)) applyScrub(e.clientX)
+  }
   window.addEventListener('pointermove', move)
-  window.addEventListener('pointerup', () => window.removeEventListener('pointermove', move), {
-    once: true,
-  })
+  window.addEventListener('pointerup', end)
+  window.addEventListener('pointercancel', end)
 }
 function Playhead({ scroll, zoom }: { scroll: RefObject<HTMLDivElement | null>; zoom: number }) {
   const tick = useEditor((s) => s.tick)
@@ -276,7 +304,7 @@ function Playhead({ scroll, zoom }: { scroll: RefObject<HTMLDivElement | null>; 
     </div>
   )
 }
-function Ruler({ left, width, zoom, p }: { left: number; width: number; zoom: number; p: Project }) {
+const Ruler = memo(function Ruler({ left, width, zoom, p }: { left: number; width: number; zoom: number; p: Project }) {
   const step = [0.25, 0.5, 1, 2, 5, 10, 15, 30, 60].find((value) => value * zoom >= 67) ?? 60
   const start = Math.floor(left / (step * zoom)) * step
   const ticks = Array.from({ length: Math.ceil(width / (step * zoom)) + 2 }, (_, i) => start + i * step)
@@ -314,12 +342,58 @@ function Ruler({ left, width, zoom, p }: { left: number; width: number; zoom: nu
       ))}
     </div>
   )
+})
+function selectArea(event: PointerEvent<HTMLDivElement>, scroll: HTMLDivElement) {
+  if (event.button !== 0) return
+  if (!event.shiftKey) {
+    choose([])
+    scrub(event, scroll)
+    return
+  }
+  event.preventDefault()
+  const { project, zoom, selected } = state()
+  const content = scroll.querySelector<HTMLElement>('.track-inner')!
+  const box = content.querySelector<HTMLElement>('.timeline-marquee')!
+  const origin = content.getBoundingClientRect()
+  const x = event.clientX - origin.left
+  const y = event.clientY - origin.top
+  const rows = timelineRows(project.tracks)
+  const regions = Array.from(content.querySelectorAll<HTMLElement>('[data-lane]'), (el, i) => ({
+    lane: rows[i], top: el.offsetTop, bottom: el.offsetTop + el.offsetHeight,
+  }))
+  set({ playing: false })
+  const move = (e: globalThis.PointerEvent) => {
+    const rect = content.getBoundingClientRect()
+    const left = Math.max(gutter, Math.min(x, e.clientX - rect.left))
+    const right = Math.min(rect.width, Math.max(x, e.clientX - rect.left))
+    const top = Math.max(0, Math.min(y, e.clientY - rect.top))
+    const bottom = Math.min(rect.height, Math.max(y, e.clientY - rect.top))
+    box.hidden = false
+    Object.assign(box.style, { left: left + 'px', top: top + 'px', width: right - left + 'px', height: bottom - top + 'px' })
+    const from = (left - gutter) * SECOND / zoom
+    const to = (right - gutter) * SECOND / zoom
+    const ids = regions.filter((r) => r.lane && !r.lane.locked && r.bottom > top && r.top < bottom)
+      .flatMap((r) => r.lane.clips.filter((clip) => clip.end > from && clip.start < to).map((clip) => clip.id))
+    choose(event.ctrlKey ? [...new Set([...selected, ...ids])] : ids)
+  }
+  const end = (e: globalThis.PointerEvent) => {
+    box.hidden = true
+    if (e.type === 'pointercancel') choose(selected)
+    window.removeEventListener('pointermove', move)
+    window.removeEventListener('pointerup', end)
+    window.removeEventListener('pointercancel', end)
+  }
+  window.addEventListener('pointermove', move)
+  window.addEventListener('pointerup', end)
+  window.addEventListener('pointercancel', end)
 }
+
 function beginDrag(event: PointerEvent<HTMLButtonElement>, item: Clip, lane: Track, zoom: number) {
   event.stopPropagation()
   if (event.button !== 0) return
   const { project: p, tick, selected } = state()
-  const multi = event.ctrlKey || event.metaKey || event.shiftKey
+  const handle = (event.target as HTMLElement).dataset.edge
+  const multi = event.ctrlKey || event.metaKey || (event.shiftKey && !handle)
   const active = selected.includes(item.id)
   const ids = multi
     ? active
@@ -383,7 +457,24 @@ function beginDrag(event: PointerEvent<HTMLButtonElement>, item: Clip, lane: Tra
       }
       return
     }
-    changes = drag(p, ids, item, edge, delta, (7 / zoom) * SECOND, tick)
+    const bypassSnap = !isSlip && (e.altKey || (!adjacentForRoll && e.shiftKey))
+    let snappedAt: number | undefined
+    changes = drag(
+      p,
+      ids,
+      item,
+      edge,
+      delta,
+      (7 / zoom) * SECOND,
+      tick,
+      undefined,
+      (at) => {
+        snappedAt = at
+      },
+      bypassSnap,
+    )
+    if (snappedAt !== undefined) showSnapLine(content, snappedAt)
+    else clearSnapLine(content)
     if (edge === 'move' && changes.length === 1) {
       const box = content.parentElement!.getBoundingClientRect()
       invalid =
@@ -393,6 +484,7 @@ function beginDrag(event: PointerEvent<HTMLButtonElement>, item: Clip, lane: Tra
       source.style.opacity = '0.4'
       try {
         showGuide(content, spot, item.kind, changes[0].start, changes[0].end, item.id)
+        if (snappedAt !== undefined) showSnapLine(content, snappedAt)
       } catch {
         invalid = true
         clearGuide(content)
@@ -443,7 +535,7 @@ function beginDrag(event: PointerEvent<HTMLButtonElement>, item: Clip, lane: Tra
   window.addEventListener('pointerup', finish, { once: true })
   window.addEventListener('pointercancel', finish, { once: true })
 }
-function Segment({
+const Segment = memo(function Segment({
   item,
   lane,
   p,
@@ -459,16 +551,31 @@ function Segment({
   const active = useEditor((s) => s.selected.includes(item.id))
   const ref = useRef<HTMLButtonElement>(null)
   useLayoutEffect(() => {
-    if (active && state().selected[0] === item.id) {
+    if (active && state().selected.length === 1 && state().selected[0] === item.id) {
       ref.current?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
     }
   }, [active, item.id, item.trackId])
   const asset = 'assetId' in item ? p.assets.find((a) => a.id === item.assetId) : undefined
   const name =
-    item.kind === 'shape' && item.adjustment
+    item.kind === 'effect' ? videoEffects[item.fx.type].label : item.kind === 'shape' && item.adjustment
       ? '调节图层'
       : asset?.name ?? (item.kind === 'text' ? item.text : titles[item.kind])
   const clipWidth = ((item.end - item.start) / SECOND) * zoom
+  const markers = new Set<number>()
+  const addSourceKeys = (keys?: { at: number }[]) => {
+    for (const { at } of keys ?? []) {
+      if (at < item.in || at >= item.out) continue
+      const boundary = 'reversed' in item && item.reversed ? at + 1 : at
+      markers.add(timelineTick(item, boundary) - item.start)
+    }
+  }
+  addSourceKeys(item.keyframes)
+  if (item.kind === 'effect') {
+    addSourceKeys(item.fx.intensityKeys)
+    addSourceKeys(item.fx.speedKeys)
+  }
+  if ('mask' in item) for (const key of item.mask?.keys ?? []) markers.add(key.at)
+  if ('volumeKeys' in item) for (const key of item.volumeKeys ?? []) markers.add(key.at)
   const badges: { text: string; kind: 'speed' | 'fx' | 'filter' | 'blend' }[] = []
   if (asset?.compoundSceneId) badges.push({ text: '复合', kind: 'fx' })
   if (item.linkId) badges.push({ text: '联动', kind: 'blend' })
@@ -602,69 +709,71 @@ function Segment({
       )}
       <i data-edge="start" />
       <i data-edge="end" />
-      {item.keyframes
-        ?.filter((k) => k.at >= item.in && k.at < item.out)
-        .map((k) => (
+      {[...markers]
+        .filter((at) => at >= 0 && at < item.end - item.start)
+        .map((at) => (
           <span
-            key={k.at}
+            key={at}
             className="key-marker"
-            style={{ left: Math.max(8, ((k.at - item.in) / SECOND) * zoom) }}
+            style={{ left: (at / SECOND) * zoom }}
           />
         ))}
     </button>
   )
-}
+})
 type ContextState =
   | { kind: 'clip'; x: number; y: number; clip: Clip; lane: Track }
-  | { kind: 'track'; x: number; y: number; tick: number }
+  | { kind: 'track'; x: number; y: number; tick: number; laneId?: string }
   | null
 
 export function Timeline() {
   const p = useEditor((s) => s.project)
   const zoom = useEditor((s) => s.zoom)
   const scroll = useRef<HTMLDivElement>(null)
-  const menuRef = useRef<HTMLDivElement>(null)
+  const zoomAnchorRef = useRef<{ timeAtCursor: number; pointerX: number } | null>(null)
+  const mixerGestureRef = useRef<string | undefined>(undefined)
   const [menu, setMenu] = useState<ContextState>(null)
   const [showMixer, setShowMixer] = useState(false)
   const [bounds, measure] = useState({ left: 0, width: 1500 })
   const dragging = useEditor((s) => s.draggingAsset)
+  useLayoutEffect(() => {
+    const anchor = zoomAnchorRef.current
+    const el = scroll.current
+    if (anchor && el) {
+      el.scrollLeft = Math.max(0, anchor.timeAtCursor * zoom - anchor.pointerX)
+      zoomAnchorRef.current = null
+    }
+  }, [zoom])
   useLayoutEffect(() => {
     if (!dragging && scroll.current) clearGuide(scroll.current)
   }, [dragging])
   useLayoutEffect(() => {
     const el = scroll.current!
     const updateBounds = () => measure({ left: el.scrollLeft, width: el.clientWidth })
+    const onWheel = (e: WheelEvent) => {
+      if (e.ctrlKey || e.metaKey) {
+        e.preventDefault()
+        const curZoom = state().zoom
+        const factor = e.deltaY < 0 ? 1.2 : 1 / 1.2
+        const next = Math.max(4, Math.min(420, curZoom * factor))
+        const pointerX = e.clientX - el.getBoundingClientRect().left - gutter
+        const timeAtCursor = (el.scrollLeft + pointerX) / curZoom
+        zoomAnchorRef.current = { timeAtCursor, pointerX }
+        set({ zoom: next })
+      } else if (e.shiftKey && Math.abs(e.deltaY) > 0) {
+        el.scrollLeft += e.deltaY
+      }
+    }
     const observer = new ResizeObserver(updateBounds)
     observer.observe(el)
     el.addEventListener('scroll', updateBounds)
+    el.addEventListener('wheel', onWheel, { passive: false })
     return () => {
       observer.disconnect()
       el.removeEventListener('scroll', updateBounds)
+      el.removeEventListener('wheel', onWheel)
     }
   }, [])
-  useEffect(() => {
-    const el = menuRef.current
-    if (!el) return
-    if (menu) {
-      const w = 220
-      const h = menu.kind === 'clip' ? 310 : 170
-      const left = Math.max(8, Math.min(window.innerWidth - w - 8, menu.x))
-      const top = Math.max(8, Math.min(window.innerHeight - h - 8, menu.y))
-      el.style.left = left + 'px'
-      el.style.top = top + 'px'
-      try {
-        if (!el.matches(':popover-open')) el.showPopover()
-      } catch {
-        // fallback if already open
-      }
-    } else {
-      try {
-        if (el.matches(':popover-open')) el.hidePopover()
-      } catch {
-        // ignore
-      }
-    }
-  }, [menu])
   const closeMenu = () => setMenu(null)
   const openClipMenu = (e: React.MouseEvent, item: Clip, lane: Track) => {
     e.preventDefault()
@@ -680,7 +789,8 @@ export function Timeline() {
     const x = el ? e.clientX - el.getBoundingClientRect().left - gutter + el.scrollLeft : 0
     const at = Math.max(0, (x / state().zoom) * SECOND)
     seek(at)
-    setMenu({ kind: 'track', x: e.clientX, y: e.clientY, tick: at })
+    const laneId = (e.target as Element).closest<HTMLElement>('[data-lane]')?.dataset.lane
+    setMenu({ kind: 'track', x: e.clientX, y: e.clientY, tick: at, laneId })
   }
   const fitAll = () => {
     const el = scroll.current
@@ -705,10 +815,15 @@ export function Timeline() {
     const order = new Map(items.map((item) => [item.lane.id, item]))
     return timelineRows(p.tracks).map((lane) => order.get(lane.id)!)
   }, [p.tracks])
-  const width = Math.max(
-    bounds.width,
-    gutter + (Math.max(duration(p.tracks), ...p.bookmarks.map((b) => b.at)) / SECOND) * zoom + 360,
-  )
+  const contentEnd = Math.max(duration(p.tracks), ...p.bookmarks.map((b) => b.at))
+  const minWidth = gutter + (contentEnd / SECOND) * zoom + 360
+  const menuLane = menu?.kind === 'track' ? rows.find(({ lane }) => lane.id === menu.laneId)?.lane : undefined
+  const addAtMenu = (kind: 'text' | 'shape') => {
+    if (menu?.kind !== 'track') return
+    const spot = menuLane?.kind === kind ? { trackId: menuLane.id } : undefined
+    add(kind, menu.tick, spot)
+    closeMenu()
+  }
   const menuClipAsset =
     menu?.kind === 'clip' && 'assetId' in menu.clip
       ? p.assets.find((a) => a.id === (menu.clip as Extract<Clip, { assetId: string }>).assetId)
@@ -744,8 +859,11 @@ export function Timeline() {
                       max={200}
                       style={{ width: 68 }}
                       value={Math.round(gain * 100)}
+                      onPointerDown={() => { mixerGestureRef.current = 'mix-gain:' + lane.id + ':' + uid() }}
+                      onPointerUp={() => { mixerGestureRef.current = undefined }}
+                      onDoubleClick={() => commit('重置音轨增益', [{ type: 'mix', id: lane.id, gain: 1, pan, solo }])}
                       onChange={(e) =>
-                        commit('调整音轨增益', [{ type: 'mix', id: lane.id, gain: +e.target.value / 100, pan, solo }])
+                        commit('调整音轨增益', [{ type: 'mix', id: lane.id, gain: +e.target.value / 100, pan, solo }], undefined, mixerGestureRef.current)
                       }
                     />
                     <span>{Math.round(gain * 100)}%</span>
@@ -759,8 +877,11 @@ export function Timeline() {
                       max={100}
                       style={{ width: 54 }}
                       value={Math.round(pan * 100)}
+                      onPointerDown={() => { mixerGestureRef.current = 'mix-pan:' + lane.id + ':' + uid() }}
+                      onPointerUp={() => { mixerGestureRef.current = undefined }}
+                      onDoubleClick={() => commit('重置音轨声相', [{ type: 'mix', id: lane.id, gain, pan: 0, solo }])}
                       onChange={(e) =>
-                        commit('调整音轨声相', [{ type: 'mix', id: lane.id, gain, pan: +e.target.value / 100, solo }])
+                        commit('调整音轨声相', [{ type: 'mix', id: lane.id, gain, pan: +e.target.value / 100, solo }], undefined, mixerGestureRef.current)
                       }
                     />
                   </label>
@@ -785,29 +906,10 @@ export function Timeline() {
             })}
         </div>
       )}
-      <div
-        className="track-scroll"
-        ref={scroll}
-        onWheel={(e) => {
-          if (e.ctrlKey || e.metaKey) {
-            e.preventDefault()
-            const el = scroll.current!
-            const factor = e.deltaY < 0 ? 1.2 : 1 / 1.2
-            const next = Math.max(4, Math.min(420, zoom * factor))
-            const pointerX = e.clientX - el.getBoundingClientRect().left - gutter
-            const timeAtCursor = (el.scrollLeft + pointerX) / zoom
-            set({ zoom: next })
-            requestAnimationFrame(() => {
-              el.scrollLeft = Math.max(0, timeAtCursor * next - pointerX)
-            })
-          } else if (e.shiftKey && Math.abs(e.deltaY) > 0) {
-            scroll.current!.scrollLeft += e.deltaY
-          }
-        }}
-      >
+      <div className="track-scroll" ref={scroll}>
         <div
           className={'track-inner' + (rows.length >= 4 ? ' compact' : '')}
-          style={{ width }}
+          style={{ minWidth }}
           onContextMenu={openTrackMenu}
           onDragOver={(e) => dropOnTimeline(e, false)}
           onDrop={(e) => dropOnTimeline(e, true)}
@@ -823,10 +925,7 @@ export function Timeline() {
           </div>
           <div
             className="track-space above"
-            onPointerDown={(e) => {
-              choose([])
-              scrub(e, scroll.current!)
-            }}
+            onPointerDown={(e) => selectArea(e, scroll.current!)}
           />
           <GhostLanes side="overlay" zoom={zoom} />
           {rows.map(({ lane, number }) => (
@@ -834,10 +933,7 @@ export function Timeline() {
               <TrackName lane={lane} number={number} />
               <div
                 className={'track ' + (lane.hidden ? 'hidden-track' : '')}
-                onPointerDown={(e) => {
-                  choose([])
-                  scrub(e, scroll.current!)
-                }}
+                onPointerDown={(e) => selectArea(e, scroll.current!)}
               >
                 {!lane.clips.length && lane === p.tracks.main && (
                   <span className="track-hint">拖入素材开始剪辑（右键可打开快捷菜单，Ctrl+滚轮缩放）</span>
@@ -858,67 +954,55 @@ export function Timeline() {
           <GhostLanes side="audio" zoom={zoom} />
           <div
             className="track-space below"
-            onPointerDown={(e) => {
-              choose([])
-              scrub(e, scroll.current!)
-            }}
+            onPointerDown={(e) => selectArea(e, scroll.current!)}
           />
+          <div className="timeline-marquee" hidden />
           <div className="drop-guide" hidden />
+          <div className="snap-line" hidden />
           <Playhead scroll={scroll} zoom={zoom} />
         </div>
       </div>
-      <div
-        ref={menuRef}
-        popover="auto"
-        className="context-menu"
-        role="menu"
-        aria-label="时间线快捷菜单"
-        onToggle={(e) => {
-          if ((e.nativeEvent as ToggleEvent).newState === 'closed') setMenu(null)
-        }}
-      >
+      <ContextMenu label="时间线快捷菜单" position={menu} onClose={closeMenu}>
         {menu?.kind === 'clip' && (
           <>
-            <button type="button" role="menuitem" onClick={() => { edit('split'); closeMenu() }}>
-              <Scissors size={14} /> 分割片段 <kbd>B</kbd>
-            </button>
-            <button type="button" role="menuitem" onClick={() => { edit('left'); closeMenu() }}>
-              <StepBack size={14} /> 裁掉左侧
-            </button>
-            <button type="button" role="menuitem" onClick={() => { edit('right'); closeMenu() }}>
-              <StepForward size={14} /> 裁掉右侧
-            </button>
-            <button type="button" role="menuitem" onClick={() => { edit('copy'); closeMenu() }}>
-              <Copy size={14} /> 复制片段 <kbd>Ctrl+D</kbd>
-            </button>
+            {!menu.lane.locked && (
+              <>
+                <button type="button" role="menuitem" onClick={() => { edit('split'); closeMenu() }}>
+                  <Scissors size={14} /> 分割片段 <kbd>B</kbd>
+                </button>
+                <button type="button" role="menuitem" onClick={() => { edit('left'); closeMenu() }}>
+                  <StepBack size={14} /> 裁掉左侧
+                </button>
+                <button type="button" role="menuitem" onClick={() => { edit('right'); closeMenu() }}>
+                  <StepForward size={14} /> 裁掉右侧
+                </button>
+                <button type="button" role="menuitem" onClick={() => { edit('copy'); closeMenu() }}>
+                  <Copy size={14} /> 复制片段 <kbd>Ctrl+D</kbd>
+                </button>
+              </>
+            )}
             <button type="button" role="menuitem" onClick={() => { copyClipAttributes(menu.clip); closeMenu() }}>
               <ClipboardCopy size={14} /> 复制样式属性
             </button>
-            {state().copiedStyle && (
-              <button type="button" role="menuitem" onClick={() => { pasteClipAttributes(menu.clip); closeMenu() }}>
-                <ClipboardPaste size={14} /> 粘贴样式属性
-              </button>
+            {state().copiedStyle && !menu.lane.locked && (
+              <>
+                <button type="button" role="menuitem" onClick={() => { pasteClipAttributes(menu.clip); closeMenu() }}>
+                  <ClipboardPaste size={14} /> 粘贴全部属性
+                </button>
+                <button type="button" role="menuitem" onClick={() => { openPasteDialog([menu.clip]); closeMenu() }}>
+                  <ClipboardPaste size={14} /> 选择性粘贴属性…
+                </button>
+              </>
             )}
             {menu.clip.kind === 'video' && !menu.lane.locked && (
               <>
                 <button
                   type="button"
                   role="menuitem"
-                  onClick={async () => {
+                  onClick={() => {
                     const targetClip = menu.clip
                     closeMenu()
-                    if (targetClip.kind !== 'video') return
-                    try {
-                      const frozen = await window.lumia.freezeFrame(
-                        targetClip.assetId,
-                        sourceTick(targetClip, state().tick),
-                        p.settings.proxy,
-                      )
-                      const ops = [{ type: 'addAsset' as const, asset: frozen }, ...insert(state().project, frozen, state().tick)]
-                      if (commit('定格画面', ops)) notify('已提取定格画面', 'ok')
-                    } catch (err) {
-                      notify(err)
-                    }
+                    if (targetClip.kind === 'video') void freezeFrame(targetClip)
                   }}
                 >
                   <Camera size={14} /> 定格当前帧
@@ -926,17 +1010,10 @@ export function Timeline() {
                 <button
                   type="button"
                   role="menuitem"
-                  onClick={async () => {
+                  onClick={() => {
                     const targetClip = menu.clip
                     closeMenu()
-                    if (targetClip.kind !== 'video') return
-                    try {
-                      const cuts = await window.lumia.detectScenes(targetClip.assetId, 0.32)
-                      const ops = splitClipAtSourceTicks(state().project, targetClip, cuts)
-                      if (commit('智能镜头分割', ops)) notify(`已自动拆分为 ${cuts.length + 1} 个镜头`, 'ok')
-                    } catch (err) {
-                      notify(err)
-                    }
+                    if (targetClip.kind === 'video') void splitScenes(targetClip)
                   }}
                 >
                   <Scissors size={14} /> 智能镜头分割
@@ -966,12 +1043,12 @@ export function Timeline() {
                 ))}
               </div>
             )}
-            {menu.clip.kind !== 'audio' && !menu.lane.locked && (
+            {menu.clip.kind !== 'audio' && menu.clip.kind !== 'effect' && !menu.lane.locked && (
               <button
                 type="button"
                 role="menuitem"
                 onClick={() => {
-                  if (menu.clip.kind === 'audio') return
+                  if (menu.clip.kind === 'audio' || menu.clip.kind === 'effect') return
                   const hasTr = Boolean(menu.clip.transitionIn)
                   update({
                     ...menu.clip,
@@ -1014,11 +1091,18 @@ export function Timeline() {
                   const targetClip = menu.clip
                   const targetAsset = menuClipAsset
                   closeMenu()
-                  const res = await studio({ action: 'useSound', assetId: targetAsset.id })
-                  if (res?.media) {
-                    update({ ...targetClip, transform: { ...targetClip.transform, volume: 0 } })
-                    addMedia(res.media)
-                    notify('已分离音频')
+                  if (targetClip.kind !== 'video') return
+                  try {
+                    const res = await studio({ action: 'useSound', assetId: targetAsset.id })
+                    if (res?.media) {
+                      const ops = detachSound(state().project, targetClip, res.media)
+                      const inserted = ops.find((op) => op.type === 'insert')
+                      if (commit('分离音频', ops, inserted?.type === 'insert' ? [inserted.clip.id] : undefined)) {
+                        notify('已分离音频（继承裁剪入点、速度与位置）', 'ok')
+                      }
+                    }
+                  } catch (err) {
+                    notify(err)
                   }
                 }}
               >
@@ -1055,41 +1139,68 @@ export function Timeline() {
                 <Magnet size={14} /> 解除片段联动
               </button>
             )}
-            <hr />
-            <button
-              type="button"
-              role="menuitem"
-              onClick={() => {
-                const ops = rippleRemove(state().project, state().selected.length ? state().selected : [menu.clip.id])
-                if (ops.length) commit('波纹删除', ops, [])
-                closeMenu()
-              }}
-            >
-              <SquareSplitHorizontal size={14} /> 波纹删除（自动补空）
-            </button>
-            <button type="button" role="menuitem" className="danger" onClick={() => { edit('delete'); closeMenu() }}>
-              <Trash2 size={14} /> 删除片段 <kbd>Del</kbd>
-            </button>
+            {!menu.lane.locked && (
+              <>
+                <hr />
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    const ops = rippleRemove(state().project, state().selected.length ? state().selected : [menu.clip.id])
+                    if (ops.length) commit('波纹删除', ops, [])
+                    closeMenu()
+                  }}
+                >
+                  <SquareSplitHorizontal size={14} /> 波纹删除（自动补空）
+                </button>
+                <button type="button" role="menuitem" className="danger" onClick={() => { edit('delete'); closeMenu() }}>
+                  <Trash2 size={14} /> 删除片段 <kbd>Del</kbd>
+                </button>
+              </>
+            )}
           </>
         )}
         {menu?.kind === 'track' && (
           <>
-            <button type="button" role="menuitem" onClick={() => { add('text', menu.tick); closeMenu() }}>
+            <button type="button" role="menuitem" onClick={() => addAtMenu('text')}>
               <Type size={14} /> 在此处添加文字
             </button>
-            <button type="button" role="menuitem" onClick={() => { add('shape', menu.tick); closeMenu() }}>
+            <button type="button" role="menuitem" onClick={() => addAtMenu('shape')}>
               <Shapes size={14} /> 在此处添加图形
             </button>
             <button type="button" role="menuitem" onClick={() => { bookmark(); closeMenu() }}>
               <BookmarkPlus size={14} /> 在此处添加书签 <kbd>M</kbd>
             </button>
             <hr />
+            {trackKinds.map((kind) => {
+              const Icon = trackIcons[kind]
+              const title = '新建' + (kind === 'video' ? '画面' : titles[kind]) + '轨'
+              return (
+                <button key={kind} type="button" role="menuitem" onClick={() => {
+                  const track = { ...makeTrack(kind), keepEmpty: true }
+                  const index = kind === 'audio' ? p.tracks.audio.length : p.tracks.overlay.length
+                  commit(title, [{ type: 'addTrack', track, index }])
+                  closeMenu()
+                }}>
+                  <Icon size={14} /> {title}
+                </button>
+              )
+            })}
+            {menuLane && menuLane !== p.tracks.main && !menuLane.clips.length && (
+              <button type="button" role="menuitem" className="danger" disabled={menuLane.locked} onClick={() => {
+                commit('删除空轨道', [{ type: 'removeEmptyTrack', id: menuLane.id }])
+                closeMenu()
+              }}>
+                <Trash2 size={14} /> 删除空轨道
+              </button>
+            )}
+            <hr />
             <button type="button" role="menuitem" onClick={() => { fitAll(); closeMenu() }}>
               <Maximize2 size={14} /> 适配全片视野
             </button>
           </>
         )}
-      </div>
+      </ContextMenu>
     </section>
   )
 }

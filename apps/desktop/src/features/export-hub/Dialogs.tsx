@@ -1,22 +1,36 @@
-import { useEffect, useState, type ReactNode } from 'react'
+import { useEffect, useMemo, useState, type ReactNode } from 'react'
 import {
   AlertTriangle,
   Check,
   CircleX,
   FileUp,
+  FolderOpen,
   FolderPlus,
+  HardDrive,
+  History,
+  Link2,
   LoaderCircle,
+  Pause,
+  Play,
+  Plus,
   RotateCcw,
   ShieldCheck,
+  Square,
   Trash2,
   X,
 } from 'lucide-react'
-import { uid } from '@lumia/editor-core'
+import { sceneAssetIds, scenesOf, uid } from '@lumia/editor-core'
+import { version } from '../../../package.json'
 import {
+  allClips,
   canvasPresets,
   duration,
+  exportOptions,
+  frame,
+  lanes,
   outputDimensions,
   rates,
+  schemaVersion,
   SECOND,
   timecode,
   type Bookmark,
@@ -24,25 +38,61 @@ import {
   type ExportOptions,
   type FrameRate,
   type ProjectSummary,
+  type SnapshotInfo,
+  type StorageCategory,
+  type StorageStats,
 } from '@lumia/core-schema'
+import { estimateExport } from '../../../shared/exportEstimate'
 import { Button, Modal, Tool } from '../../components/ui'
 import {
+  acceptRecovery,
+  allPasteCategories,
   commit,
+  dismissRecovery,
   hydrateLoadedProject,
   isBusy,
   notify,
+  pasteClipAttributes,
+  relinkMissingFolder,
+  restoreDefaultShortcuts,
   saveNow,
   set,
   state,
+  updateShortcuts,
   useEditor,
+  type PasteCategory,
 } from '../editor/state'
+import {
+  eventToCombo,
+  findShortcutConflict,
+  shortcutCatalog,
+  type ShortcutAction,
+} from '../editor/shortcuts'
+import {
+  cancelActiveQueueItem,
+  clearFinishedQueue,
+  enqueueScenes,
+  pauseQueue,
+  removeQueueItem,
+  retryFailedQueue,
+  startExportQueue,
+} from '../editor/exportQueue'
+import { flushQueue, setQueue, useExportQueue } from '../editor/exportQueueState'
 import { ImportDialog } from '../style-skills/Assets'
 import { Colors } from '../editor/Inspector'
 import { Cover } from './Cover'
 import { ExchangeDialog } from './Exchange'
 import { ScriptToVideoModal } from '../editor/CreatorTools'
 import { StyleCompareModal } from '../editor/StyleCompareModal'
+import { ProductionStudioModal } from '../editor/ProductionStudio'
 import { fontFamily, renderLayers } from '../editor/graphics'
+
+function formatBytes(bytes: number) {
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`
+}
 
 function Field({ label, children }: { label: string; children: ReactNode }) {
   return (
@@ -144,11 +194,15 @@ function Settings() {
         <span>{fontFamily} 4.0（免费商用）</span>
       </Field>
       <footer>
+        <Button onClick={() => set({ modal: 'storage' })}>
+          <HardDrive size={14} />
+          缓存与备份
+        </Button>
         <Button onClick={() => set({ modal: 'licenses' })}>
           <ShieldCheck size={14} />
-          版权与许可声明
+          版权声明
         </Button>
-        <Button onClick={() => set({ modal: 'errors' })}>查看错误日志</Button>
+        <Button onClick={() => set({ modal: 'errors' })}>错误日志</Button>
         <Button
           className="primary"
           onClick={() => {
@@ -165,7 +219,7 @@ function Settings() {
             if (
               commit('修改项目设置', [
                 { type: 'format', fps, canvas },
-                { type: 'settings', settings: { ...p.settings, proxy, ...(background ? { background } : {}) } },
+                { type: 'settings', settings: { ...p.settings, proxy, background } },
               ])
             )
               set({ modal: null })
@@ -181,11 +235,13 @@ let previous: ExportOptions | undefined
 let lastCanvasKey: string | undefined
 function Export() {
   const p = useEditor((s) => s.project)
+  const queue = useExportQueue()
   const shortSide = Math.min(p.canvas.width, p.canvas.height)
   const defaultRes: Size = shortSide >= 2160 ? 2160 : shortSide >= 1080 ? 1080 : 720
-  const canvasKey = p.canvas.width + 'x' + p.canvas.height
+  const canvasKey = [p.id, p.canvas.width, p.canvas.height, p.fps.num, p.fps.den].join('-')
+  const [tab, setTab] = useState<'single' | 'queue'>(() => (queue.items.length > 0 ? 'queue' : 'single'))
   const [options, change] = useState<ExportOptions>(
-    lastCanvasKey === canvasKey && previous
+    queue.items.length ? queue.options : lastCanvasKey === canvasKey && previous
       ? previous
       : {
           fps: p.fps,
@@ -196,12 +252,43 @@ function Export() {
         },
   )
   const [pending, busy] = useState(false)
+  const [diskInfo, setDiskInfo] = useState<{ freeBytes: number; path: string }>()
+  const [selectedSceneId, setSelectedSceneId] = useState<string>(p.sceneId)
   const end = duration(p.tracks)
-  const usedIds = new Set(
-    [p.tracks.main, ...p.tracks.overlay, ...p.tracks.audio]
-      .flatMap((l) => l.clips)
-      .flatMap((c) => ('assetId' in c ? [c.assetId] : [])),
-  )
+  const allScenes = useMemo(() => scenesOf(p), [p])
+  const folder = tab === 'queue' ? queue.folder : ''
+  const validOptions = exportOptions.safeParse(options).success
+  const summary = useMemo(() => {
+    const byId = new Map(allScenes.map((scene) => [scene.id, scene.tracks]))
+    const tracks = tab === 'single' ? [p.tracks] : queue.items.flatMap((item) => {
+      if (item.status !== 'queued' && item.status !== 'running') return []
+      const scene = byId.get(item.sceneId)
+      return scene ? [scene] : []
+    })
+    const usedIds = new Set(tracks.flatMap((scene) => [...sceneAssetIds(scene)]))
+    const clips = tracks.flatMap((scene) => lanes(scene).filter((t) => !t.hidden).flatMap((t) => t.clips))
+    const step = frame(options.fps)
+    const length = tracks.reduce((sum, scene) => sum + Math.ceil(duration(scene) / step) * step, 0)
+    return {
+      ...estimateExport(p.canvas, tracks, options),
+      count: tracks.length, length, usedIds,
+      pictures: clips.filter((clip) => clip.kind === 'video' || clip.kind === 'image').length,
+      texts: clips.filter((clip) => clip.kind === 'text').length,
+    }
+  }, [allScenes, options, p, queue.items, tab])
+
+  useEffect(() => {
+    let current = true
+    setDiskInfo(undefined)
+    void window.lumia
+      .diskSpace(folder || undefined)
+      .then((info) => { if (current) setDiskInfo(info) })
+      .catch(() => {})
+    return () => { current = false }
+  }, [folder, summary.count])
+
+  const lowDisk = validOptions && diskInfo && diskInfo.freeBytes < summary.requiredBytes
+  const { usedIds } = summary
   const privateAssets = p.assets.filter((a) => usedIds.has(a.id) && a.origin?.redistribution === 'private')
   const reviewAssets = p.assets.filter((a) => usedIds.has(a.id) && a.origin?.redistribution === 'review')
   const submit = async () => {
@@ -219,8 +306,20 @@ function Export() {
       busy(false)
     }
   }
+  const hasFailed = queue.items.some((it) => it.status === 'failed' || it.status === 'cancelled')
+  const hasQueued = queue.items.some((it) => it.status === 'queued')
+  const hasActiveItem = queue.items.some((it) => it.status === 'running')
+  const lastDone = queue.items.findLast((it) => it.status === 'succeeded')
   return (
-    <Modal title="导出视频">
+    <Modal title="导出视频与队列" className={tab === 'queue' ? 'export-modal modal-wide' : 'export-modal'}>
+      <div className="ai-tabs" role="tablist" aria-label="导出模式">
+        <button type="button" role="tab" aria-selected={tab === 'single'} className="ai-tab" onClick={() => setTab('single')}>
+          单场景导出
+        </button>
+        <button type="button" role="tab" aria-selected={tab === 'queue'} className="ai-tab" onClick={() => setTab('queue')}>
+          导出队列 ({queue.items.length})
+        </button>
+      </div>
       {privateAssets.length > 0 && (
         <div className="problem" role="alert">
           <AlertTriangle size={15} />
@@ -234,62 +333,295 @@ function Export() {
           包含 {reviewAssets.length} 个在线/AI生成素材，商用请遵守对应供应商条款（详见「版权与许可声明」）。
         </p>
       )}
-      <Field label="格式">
-        <select
-          aria-label="编码格式"
-          value={options.codec ?? 'h264'}
-          onChange={(e) => change({ ...options, codec: e.target.value as ExportOptions['codec'] })}
-        >
-          <option value="h264">MP4 / H.264</option>
-          <option value="hevc">MP4 / HEVC</option>
-        </select>
-      </Field>
-      <Field label="分辨率">
-        <Resolution
-          canvas={p.canvas}
-          value={options.resolution}
-          change={(resolution) =>
-            change({ ...options, resolution, bitrate: resolution === 2160 ? 50 : resolution === 1080 ? 16 : 8 })
-          }
-        />
-      </Field>
-      <Field label="帧率">
-        <Rate value={options.fps} change={(fps) => change({ ...options, fps })} />
-      </Field>
-      <Field label="码率 (Mbps)">
-        <input
-          type="number"
-          min={1}
-          max={100}
-          value={options.bitrate}
-          onChange={(e) => change({ ...options, bitrate: +e.target.value })}
-        />
-      </Field>
-      <Field label="AAC 音频">
-        <input
-          type="checkbox"
-          checked={options.audio}
-          onChange={(e) => change({ ...options, audio: e.target.checked })}
-        />
-      </Field>
-      <Field label="硬件加速">
-        <input
-          type="checkbox"
-          checked={options.hardware}
-          onChange={(e) => change({ ...options, hardware: e.target.checked })}
-        />
-      </Field>
-      <footer>
-        <span className="time">{timecode(end, p.fps)}</span>
-        <Button
-          className="primary"
-          disabled={!end || pending || options.bitrate < 1 || options.bitrate > 100}
-          onClick={submit}
-        >
-          <FileUp size={15} />
-          开始导出
-        </Button>
-      </footer>
+      <div className="export-summary" role="status" aria-label="导出摘要">
+        <div>
+          <strong className="truncate" title={tab === 'single' ? p.sceneName : undefined}>
+            {tab === 'single' ? p.sceneName : `待导出 ${summary.count} 个场景`}
+          </strong>
+          <span>{summary.pictures} 个画面 · {summary.texts} 条文字</span>
+          <span className="time">{timecode(summary.length, options.fps)}</span>
+        </div>
+        {validOptions ? (
+          <div>
+            <span>预计成片 {formatBytes(summary.outputBytes)}</span>
+            <span>预估输出与临时空间 {formatBytes(summary.requiredBytes)}</span>
+          </div>
+        ) : <span role="alert">码率须为 1 至 100 之间的整数</span>}
+        <div className="disk-estimate">
+          <span className="truncate" title={diskInfo?.path}>
+            {folder ? '输出目录' : '默认目录'} {diskInfo?.path}
+          </span>
+          {diskInfo && (
+            <span className={lowDisk ? 'text-[var(--red-11)] font-medium' : ''}>
+              可用空间 {formatBytes(diskInfo.freeBytes)}
+            </span>
+          )}
+        </div>
+      </div>
+      {lowDisk && (
+        <div className="problem" role="alert">
+          <AlertTriangle size={15} />
+          <span>目标磁盘可用空间可能不足，请清理缓存或更换输出盘符。</span>
+        </div>
+      )}
+      <fieldset disabled={queue.running || pending} className="export-settings">
+        <Field label="格式">
+          <select
+            aria-label="编码格式"
+            value={options.codec ?? 'h264'}
+            onChange={(e) => {
+              const codec = e.target.value as ExportOptions['codec']
+              const next: ExportOptions = { ...options, codec, bitDepth: codec === 'h264' ? 8 : options.bitDepth }
+              change(next)
+              setQueue({ options: next })
+            }}
+          >
+            <option value="h264">MP4 / H.264</option>
+            <option value="hevc">MP4 / HEVC</option>
+            <option value="av1">MP4 / AV1</option>
+          </select>
+        </Field>
+        {(options.codec === 'av1' || options.codec === 'hevc') && (
+          <Field label="编码位深">
+            <select
+              aria-label="编码位深"
+              value={options.bitDepth ?? 8}
+              onChange={(e) => {
+                const next: ExportOptions = { ...options, bitDepth: e.target.value === '10' ? 10 : 8 }
+                change(next)
+                setQueue({ options: next })
+              }}
+            >
+              <option value="8">8 位</option>
+              <option value="10">10 位 · SDR</option>
+            </select>
+          </Field>
+        )}
+        <Field label="分辨率">
+          <Resolution
+            canvas={p.canvas}
+            value={options.resolution}
+            change={(resolution) => {
+              const next = { ...options, resolution, bitrate: resolution === 2160 ? 50 : resolution === 1080 ? 16 : 8 }
+              change(next)
+              setQueue({ options: next })
+            }}
+          />
+        </Field>
+        <Field label="帧率">
+          <Rate
+            value={options.fps}
+            change={(fps) => {
+              const next = { ...options, fps }
+              change(next)
+              setQueue({ options: next })
+            }}
+          />
+        </Field>
+        <Field label="码率 (Mbps)">
+          <input
+            type="number"
+            min={1}
+            max={100}
+            value={options.bitrate}
+            onChange={(e) => {
+              const next = { ...options, bitrate: +e.target.value }
+              change(next)
+              setQueue({ options: next })
+            }}
+          />
+        </Field>
+        <Field label="AAC 音频">
+          <input
+            type="checkbox"
+            checked={options.audio}
+            onChange={(e) => {
+              const next = { ...options, audio: e.target.checked }
+              change(next)
+              setQueue({ options: next })
+            }}
+          />
+        </Field>
+        <Field label="硬件加速">
+          <input
+            type="checkbox"
+            checked={options.hardware}
+            onChange={(e) => {
+              const next = { ...options, hardware: e.target.checked }
+              change(next)
+              setQueue({ options: next })
+            }}
+          />
+        </Field>
+      </fieldset>
+      {tab === 'single' ? (
+        <footer>
+          <div className="flex gap-2">
+            <Button
+              className="secondary"
+              disabled={!end || queue.running || pending || !validOptions}
+              onClick={() => {
+                enqueueScenes([p.sceneId], options)
+                setTab('queue')
+              }}
+            >
+              加入队列
+            </Button>
+            <Button
+              className="primary"
+              disabled={queue.running || !end || pending || !validOptions}
+              onClick={submit}
+            >
+              <FileUp size={15} />
+              开始导出
+            </Button>
+          </div>
+        </footer>
+      ) : (
+        <div className="flex flex-col gap-2 pt-2 border-t border-[var(--slate-5)]">
+          <div className="flex flex-wrap items-center gap-2">
+            <select
+              aria-label="选择要加入队列的场景"
+              className="grow"
+              value={selectedSceneId}
+              onChange={(e) => setSelectedSceneId(e.target.value)}
+            >
+              {allScenes.map((s) => (
+                <option key={s.id} value={s.id}>
+                  {s.name} ({timecode(duration(s.tracks), p.fps)})
+                </option>
+              ))}
+            </select>
+            <Button
+              className="secondary small"
+              disabled={queue.running || !validOptions || !allScenes.some((scene) => scene.id === selectedSceneId && duration(scene.tracks))}
+              onClick={() => enqueueScenes([selectedSceneId], options)}
+            >
+              <Plus size={13} />
+              加入场景
+            </Button>
+            <Button
+              className="secondary small"
+              disabled={queue.running || !validOptions}
+              onClick={() => {
+                const count = enqueueScenes(
+                  allScenes.filter((s) => duration(s.tracks) > 0).map((s) => s.id),
+                  options,
+                )
+                notify(`已加入 ${count} 个非空场景到导出队列`, 'ok')
+              }}
+            >
+              全部场景入队
+            </Button>
+          </div>
+
+          <div className="flex items-center gap-2 text-xs">
+            <span className="text-[var(--muted)] shrink-0">输出目录：</span>
+            <span className="truncate grow text-[var(--ink)]" title={queue.folder || '尚未选择'}>
+              {queue.folder || '尚未选择（开始队列时弹出选择）'}
+            </span>
+            <Button
+              className="secondary small"
+              disabled={queue.running}
+              onClick={async () => {
+                const folder = await window.lumia.exportFolder()
+                if (folder) setQueue({ folder })
+              }}
+            >
+              <FolderOpen size={13} />
+              选择目录
+            </Button>
+          </div>
+
+          <div className="queue-list" role="list" aria-label="导出队列列表">
+            {queue.items.length === 0 ? (
+              <p className="text-xs text-[var(--muted)] py-3 text-center">导出队列为空，请先加入一个或多个场景。</p>
+            ) : (
+              queue.items.map((item) => (
+                <div key={item.id} className="queue-item" role="listitem">
+                  <div className="min-w-0 grow">
+                    <div className="flex items-center justify-between gap-2">
+                      <strong className="truncate" title={item.output ?? item.sceneName}>
+                        {item.output?.split(/[\\/]/).pop() ?? item.sceneName}
+                      </strong>
+                      <span className={'queue-status ' + item.status}>
+                        {item.status === 'queued'
+                          ? '排队中'
+                          : item.status === 'running'
+                            ? `${item.stage ?? '导出中'} ${Math.round(item.progress * 100)}%`
+                            : item.status === 'succeeded'
+                              ? '已完成'
+                              : item.status === 'cancelled'
+                                ? '已取消'
+                                : '失败'}
+                      </span>
+                    </div>
+                    {item.status === 'running' && <progress max={1} value={item.progress} className="w-full" />}
+                    {item.error && <p className="text-[11px] text-[var(--red-11)] truncate" title={item.error}>{item.error}</p>}
+                  </div>
+                  <Tool
+                    icon={Trash2}
+                    label={`移除队列项 ${item.sceneName}`}
+                    size={13}
+                    disabled={item.status === 'running'}
+                    onClick={() => removeQueueItem(item.id)}
+                  />
+                </div>
+              ))
+            )}
+          </div>
+
+          <footer>
+            <div className="flex flex-wrap gap-1.5">
+              {lastDone && (
+                <Button className="secondary small" onClick={() => void window.lumia.revealExport(lastDone.id).catch(notify)}>
+                  <FolderOpen size={13} />
+                  打开目录
+                </Button>
+              )}
+              {hasFailed && (
+                <Button className="secondary small" disabled={queue.running || !validOptions} onClick={retryFailedQueue}>
+                  <RotateCcw size={13} />
+                  重试失败项
+                </Button>
+              )}
+              {lastDone && (
+                <Button className="small" onClick={clearFinishedQueue}>
+                  清除已完成
+                </Button>
+              )}
+            </div>
+            <div className="flex gap-2">
+              {queue.running ? (
+                <>
+                  {!queue.paused && (
+                    <Button className="secondary" disabled={!hasActiveItem} onClick={pauseQueue}>
+                      <Pause size={14} />
+                      暂停队列
+                    </Button>
+                  )}
+                  <Button className="secondary" disabled={!hasActiveItem} onClick={() => void cancelActiveQueueItem()}>
+                    <Square size={14} />
+                    取消当前
+                  </Button>
+                </>
+              ) : (
+                <Button
+                  className="primary"
+                  disabled={!hasQueued || !validOptions}
+                  onClick={() => {
+                    setQueue({ options })
+                    void startExportQueue()
+                  }}
+                >
+                  <Play size={14} />
+                  {queue.paused ? '继续队列' : '开始队列导出'}
+                </Button>
+              )}
+            </div>
+          </footer>
+        </div>
+      )}
     </Modal>
   )
 }
@@ -304,7 +636,8 @@ function ProjectsModal() {
   const createNew = async () => {
     setBusy(true)
     try {
-      await saveNow()
+      if (!(await saveNow())) return
+      await flushQueue()
       const chosen = canvasPresets.find((c) => c.key === presetKey) ?? canvasPresets[0]
       const res = await window.lumia.createProject(name.trim() || '未命名项目', {
         width: chosen.width,
@@ -321,10 +654,11 @@ function ProjectsModal() {
   const openProject = async (id: string) => {
     setBusy(true)
     try {
-      await saveNow()
+      if (!(await saveNow())) return
+      await flushQueue()
       const res = await window.lumia.switchProject(id)
       hydrateLoadedProject(res)
-      notify('已切换工程', 'ok')
+      if (!res.warning) notify('已切换工程', 'ok')
     } catch (error) {
       notify(error)
     } finally {
@@ -342,9 +676,9 @@ function ProjectsModal() {
     }
   }
   return (
-    <Modal title="项目草稿箱">
-      <div className="flex flex-col gap-2">
-        <div className="flex gap-2">
+    <Modal title="项目草稿箱" className="modal-wide">
+      <div className="flex flex-col gap-2 min-h-0">
+        <div className="flex gap-2 shrink-0">
           <input
             aria-label="新工程名"
             placeholder="新建项目名称"
@@ -398,6 +732,7 @@ function LicensesModal() {
   return (
     <Modal title="字体版权与第三方开源许可声明">
       <div className="config-list">
+        <p>LumiaCut {version} · 工程格式 v{schemaVersion}</p>
         <p>
           <strong>显著声明：</strong>本软件界面与默认视频文字使用 <strong>OPPO Sans 4.0</strong> 免费商用字体，并仅提供开源/免费商用字体白名单与 CC0 合成音效。
         </p>
@@ -463,53 +798,312 @@ function Mark() {
     </Modal>
   )
 }
-function ShortcutsModal() {
-  const groups = [
-    {
-      title: '播放与预览',
-      items: [
-        ['Space', '播放 / 暂停'],
-        ['← / →', '上一帧 / 下一帧'],
-        ['双击画布文字', '直接在预览画面上编辑文字内容'],
-        ['滚轮 + 拖拽', '放大预览后平移查看画面细节'],
-      ],
-    },
-    {
-      title: '时间线编辑',
-      items: [
-        ['B', '在播放头位置分割选中片段'],
-        ['Delete / Backspace', '删除选中片段'],
-        ['Ctrl + D', '复制选中片段'],
-        ['Ctrl + Z / Ctrl + Y', '撤销 / 重做'],
-        ['Ctrl + S', '立即保存工程与风格草稿'],
-        ['M', '在播放头处添加时间线书签'],
-        ['Ctrl + 滚轮', '缩放时间线视野'],
-        ['右键片段 / 轨道', '打开快捷操作菜单（变速/转场/分离音频/删除）'],
-      ],
-    },
-    {
-      title: 'AI 与语音',
-      items: [
-        ['F8 / F9 / F10', '按住说话输入剪辑指令（可在 AI 设置中修改）'],
-        ['Shift + 框选画面', '圈选画面区域发给 AI 副驾驶'],
-      ],
-    },
+function PasteModal() {
+  const project = useEditor((s) => s.project)
+  const targetIds = useEditor((s) => s.pasteTargets) ?? []
+  const copied = useEditor((s) => s.copiedStyle)
+  const [selected, setSelected] = useState<PasteCategory[]>(allPasteCategories)
+
+  const toggle = (cat: PasteCategory) => {
+    setSelected((prev) => (prev.includes(cat) ? prev.filter((c) => c !== cat) : [...prev, cat]))
+  }
+
+  const options: { id: PasteCategory; label: string; desc: string }[] = [
+    { id: 'transform', label: '变换（位置 / 缩放 / 旋转 / 不透明度）', desc: '复制画面布局与透明度' },
+    { id: 'color', label: '调色与滤镜（亮度 / 对比度 / HSL / LUT）', desc: '仅套用色彩参数' },
+    { id: 'visual', label: '画面特效与裁剪蒙版（裁剪 / 蒙版 / 抠像 / 混合 / 翻转）', desc: '复制视觉遮罩与混合模式' },
+    { id: 'transitions', label: '转场（入场 / 退场转场）', desc: '复制转场类型与时长' },
+    { id: 'audio', label: '音频属性（音量 / 降噪 / EQ / 淡入淡出 / 音量关键帧）', desc: '仅应用音频相关参数' },
+    { id: 'keyframes', label: '变换与特效关键帧', desc: '按目标片段长度映射变换或特效强度与速度曲线' },
+    { id: 'text', label: '文字样式（字体 / 描边 / 气泡 / 关键词）', desc: '仅作用于文字片段' },
   ]
+
+  const applySelected = () => {
+    const targets = allClips(project.tracks).filter((c) => targetIds.includes(c.id))
+    pasteClipAttributes(targets, selected)
+    set({ modal: null })
+  }
+
   return (
-    <Modal title="快捷键与交互一览" className="modal-wide">
-      <div className="shortcuts-grid">
-        {groups.map((g) => (
-          <div key={g.title} className="shortcut-group">
-            <h3>{g.title}</h3>
-            {g.items.map(([key, desc]) => (
-              <div key={key} className="shortcut-row">
-                <kbd>{key}</kbd>
-                <span>{desc}</span>
-              </div>
+    <Modal title="选择性粘贴属性">
+      {!copied ? (
+        <p className="text-xs text-[var(--muted)]">尚未复制片段属性。</p>
+      ) : (
+        <>
+          <div className="flex flex-wrap gap-1">
+            <Button className="small" onClick={() => setSelected(allPasteCategories)}>全选</Button>
+            <Button className="small" onClick={() => setSelected(['color'])}>仅调色</Button>
+            <Button className="small" onClick={() => setSelected(['transform'])}>仅变换</Button>
+            <Button className="small" onClick={() => setSelected(['keyframes'])}>仅关键帧</Button>
+            <Button className="small" onClick={() => setSelected(['audio'])}>仅音频</Button>
+          </div>
+          <div className="flex flex-col gap-2">
+            {options.map((opt) => (
+              <label key={opt.id} className="flex items-start gap-2 text-xs cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={selected.includes(opt.id)}
+                  onChange={() => toggle(opt.id)}
+                />
+                <span className="flex flex-col">
+                  <strong className="text-[var(--ink)]">{opt.label}</strong>
+                  <span className="text-[var(--muted)]">{opt.desc}</span>
+                </span>
+              </label>
             ))}
           </div>
-        ))}
+          <footer>
+            <span className="text-xs text-[var(--muted)]">目标：{targetIds.length} 个片段</span>
+            <Button className="primary" disabled={!selected.length} onClick={applySelected}>
+              <Check size={14} />
+              应用所选属性
+            </Button>
+          </footer>
+        </>
+      )}
+    </Modal>
+  )
+}
+
+function StorageModal() {
+  const [stats, setStats] = useState<StorageStats>()
+  const [snaps, setSnaps] = useState<SnapshotInfo[]>([])
+  const [busy, setBusy] = useState(false)
+
+  const refreshData = async () => {
+    setBusy(true)
+    try {
+      const [info, list] = await Promise.all([window.lumia.cacheInfo(false), window.lumia.snapshots()])
+      setStats(info)
+      setSnaps(list)
+    } catch (error) {
+      notify(error)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  useEffect(() => {
+    void refreshData()
+  }, [])
+
+  const clean = async (target: boolean | StorageCategory[]) => {
+    setBusy(true)
+    try {
+      const info = await window.lumia.cacheInfo(target)
+      setStats(info)
+      set({ mediaVersion: state().mediaVersion + 1 })
+      notify('缓存清理完成', 'ok')
+    } catch (error) {
+      notify(error)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const restore = async (name: string) => {
+    setBusy(true)
+    try {
+      const res = await window.lumia.restoreSnapshot(name)
+      hydrateLoadedProject(res)
+      notify('已恢复到所选历史版本', 'ok')
+    } catch (error) {
+      notify(error)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const rows: { key: StorageCategory; label: string; desc: string }[] = [
+    { key: 'proxies', label: '代理文件缓存', desc: '保留原片缺失的代理，重新打开工程时重建其余代理' },
+    { key: 'thumbnails', label: '缩略图缓存', desc: '保留原片缺失的缩略图，重新打开工程时重建其余缩略图' },
+    { key: 'renders', label: '渲染与下载临时文件', desc: '清理工程内的导出临时文件和未完成的下载' },
+    { key: 'models', label: '本地 AI 模型缓存', desc: '已下载的本地 AI 模型权重（清理后需重新下载）' },
+  ]
+
+  return (
+    <Modal title="存储、缓存管理与工程备份" className="modal-wide">
+      <div className="config-list">
+        <div className="flex items-center justify-between gap-2">
+          <h3>分类缓存统计</h3>
+          <Button className="secondary small" disabled={busy} onClick={() => void clean(true)}>
+            <Trash2 size={13} />
+            清理全部安全缓存
+          </Button>
+        </div>
+        {rows.map((row) => {
+          const item = stats?.[row.key]
+          return (
+            <div key={row.key} className="storage-row">
+              <div className="min-w-0 grow">
+                <strong>{row.label}</strong>
+                <p>{row.desc}</p>
+              </div>
+              <span className="time shrink-0">
+                {item ? `${item.count} 项 · ${formatBytes(item.bytes)}` : '统计中…'}
+              </span>
+              <Button
+                className="small"
+                disabled={busy || !item?.removable}
+                onClick={() => void clean([row.key])}
+              >
+                清理
+              </Button>
+            </div>
+          )
+        })}
+
+        <div className="flex items-center justify-between gap-2 pt-2 border-t border-[var(--slate-5)]">
+          <div>
+            <h3>缺失素材批量重新链接</h3>
+            <p>原片整体移动到新文件夹时，一键按文件校验和批量重新链接。</p>
+          </div>
+          <Button className="secondary small" disabled={busy} onClick={() => void relinkMissingFolder()}>
+            <Link2 size={13} />
+            按文件夹批量重链
+          </Button>
+        </div>
+
+        <div className="pt-2 border-t border-[var(--slate-5)]">
+          <h3>工程历史备份快照（最近 {snaps.length} 个版本）</h3>
+          {snaps.length === 0 ? (
+            <p className="text-xs text-[var(--muted)]">暂无历史快照。</p>
+          ) : (
+            <div className="flex flex-col gap-1.5 mt-2">
+              {snaps.map((snap) => (
+                <div key={snap.name} className="flex items-center justify-between gap-2 text-xs py-1 border-b border-[var(--slate-4)]">
+                  <span>
+                    <History size={12} className="inline mr-1" />
+                    版本 rev {snap.revision} · {new Date(snap.updatedAt).toLocaleString()}
+                  </span>
+                  <Button className="small" disabled={busy} onClick={() => void restore(snap.name)}>
+                    恢复此版本
+                  </Button>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
       </div>
+    </Modal>
+  )
+}
+
+function ShortcutsModal() {
+  const shortcuts = useEditor((s) => s.shortcuts)
+  const [recording, setRecording] = useState<ShortcutAction | null>(null)
+  const [conflict, setConflict] = useState<{ action: ShortcutAction; combo: string; withLabel: string } | null>(null)
+
+  useEffect(() => {
+    if (!recording) return
+    const onKey = (e: KeyboardEvent) => {
+      e.preventDefault()
+      e.stopPropagation()
+      if (e.key === 'Escape') {
+        setRecording(null)
+        setConflict(null)
+        return
+      }
+      const combo = eventToCombo(e)
+      if (!combo) return
+      const hit = findShortcutConflict(shortcuts, recording, combo)
+      if (hit) {
+        setConflict({ action: recording, combo, withLabel: hit.label })
+        return
+      }
+      updateShortcuts({ ...shortcuts, [recording]: combo })
+      setRecording(null)
+      setConflict(null)
+      notify(`快捷键已更新为 ${combo}`, 'ok')
+    }
+    window.addEventListener('keydown', onKey, true)
+    return () => window.removeEventListener('keydown', onKey, true)
+  }, [recording, shortcuts])
+
+  const groups = ['播放与预览', '时间线编辑', '工程与工作流'] as const
+  const tips: [string, string][] = [
+    ['按住 Alt / Shift 拖动片段', '临时关闭时间线磁吸吸附'],
+    ['双击参数滑块或数值', '恢复该参数默认值'],
+    ['方向键 / 滚轮（+Shift）', '在属性数值上微调或 10 倍大幅调整'],
+    ['Ctrl + 滚轮', '围绕鼠标指向时间点缩放时间线'],
+    ['Shift + 拖拽轨道空白', '跨轨框选多个片段'],
+    ['F8 / F9 / F10', '按住说话语音指令（可在 AI 设置中修改）'],
+  ]
+
+  return (
+    <Modal title="快捷键自定义与交互一览" className="modal-wide">
+      {conflict && (
+        <div className="problem" role="alert">
+          <AlertTriangle size={15} />
+          <span>
+            快捷键 <strong>{conflict.combo}</strong> 与「{conflict.withLabel}」冲突，请换一个组合键。
+          </span>
+          <Button
+            className="small"
+            onClick={() => {
+              const target = shortcutCatalog.find((item) => item.label === conflict.withLabel)
+              const next = { ...shortcuts, [conflict.action]: conflict.combo }
+              if (target) next[target.id] = ''
+              updateShortcuts(next)
+              setRecording(null)
+              setConflict(null)
+            }}
+          >
+            仍要覆盖
+          </Button>
+        </div>
+      )}
+      <div className="shortcuts-grid">
+        {groups.map((groupName) => (
+          <div key={groupName} className="shortcut-group">
+            <h3>{groupName}</h3>
+            {shortcutCatalog
+              .filter((item) => item.group === groupName)
+              .map((item) => {
+                const isRec = recording === item.id
+                return (
+                  <div key={item.id} className="shortcut-row">
+                    <span>{item.label}</span>
+                    <button
+                      type="button"
+                      className={'shortcut-key' + (isRec ? ' recording' : '')}
+                      aria-label={`修改快捷键 ${item.label}`}
+                      onClick={() => {
+                        setConflict(null)
+                        setRecording(isRec ? null : item.id)
+                      }}
+                    >
+                      <kbd>{isRec ? '按下按键…' : shortcuts[item.id] || '未绑定'}</kbd>
+                    </button>
+                  </div>
+                )
+              })}
+          </div>
+        ))}
+        <div className="shortcut-group">
+          <h3>指针与修饰键技巧</h3>
+          {tips.map(([key, desc]) => (
+            <div key={key} className="shortcut-row">
+              <span>{desc}</span>
+              <kbd>{key}</kbd>
+            </div>
+          ))}
+        </div>
+      </div>
+      <footer>
+        <span className="text-xs text-[var(--muted)]">点击任意按键胶囊即可重新录制，自动检查快捷键冲突。</span>
+        <Button
+          className="secondary small"
+          onClick={() => {
+            setRecording(null)
+            setConflict(null)
+            restoreDefaultShortcuts()
+          }}
+        >
+          <RotateCcw size={13} />
+          恢复默认快捷键
+        </Button>
+      </footer>
     </Modal>
   )
 }
@@ -526,13 +1120,30 @@ function Errors() {
 }
 function Status() {
   const job = useEditor((s) => s.job)
+  const hasMissing = useEditor((s) => s.missing.length > 0)
   const message = useEditor((s) => s.message)
   const messageTone = useEditor((s) => s.messageTone)
+  const recovery = useEditor((s) => s.recovery)
   const busy = isBusy(job)
   const failed = job?.status === 'failed'
   const Icon = busy ? LoaderCircle : failed ? AlertTriangle : Check
   return (
     <div className="notifications" role="status">
+      {recovery && (
+        <div className="toast recovery-toast" role="alert">
+          <History size={16} />
+          <div className="grow min-w-0">
+            <h3>检测到异常退出前的未保存编辑</h3>
+            <p>检查点时间：{new Date(recovery.savedAt).toLocaleString()}（rev {recovery.project.revision}）</p>
+          </div>
+          <Button className="primary small" onClick={() => void acceptRecovery()}>
+            立即恢复
+          </Button>
+          <Button className="small" onClick={() => void dismissRecovery()}>
+            忽略
+          </Button>
+        </div>
+      )}
       {message && (
         <div className="toast">
           {messageTone === 'ok' ? <Check size={16} /> : <CircleX size={16} />}
@@ -554,7 +1165,13 @@ function Status() {
               <p key={i}>{w}</p>
             ))}
           </div>
-          {failed && (
+          {job.status === 'succeeded' && job.kind === 'export' && (
+            <Button className="secondary small" onClick={() => void window.lumia.revealExport()}>
+              <FolderOpen size={13} />
+              打开目录
+            </Button>
+          )}
+          {(failed || (job.restoredIds && hasMissing)) && (
             <Tool
               icon={RotateCcw}
               label="重试"
@@ -585,6 +1202,9 @@ export function Dialogs() {
       {modal === 'shortcuts' && <ShortcutsModal />}
       {modal === 'script2video' && <ScriptToVideoModal />}
       {modal === 'styleCompare' && <StyleCompareModal />}
+      {modal === 'production' && <ProductionStudioModal />}
+      {modal === 'storage' && <StorageModal />}
+      {modal === 'paste' && <PasteModal />}
       {modal === 'exchange' && <ExchangeDialog />}
       {modal === 'cover' && <Cover />}
       {modal === 'errors' && <Errors />}

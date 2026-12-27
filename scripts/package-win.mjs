@@ -7,7 +7,7 @@ import { execFileSync } from 'node:child_process'
 import electron from 'electron'
 
 if (process.platform !== 'win32' || process.arch !== 'x64') throw Error('请在 Windows x64 上构建')
-const dir = resolve('release')
+const dir = resolve(process.env.LUMIA_RELEASE_DIR || 'release')
 const target = join(dir, 'LumiaCut')
 await mkdir(dir, { recursive: true })
 const stage = await mkdtemp(join(dir, '.build-'))
@@ -114,12 +114,12 @@ async function bundleSidecar(stageDir) {
   }
   const portableRuntime = join(sidecarSrc, 'runtime')
   const installedPython = join(sidecarSrc, '.venv/Scripts/python.exe')
+  const runtime = join(sidecarDest, 'runtime')
   if (existsSync(portableRuntime)) {
-    await cp(portableRuntime, join(sidecarDest, 'runtime'), { recursive: true, dereference: true })
+    await cp(portableRuntime, runtime, { recursive: true, dereference: true })
   } else if (existsSync(installedPython)) {
     const options = { windowsHide: true, timeout: 30000, encoding: 'utf8' }
     const base = execFileSync(installedPython, ['-c', 'import sys; print(sys.base_prefix)'], options).trim()
-    const runtime = join(sidecarDest, 'runtime')
     const copyTree = (from, to, excluded = []) => {
       // Robocopy codes 0 through 7 indicate success, including newly copied files.
       try {
@@ -141,17 +141,19 @@ async function bundleSidecar(stageDir) {
     copyTree(join(base, 'DLLs'), join(runtime, 'DLLs'))
     copyTree(join(base, 'Lib'), join(runtime, 'Lib'), ['site-packages'])
     copyTree(join(sidecarSrc, '.venv/Lib/site-packages'), join(runtime, 'Lib/site-packages'))
-    execFileSync(
-      join(runtime, 'python.exe'),
-      [
-        '-I',
-        '-B',
-        '-c',
-        'import onnxruntime, numpy, PIL, fastapi, torch, sherpa_onnx, whisperx, transformers, yt_dlp, lancedb, pyarrow, opentimelineio, pyJianYingDraft, defusedxml',
-      ],
-      { ...options, timeout: 60000 },
-    )
   }
+  if (!existsSync(runtime)) throw Error('缺少本地 AI 运行库，请先运行 pnpm sidecar:setup')
+  execFileSync(
+    join(runtime, 'python.exe'),
+    [
+      '-I',
+      '-B',
+      '-c',
+      'import onnxruntime, numpy, PIL, fastapi, torch, sherpa_onnx, whisperx, transformers, yt_dlp, lancedb, pyarrow, opentimelineio, pyJianYingDraft, defusedxml\n' +
+      'assert "DmlExecutionProvider" in onnxruntime.get_available_providers(), "DirectML missing"',
+    ],
+    { windowsHide: true, timeout: 60000 },
+  )
 }
 
 try {

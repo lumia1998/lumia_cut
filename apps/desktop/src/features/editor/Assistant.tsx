@@ -17,9 +17,11 @@ import {
 import {
   allClips,
   filterCatalog,
+  frame,
   snapFrame,
   timecode,
   transitionCatalog,
+  videoEffects,
   type AiJob,
   type ApiProtocol,
   type AssistantSettings,
@@ -38,14 +40,21 @@ import {
   autoSelectBestTakes,
   buildRoughCutProposal,
   captions,
+  cut,
+  editText,
   generateCutdownVersions,
   importSubtitlesOps,
+  occurrenceWords,
   parseSubtitleFile,
   proposalGroups,
   proposeInsertBroll,
   removeSilenceGaps,
+  removeTranscriptOccurrence,
   replace,
   splitShortCaptions,
+  timelineTick,
+  transcriptCues,
+  transcriptOccurrences,
 } from '@lumia/editor-core'
 import { Button, Tool, Modal } from '../../components/ui'
 import { commit, notify, seek, set, state, useEditor } from './state'
@@ -90,6 +99,7 @@ function Progress({ job }: { job: AiJob }) {
 
 function summarizeClipDiff(clip: Clip, prev?: Clip): string[] {
   const tags: string[] = []
+  if (clip.kind === 'effect') tags.push(videoEffects[clip.fx.type].label)
   if (clip.kind === 'text') {
     tags.push(`文字「${clip.text.slice(0, 14)}${clip.text.length > 14 ? '…' : ''}」`)
     if (clip.effect) tags.push('花字动效')
@@ -137,7 +147,8 @@ export function Copilot({
   const streamingJob = jobs.find((j) => j.kind === 'chat' && j.partial)
   const conflict = scope === 'editor' && pending && pending.baseRevision !== project.revision
   useEffect(() => {
-    bottom.current?.scrollIntoView({ block: 'nearest' })
+    const listElement = bottom.current?.parentElement
+    if (listElement && (list.length || pending || streamingJob)) listElement.scrollTop = listElement.scrollHeight
   }, [list, pending, streamingJob?.partial])
   const action = (index: number) => (
     <div className="review-actions">
@@ -229,9 +240,11 @@ export function Copilot({
             </>
           ) : (
             <>
-              <span className="ai-chip">
+              <span className="ai-chip" title={settings.model || providers[settings.provider]}>
+                <span className="truncate">
                 {providers[settings.provider]}
                 {settings.provider !== 'local' && settings.model ? ` / ${settings.model}` : ''}
+                </span>
               </span>
               {effectiveProtoBadge && settings.provider !== 'local' && (
                 <span className="ai-chip proto">{effectiveProtoBadge}</span>
@@ -244,7 +257,7 @@ export function Copilot({
                   title={`已检测到 Magpie 网关 (${magpieProbe.endpoint})，点击一键接入`}
                 >
                   <Sparkles size={12} />
-                  检测到 Magpie{magpieProbe.models.length > 0 ? ` (${magpieProbe.models.length})` : ''}
+                  Magpie{magpieProbe.models.length > 0 ? ` (${magpieProbe.models.length})` : ''}
                 </button>
               )}
             </>
@@ -259,6 +272,7 @@ export function Copilot({
           )}
         </div>
       )}
+      <div className="ai-scroll">
       {scope === 'editor' && (
         <div className="flex flex-wrap gap-1 shrink-0">
           {mountedSkill && (
@@ -343,7 +357,6 @@ export function Copilot({
           )}
         </div>
       )}
-      <div className="ai-scroll">
         {!list.length && !(scope === 'editor' && pending) && (
           <div className="ai-welcome">
             <h3>
@@ -638,7 +651,7 @@ export function GhostLanes({ side, zoom }: { side: 'overlay' | 'audio'; zoom: nu
     </>
   )
 }
-function Notes({ record }: { record: Transcript }) {
+function Notes({ record, locate }: { record: Transcript; locate: (at: number) => number | undefined }) {
   const a = record.analysis
   if (!a) return null
   const update = (summary: string, tags: string[]) =>
@@ -664,14 +677,60 @@ function Notes({ record }: { record: Transcript }) {
             update(a.summary, e.target.value.split(/[，,]/).filter(Boolean))
         }}
       />
-      {a.chapters.map((c, i) => (
-        <Button key={i} onClick={() => seek(c.at)}>
+      {a.chapters.map((c, i) => {
+        const at = locate(c.at)
+        return <Button key={i} disabled={at === undefined} onClick={() => at !== undefined && seek(at)}>
           {c.title}
         </Button>
-      ))}
+      })}
     </details>
   )
 }
+function TranscriptWords({ group, language }: {
+  group: ReturnType<typeof transcriptCues>
+  language: string
+}) {
+  const [selection, select] = useState<number[]>([])
+  const words = occurrenceWords(group)
+  if (!words.length) return null
+  return (
+    <details>
+      <summary>{language.startsWith('en') ? '单词时间' : '字级时间'}</summary>
+      <div className="transcript-words">
+        {words.map((word) => (
+          <button key={word.index} disabled={!group[0].media}
+            aria-pressed={selection.includes(word.index)}
+            title={timecode(word.start, state().project.fps)}
+            onClick={() => {
+              seek(word.start)
+              select((previous) => previous.includes(word.index)
+                ? previous.filter((index) => index !== word.index)
+                : [...previous, word.index])
+            }}>
+            {word.text}
+          </button>
+        ))}
+      </div>
+      {group[0].media && (
+        <div className="flex flex-wrap gap-1 mb-1">
+          <Button className="small secondary" disabled={!selection.length}
+            onClick={() => {
+              try {
+                const p = state().project
+                const first = Math.min(...words.filter((w) => selection.includes(w.index)).map((w) => w.start))
+                propose(removeTranscriptOccurrence(p, group, selection))
+                seek(Math.max(0, first - frame(p.fps) * 6))
+              } catch (error) { notify(error) }
+            }}>
+            剪除所选字词
+          </Button>
+          <Button className="small secondary" disabled={!selection.length} onClick={() => select([])}>清空选择</Button>
+        </div>
+      )}
+    </details>
+  )
+}
+
 export function TranscriptPanel() {
   const p = useEditor((s) => s.project)
   const selected = useEditor((s) => s.selected)
@@ -684,9 +743,16 @@ export function TranscriptPanel() {
   const id = sources.find((a) => a.id === assetId)?.id ?? sources[0]?.id
   const record = p.transcripts.find((t) => t.assetId === id)
   const job = jobs.find((j) => j.kind === 'transcribe' || j.kind === 'analyze')
-  const linked = allClips(p.tracks).filter((c) => 'assetId' in c && c.assetId === id)
-  const item = linked.find((c) => selected.includes(c.id)) ?? linked[0]
-  const offset = item ? item.start - item.in : 0
+  const cues = useMemo(() => record ? transcriptCues(p, record, selected) : [], [p, record, selected])
+  const occurrences = useMemo(() => transcriptOccurrences(cues), [cues])
+  const locate = (at: number) => {
+    const media = cues.find((cue) => cue.media && at >= cue.media.in && at < cue.media.out)?.media
+    if (media) return Math.min(media.end - frame(p.fps), snapFrame(timelineTick(media, at), p.fps))
+  }
+  const checkRevision = () => {
+    const current = state().project
+    if (current.id !== p.id || current.revision !== p.revision) throw Error('工程已更新，请重新生成')
+  }
   const save = (format: 'srt' | 'ass') =>
     window.lumia
       .subtitles(format, p, id)
@@ -817,6 +883,7 @@ export function TranscriptPanel() {
                 setBusyAiTool(true)
                 try {
                   const res = await window.lumia.smartRoughCut(record)
+                  checkRevision()
                   if (!res.removeIndices.length) {
                     notify(res.summary || '未发现明显口误或废话', 'ok')
                     return
@@ -851,15 +918,16 @@ export function TranscriptPanel() {
             </select>
             <Button
               className="secondary small grow"
-              disabled={busyAiTool}
+              disabled={busyAiTool || !cues.length}
               onClick={async () => {
                 setBusyAiTool(true)
                 try {
-                  const rawLines = record.segments.map((s) => s.text)
+                  const rawLines = cues.map((s) => s.text)
                   const translated = await window.lumia.translateSubtitles(rawLines, bilingualLang)
-                  const entries = record.segments.map((s, idx) => ({
-                    start: s.start + offset,
-                    end: s.end + offset,
+                  checkRevision()
+                  const entries = cues.map((s, idx) => ({
+                    start: s.start,
+                    end: s.end,
                     text: translated[idx] || s.text,
                   }))
                   const ops = importSubtitlesOps(state().project, entries, {
@@ -883,12 +951,52 @@ export function TranscriptPanel() {
             </Button>
           </div>
           <p>{record.source}</p>
-          <Notes key={id} record={record} />
+          <Notes key={id} record={record} locate={locate} />
           {record.segments.map((s, i) => (
             <div className="utterance" key={id + '-' + i + '-' + s.text}>
-              <button className="time" onClick={() => seek(s.start + offset)}>
-                {timecode(s.start, p.fps)}
-              </button>
+              {!occurrences.has(i) && <p>选区外 · {timecode(s.start, p.fps)}</p>}
+              {occurrences.get(i)?.map((group) => {
+                const { start, media } = group[0]
+                const end = group.at(-1)!.end
+                const step = frame(p.fps)
+                return (
+                  <div key={(media?.id ?? 'source') + '-' + start}>
+                    <button className="time" disabled={!media} onClick={() => seek(start)}>
+                      {media && occurrences.get(i)!.length > 1 && (media.trackId === p.tracks.main.id
+                        ? '主轨 ' : media.kind === 'audio'
+                          ? '音轨 ' + (p.tracks.audio.findIndex((lane) => lane.id === media.trackId) + 1) + ' '
+                          : '叠加 ' + (p.tracks.overlay.findIndex((lane) => lane.id === media.trackId) + 1) + ' ')}
+                      {media ? '' : '源时间 '}{timecode(start, p.fps)} → {timecode(end, p.fps)}
+                    </button>
+                    {media && (
+                      <div className="flex flex-wrap gap-1 mb-1">
+                        <Button className="small secondary" disabled={start - media.start < step}
+                          onClick={() => {
+                            try {
+                              const ops = allClips(p.tracks).filter((c) =>
+                                c.id === media.id || (media.linkId && c.linkId === media.linkId))
+                                .flatMap((c) => cut(c, start, 'split'))
+                              propose(assistantPatch(p, '分割片段', ops))
+                            } catch (error) { notify(error) }
+                          }}>
+                          在此分割
+                        </Button>
+                        <Button className="small secondary" title="预览剪除这段音画并前移后续片段"
+                          onClick={() => {
+                            try {
+                              const change = removeTranscriptOccurrence(p, group)
+                              propose(change)
+                              seek(Math.max(0, start - step * 6))
+                            } catch (error) { notify(error) }
+                          }}>
+                          剪除这句
+                        </Button>
+                      </div>
+                    )}
+                    <TranscriptWords key={p.revision} group={group} language={record.language} />
+                  </div>
+                )
+              })}
               <textarea
                 aria-label={'第' + (i + 1) + '段'}
                 defaultValue={s.text}
@@ -905,39 +1013,12 @@ export function TranscriptPanel() {
                   )
                   const edits = allClips(p.tracks).flatMap((c) =>
                     c.kind === 'text' && c.caption?.assetId === id && c.caption.segment === i && c.text === s.text
-                      ? [replace({ ...c, text })]
+                      ? [replace(editText(c, text))]
                       : [],
                   )
                   commit('修订逐字稿', [{ type: 'transcript', record: { ...record, segments } }, ...edits])
                 }}
               />
-              {s.words.length > 0 && (
-                <details>
-                  <summary>字级时间</summary>
-                  {s.words.map((word, n) => (
-                    <button key={n} title={timecode(word.start, p.fps)} onClick={() => seek(word.start + offset)}>
-                      {word.text}
-                    </button>
-                  ))}
-                </details>
-              )}
-              {item && s.start >= item.in && s.end <= item.out && (
-                <Button
-                  onClick={() => {
-                    try {
-                      const at = snapFrame(s.start + offset, p.fps)
-                      if (at <= item.start || at >= item.end) throw Error('该段已位于片段边界')
-                      const start = { ...item, end: at, out: item.in + at - item.start }
-                      const end = { ...item, id: crypto.randomUUID(), start: at, in: start.out }
-                      propose(assistantPatch(p, '分割片段', [replace(start), { type: 'insert', clip: end }]))
-                    } catch (error) {
-                      notify(error)
-                    }
-                  }}
-                >
-                  在此分割
-                </Button>
-              )}
             </div>
           ))}
         </>
@@ -983,7 +1064,7 @@ function formatTokenPrice(raw?: string): string | undefined {
   return raw
 }
 const imageProtocolLabels: Record<ImageApiProtocol, string> = {
-  auto: '自动（Magpie 优先 /v1/images/generations，Gemini 自动兼容 v1beta）',
+  auto: '自动（Magpie 使用 Images，Gemini 直连使用 v1beta）',
   'images-generations': 'OpenAI / Magpie Images (/v1/images/generations)',
   'gemini-v1beta': 'Google Gemini v1beta (:generateContent)',
 }
@@ -1057,6 +1138,98 @@ function KeyEditor({ name }: { name: ServiceName }) {
   )
 }
 
+const modelLabels: Record<string, string> = {
+  modnet: '视频人像抠像 · MODNet', birefnet: '图片抠图 · BiRefNet', 'align-zh': '中文逐字对齐',
+  'align-en': '英文逐字对齐', whisper: '语音转写 · Whisper', punkt: '分句词典',
+  transnet: '镜头检测', demucs: '音轨分离', clap: '声音检索', yunet: '人脸检测',
+  qwen: '本地对话', sensevoice: '语音指令',
+}
+
+function formatModelSize(bytes: number) {
+  return bytes < 1e6 ? Math.ceil(bytes / 1000) + ' KB' : (bytes / 1e6).toFixed(1) + ' MB'
+}
+
+function LocalModels({ config, onChange }: {
+  config: AssistantSettings
+  onChange: (change: Partial<AssistantSettings>) => void
+}) {
+  const status = useAI((s) => s.status)
+  const [task, setTask] = useState(status?.modelTask)
+  const devices = status?.devices ?? []
+  useEffect(() => window.lumia.onModelProgress((progress) => setTask(progress ?? undefined)), [])
+  async function manage(action: 'prepare-model' | 'verify-model' | 'move-models', name = '') {
+    setTask({ stage: '准备中', progress: 0 })
+    try {
+      await window.lumia.manageModel(action, name)
+    } catch (error) {
+      notify(error)
+    } finally {
+      setTask(undefined)
+      await refresh()
+    }
+  }
+  if (!status?.modelDirectory) return <p>启动本地服务后可选择显卡、下载或迁移模型。</p>
+  const selected = config.mattingDevice ?? 'auto'
+  return (
+    <>
+      <h3>视频抠像 · DirectML</h3>
+      <label>
+        推理显卡
+        <select
+          value={selected}
+          onChange={(e) => onChange({ mattingDevice: e.target.value === 'auto' ? 'auto' : Number(e.target.value) })}
+        >
+          <option value="auto">{devices.length ? '自动 · ' + devices[0].name : '未检测到可用的 DirectML 显卡'}</option>
+          {selected !== 'auto' && !devices.some((d) => d.id === selected) && (
+            <option value={selected}>#{selected} 显卡不可用，请重新选择</option>
+          )}
+          {devices.map((device) => (
+            <option key={device.id} value={device.id}>
+              #{device.id} {device.name} · {(device.vram / 2 ** 30).toFixed(1)} GiB
+            </option>
+          ))}
+        </select>
+      </label>
+      <div className="flex items-center justify-between gap-2">
+        <h3>本地模型</h3>
+        <Button className="small" disabled={!!task} onClick={() => void manage('move-models')}>
+          迁移模型目录
+        </Button>
+      </div>
+      <p className="break-all">{status.modelDirectory}</p>
+      {task && (
+        <div className="model-progress">
+          <span className="truncate" title={task.stage}>{task.stage} · {Math.floor(task.progress * 100)}%</span>
+          <Button className="small" onClick={() => void window.lumia.stopModel()}>取消</Button>
+          <progress max={1} value={task.progress} />
+        </div>
+      )}
+      {status.models.map((item) => {
+        const broken = item.integrity === 'corrupt'
+        const partial = !item.ready && !!item.downloaded
+        return (
+          <div key={item.name} className="flex items-center justify-between gap-2">
+            <div className="min-w-0">
+              <div className="truncate" title={item.name}>{modelLabels[item.name] ?? item.name}</div>
+              <p>
+                {broken ? '校验失败' : item.integrity === 'valid' ? '已校验' : item.ready ? '已安装' : partial ? '下载中断' : '按需下载'}
+                {' · '}{partial && formatModelSize(item.downloaded!) + ' / '}{formatModelSize(item.bytes)}
+              </p>
+            </div>
+            <Button
+              className="small"
+              disabled={!!task}
+              onClick={() => void manage(item.ready ? 'verify-model' : 'prepare-model', item.name)}
+            >
+              {item.ready ? '校验' : broken ? '修复' : partial ? '续传' : '下载'}
+            </Button>
+          </div>
+        )
+      })}
+    </>
+  )
+}
+
 function Preferences({ initial }: { initial: AssistantSettings }) {
   const [config, change] = useState<AssistantSettings>(initial)
   const status = useAI((s) => s.status)
@@ -1064,7 +1237,7 @@ function Preferences({ initial }: { initial: AssistantSettings }) {
     initial.provider === 'magpie' ? status?.magpie : undefined,
   )
   const [imageProbe, setImageProbe] = useState<ProviderProbe | undefined>(
-    (initial.imageProvider ?? 'gemini') === 'magpie' ? status?.magpie : undefined,
+    (initial.imageProvider ?? 'gemini') === 'magpie' ? (status?.magpieImage ?? status?.magpie) : undefined,
   )
   const [probing, setProbing] = useState(false)
   const [probingImage, setProbingImage] = useState(false)
@@ -1262,6 +1435,7 @@ function Preferences({ initial }: { initial: AssistantSettings }) {
   ])
 
   const imageModelSuggestions = useMemo(() => {
+    if (imageProvider === 'magpie') return discoveredImageModels.map((m) => m.id)
     const base = [
       'gemini-nano-banana-3',
       'gemini-2.5-flash-image',
@@ -1274,11 +1448,14 @@ function Preferences({ initial }: { initial: AssistantSettings }) {
       ...(probe?.discovered ?? status?.magpie?.discovered ?? []).map((m) => m.id),
     ]
     return Array.from(new Set([...base, ...extras]))
-  }, [discoveredImageModels, probe?.discovered, status?.magpie?.discovered])
+  }, [imageProvider, discoveredImageModels, probe?.discovered, status?.magpie?.discovered])
 
   const showChat = aiTab === 'all' || aiTab === 'chat'
   const showImage = aiTab === 'all' || aiTab === 'image'
   const showLocal = aiTab === 'all' || aiTab === 'local'
+  useEffect(() => {
+    if (aiTab === 'local') void refresh(true)
+  }, [aiTab])
 
   return (
     <Modal title="AI、Magpie 网关与生图设置" className="modal-ai">
@@ -1319,6 +1496,11 @@ function Preferences({ initial }: { initial: AssistantSettings }) {
         {showChat && (
           <div className="ai-config-col" role="tabpanel" aria-label="对话与 Magpie 设置">
             <h3>对话引擎与网关</h3>
+            {provider === 'magpie' && probe?.ok && (
+              <p>{probe.speechError ?? (probe.speechModels?.length
+                ? '语音合成 · ' + probe.speechModels.length + ' 个模型'
+                : '网关未启用语音合成，默认使用本机配音')}</p>
+            )}
             {provider !== 'magpie' && status?.magpie?.ok && (
               <div className="magpie-banner">
                 <div className="grow">
@@ -1633,7 +1815,7 @@ function Preferences({ initial }: { initial: AssistantSettings }) {
         <label>
           自定义生图网关地址（可选，支持本机/局域网 IP/HTTPS）
           <input
-            placeholder="留空则沿用上方接口地址（如 http://192.168.1.10:3425 或 https://...）"
+            placeholder="留空使用同一提供商的对话地址或默认地址"
             value={config.imageEndpoint ?? ''}
             onChange={(e) => setValue({ imageEndpoint: e.target.value })}
           />
@@ -1786,12 +1968,8 @@ function Preferences({ initial }: { initial: AssistantSettings }) {
           />
         </label>
         {status?.mcpPort && <p>127.0.0.1:{status.mcpPort} / mcp</p>}
-        {status?.models.map((m) => (
-          <div key={m.name} className="flex justify-between">
-            <span>{m.name}</span>
-            <p>{m.ready ? '已安装' : Math.ceil(m.bytes / 1048576) + ' MB，首次使用时下载'}</p>
-          </div>
-        ))}
+        <LocalModels config={config} onChange={setValue} />
+
               </>
             )}
           </div>

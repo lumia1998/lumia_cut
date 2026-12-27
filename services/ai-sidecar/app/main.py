@@ -10,20 +10,22 @@ from typing import Literal
 from fastapi import FastAPI,Request,HTTPException
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
-from .models import inventory,pool
+from .models import inventory, pool, manage, model_directory
 
 TOKEN=os.environ.get('LUMIA_TOKEN','')
 ORIGIN='lumia://desktop'
 PRIORITY={'voice':0,'transcribe':2,'chat':1,'analyze':3,'cutout':1}
 PRIORITY.update({'analyze-shot':3,'separate-audio':3,'semantic-index':3,'semantic-search':2})
-PRIORITY.update({'auto-reframe':2,'track-object':2,'video-matting':3,'inpaint-frame':2})
+PRIORITY.update({'auto-reframe':2,'track-object':2,'video-matting':3,'inpaint-frame':2,'track-face':2})
+MODEL_TASKS = ('prepare-model', 'verify-model', 'move-models', 'clear-models')
+PRIORITY.update(dict.fromkeys(MODEL_TASKS, 2))
 pending=queue.PriorityQueue(maxsize=32)
 jobs={}
 
 
 class Payload(BaseModel):
     model_config=ConfigDict(extra='forbid')
-    type:Literal['voice','transcribe','analyze','chat','cutout','analyze-shot','separate-audio','semantic-index','semantic-search','auto-reframe','track-object','video-matting','inpaint-frame']
+    type:Literal['voice','transcribe','analyze','chat','cutout','analyze-shot','separate-audio','semantic-index','semantic-search','auto-reframe','track-object','video-matting','inpaint-frame','track-face','prepare-model','verify-model','move-models','clear-models']
     item:str=Field(default='',max_length=80)
     name:str=Field(default='',max_length=180)
     skill:str=Field(default='',max_length=80)
@@ -70,9 +72,12 @@ def execute(job):
     try:
         job.check()
         job.data.update(status='running',stage='正在处理')
-        from .inference import run
-        result=run(job,job.payload.model_dump())
-        job.check()
+        if job.payload.type in MODEL_TASKS:
+            result = manage(job, job.payload.model_dump())
+        else:
+            from .inference import run
+            result=run(job,job.payload.model_dump())
+            job.check()
         job.data.update(status='succeeded',progress=1,stage='已完成',result=result)
     except Cancelled:
         job.data.update(status='cancelled',stage='已取消')
@@ -125,6 +130,25 @@ async def health():
 @app.get('/models')
 async def models():
     return inventory()
+
+
+@app.get('/runtime')
+def runtime():
+    from .matting import devices
+    return dict(modelDirectory=str(model_directory()), devices=devices(), models=inventory())
+
+
+class DownloadSettings(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    mirror: str = Field(max_length=300)
+    proxy: str = Field(max_length=300)
+
+
+@app.post('/download-settings')
+async def configure_downloads(settings: DownloadSettings):
+    os.environ['LUMIA_HF_MIRROR'] = settings.mirror
+    os.environ['LUMIA_PROXY'] = settings.proxy
+    return {'ok': True}
 
 
 @app.post('/jobs')

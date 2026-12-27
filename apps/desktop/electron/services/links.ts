@@ -1,9 +1,9 @@
 import { spawn } from 'node:child_process'
 import { join } from 'node:path'
-import { copyFile, stat } from 'node:fs/promises'
+import { copyFile, rm, stat } from 'node:fs/promises'
 import { z } from 'zod'
 import { SECOND, sourceUrl, type PlaylistEntry } from '@lumia/core-schema'
-import { seconds } from './media'
+import { seconds, type Progress } from './media'
 import lock from '../../../../vendor/yt-dlp.json'
 
 export function danmakuHeat(xml: string, duration: number) {
@@ -68,6 +68,7 @@ export class Links {
     args: string[],
     signal: AbortSignal,
     allowPlaylist = false,
+    downloadProgress?: Progress,
   ) {
     const link = sourceUrl.parse(url)
     if (this.running) throw Error('已有链接任务正在运行')
@@ -93,7 +94,10 @@ export class Links {
         '--ignore-config',
         ...(allowPlaylist ? [] : ['--no-playlist']),
         '--no-warnings',
-        '--no-progress',
+        ...(downloadProgress
+          ? ['--progress', '--newline', '--progress-delta', '0.3', '--progress-template',
+              'download:LUMIA %(progress.downloaded_bytes)s %(progress.total_bytes)s %(progress.total_bytes_estimate)s']
+          : ['--no-progress']),
         '--no-cache-dir',
         '--socket-timeout',
         '15',
@@ -136,18 +140,42 @@ export class Links {
           failure = '链接任务超时'
           stop()
         }, 180000)
+        // Long downloads use a stall timeout. Keep only the final metadata in memory.
+        const processLine = (line: string) => {
+          if (line.startsWith('LUMIA ')) {
+            timeout.refresh()
+            const [received, total, estimated] = line.slice(6).trim().split(/\s+/).map(Number)
+            const bytes = total || estimated
+            if (received > 0) downloadProgress?.(bytes ? Math.min(0.99, received / bytes) : 0,
+              '下载完整视频 · ' + (received / 1048576).toFixed(1) + ' MiB')
+          } else if (line.startsWith('RESULT ')) out = line.slice(7)
+        }
+        const lineReader = () => {
+          let pending = ''
+          return (chunk: string) => {
+            const lines = (pending + chunk).split(/\r?\n/)
+            pending = (lines.pop() ?? '').slice(-65536)
+            for (const line of lines) processLine(line)
+          }
+        }
+        const readOut = lineReader()
+        const readErr = lineReader()
         signal.addEventListener('abort', stop, { once: true })
         proc.stdout.setEncoding('utf8').on('data', (chunk) => {
-          if (out.length > 8000000) {
+          if (downloadProgress) readOut(chunk)
+          else if (out.length > 8000000) {
             failure = '元数据过大'
             stop()
           } else out += chunk
         })
         proc.stderr.setEncoding('utf8').on('data', (chunk) => {
+          if (downloadProgress) readErr(chunk)
           stderr = (stderr + chunk).slice(-2000)
         })
-        proc.on('error', () => {
-          failure = '无法启动 yt-dlp'
+        proc.once('error', () => {
+          clearTimeout(timeout)
+          signal.removeEventListener('abort', stop)
+          rej(Error('无法启动 yt-dlp，请检查本地运行库和工程目录长度，或改用本地导入'))
         })
         proc.on('close', (code) => {
           clearTimeout(timeout)
@@ -163,6 +191,7 @@ export class Links {
         })
       })
     } finally {
+      if (cookie) await rm(join(dir, 'cookies.txt'), { force: true, maxRetries: 3 }).catch(() => {})
       this.running = false
     }
   }
@@ -257,6 +286,24 @@ export class Links {
       platform: parsed.extractor_key ?? '网络视频',
       heat,
     }
+  }
+
+  async downloadFull(dir: string, url: string, cookie: string | undefined, signal: AbortSignal, report: Progress) {
+    // YouTube may advertise an unavailable HLS rendition above working direct streams.
+    // Check the selected streams and prefer resumable HTTPS at the same size and fps.
+    const youtube = /(^|\.)(youtube\.com|youtu\.be|youtube-nocookie\.com)$/i.test(new URL(url).hostname)
+    const result = await this.run(dir, url, cookie, [
+      '--no-simulate', '--quiet', '--continue', '--part', '--abort-on-unavailable-fragments',
+      '--match-filter', '!is_live', '--print', 'after_move:RESULT %(.{title,duration})j',
+      ...(youtube ? ['--check-formats', '-S', 'lang,res,fps,hdr:12,proto,vcodec:h264'] : []),
+      '-f', 'bv[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/bv+ba/b',
+      '--merge-output-format', 'mp4', '--remux-video', 'mp4', '-o', 'video.%(ext)s',
+    ], signal, false, report)
+    if (!result) throw Error('无法下载完整视频，请检查链接是否为可用的录播视频')
+    const meta = z.object({ title: z.string(), duration: z.number().nullish() }).parse(JSON.parse(result))
+    const file = join(dir, 'video.mp4')
+    if (!(await stat(file)).size) throw Error('下载的视频为空')
+    return { file, name: meta.title.slice(0, 176) + '.mp4', duration: meta.duration }
   }
 
   async download(

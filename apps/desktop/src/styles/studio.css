@@ -244,7 +244,7 @@
 }
 .skill-list form input,
 .search-input input,
-.source-actions input {
+.source-actions > input {
   min-width: 0;
   flex: 1;
 }
@@ -360,7 +360,7 @@
   top: 2px;
   bottom: 2px;
   background: color-mix(in srgb, var(--teal-7) 65%, transparent);
-  border: 0.5px solid var(--mint-9);
+  border: 1px solid var(--mint-9);
   border-radius: 4px;
   cursor: grab;
   display: flex;
@@ -445,7 +445,7 @@
 .ref-player .empty {
   width: 100%;
   background: var(--slate-1);
-  border: 0.5px dashed var(--slate-7);
+  border: 1px dashed var(--slate-7);
   border-radius: 6px;
 }
 .ref-player .empty:hover {
@@ -476,7 +476,7 @@
 .candidate-row .button[aria-pressed='true'] {
   background: var(--teal-4);
 }
-.source-actions input {
+.source-actions > input {
   min-width: 80px;
 }
 .studio-task,
@@ -651,8 +651,9 @@
 .evidence-index span:last-child {
   max-width: 40%;
 }
+.outline-actions { flex-wrap: wrap; }
 .outline-actions .button {
-  flex: 1;
+  flex: 1 0 auto;
   font-size: 12px;
   min-width: 0;
   padding: 0 5px;
@@ -696,7 +697,7 @@
     font-size: 12px;
   }
   .studio .source-bar select {
-    width: 80px;
+    width: 98px;
   }
   .reference {
     padding: 10px;

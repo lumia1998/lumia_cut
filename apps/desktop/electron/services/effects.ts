@@ -6,6 +6,7 @@ import {
   SECOND,
   fxCatalog,
   effect,
+  karaokeStops,
   outputDimensions,
   type CanvasSize,
   type Clip,
@@ -21,9 +22,21 @@ export function composition(
   preview: boolean,
   bitmap: string,
   size: { width: number; height: number } = { width: 1920, height: 1080 },
+  highlights: string[] = [],
 ) {
-  if (preview ? !/^data:image\/png;base64,[A-Za-z0-9+/]+=*$/.test(bitmap) : bitmap !== 'layer.png')
-    throw Error('无效的动效图层来源')
+  const stops = karaokeStops(clip)
+  const frames = [bitmap, ...highlights]
+  if (stops.length !== highlights.length) throw Error('逐字高亮帧数不匹配')
+  const images = frames.map((src, index) => {
+    const expected = index ? `layer-${index}.png` : 'layer.png'
+    if (preview ? !/^data:image\/png;base64,[A-Za-z0-9+/]+=*$/.test(src) : src !== expected)
+      throw Error('无效的动效图层来源')
+    return `<img id="state${index}" src="${src}" style="display:${index ? 'none' : 'block'}"/>`
+  })
+  const changes = stops.map((tick, index) => {
+    const time = tick / SECOND
+    return `tl.set("#state${index}",{display:"none"},${time});tl.set("#state${index + 1}",{display:"block"},${time});`
+  })
   if (!clip.effect || clip.out > SECOND * 60) throw Error('单个动效最长 60 秒')
   const spec = effect.parse(clip.effect)
   const duration = Math.max(clip.out, spec.sourceDuration ?? 0) / SECOND
@@ -38,11 +51,19 @@ export function composition(
     rise: { y: Math.round(360 * strength * scale), ease: 'bounce.out' },
     zoom: { scale: 1 + strength, ease: 'power2.out' },
     spin: { rotation: -180 * strength, scale: 0.15, ease: 'power3.out' },
+    bounce: { y: -380 * scale * strength, ease: 'bounce.out' },
+    swing: { rotation: -27 * strength, ease: 'elastic.out(1,0.35)' },
+    stretch: { scaleX: .08, scaleY: 1 + .35 * strength, ease: 'back.out(1.6)' },
+    flip: { rotationX: 85 * strength, transformPerspective: 900, ease: 'power2.out' },
+    focus: { filter: 'blur(' + 28 * scale * strength + 'px)', scale: .9, ease: 'power2.out' },
+    stamp: { scale: 1 + 1.2 * strength, rotation: -16 * strength, ease: 'power4.in' },
+    wipe: { clipPath: 'inset(0 100% 0 0)', ease: 'power2.out' },
+    dash: { x: -900 * scale * strength, skewX: -16 * strength, ease: 'expo.out' },
   }[spec.template]
   if (!anim) throw Error('未知动效')
   const prefix = preview ? 'lumia://fx/' : ''
   return (
-    '<!doctype html><html><head><meta charset="utf-8"><style>html,body{margin:0;background:transparent;overflow:hidden}#fx,img{width:' +
+    '<!doctype html><html><head><meta charset="utf-8"><style>html,body{margin:0;background:transparent;overflow:hidden}#fx,#title,img{width:' +
     size.width +
     'px;height:' +
     size.height +
@@ -56,15 +77,14 @@ export function composition(
     '" data-start="0" data-duration="' +
     duration +
     '">' +
-    '<img id="title" src="' +
-    bitmap +
-    '"/></div><script>window.__timelines={};const tl=gsap.timeline({paused:true});tl.from("#title",' +
+    '<div id="title">' + images.join('') +
+    '</div></div><script>window.__timelines={};const tl=gsap.timeline({paused:true});tl.from("#title",' +
     JSON.stringify({ ...anim, opacity: 0, duration: enter }) +
     ',0);tl.to("#title",{opacity:0,duration:' +
     exit +
     '},' +
     (duration - exit) +
-    ');window.__timelines.fx=tl;</script>' +
+    ');' + changes.join('') + 'window.__timelines.fx=tl;</script>' +
     (preview ? '<script src="lumia://fx/runtime.js"></script>' : '') +
     '</body></html>'
   )
@@ -115,8 +135,13 @@ export async function renderEffects(
     const file = join(work, c.id + '.mov')
     await mkdir(dir)
     await copyFile(join(work, c.id + '.png'), join(dir, 'layer.png'))
+    const highlights = karaokeStops(c).map((_, i) => `layer-${i + 1}.png`)
+    for (const [i, name] of highlights.entries()) {
+      signal.throwIfAborted()
+      await copyFile(join(work, `${c.id}.${i + 1}.png`), join(dir, name))
+    }
     await copyFile(paths.gsap, join(dir, 'gsap.min.js'))
-    await writeFile(join(dir, 'index.html'), composition(c, false, 'layer.png', dims))
+    await writeFile(join(dir, 'index.html'), composition(c, false, 'layer.png', dims, highlights))
     signal.throwIfAborted()
     const rate = options.fps.den === 1 ? String(options.fps.num) : options.fps.num + '/' + options.fps.den
     await new Promise<void>((resolve, reject) => {

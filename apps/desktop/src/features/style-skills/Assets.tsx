@@ -143,7 +143,10 @@ export function SemanticAudio() {
   const addBuiltin = async (item: BuiltinSfxItem) => {
     setAddingSfx(item.id)
     try {
-      const media = await window.lumia.useBuiltinSfx(item.id, state().project.settings.proxy)
+      const { project } = state()
+      const media = await window.lumia.useBuiltinSfx(item.id, project.settings.proxy)
+      if (project.id !== state().project.id || project.sceneId !== state().project.sceneId)
+        throw Error('工程或场景已更换，请重新添加音效')
       addMedia(media)
       notify('已添加内置音效 ' + item.name, 'ok')
     } catch (error) {
@@ -256,6 +259,7 @@ export function SemanticAudio() {
 }
 export function ImportDialog() {
   const [link, toggle] = useState(false)
+  const [full, setFull] = useState(false)
   const [url, edit] = useState('')
   const [at, seek] = useState(0)
   const [span, length] = useState(10)
@@ -266,7 +270,7 @@ export function ImportDialog() {
     error('')
     try {
       const from = Math.round(at * SECOND)
-      const { media } = await invokeStudio({
+      const { media } = await invokeStudio(full ? { action: 'importFull', url: url.trim(), cookies } : {
         action: 'importRange',
         url: url.trim(),
         startTicks: from,
@@ -275,7 +279,7 @@ export function ImportDialog() {
       })
       if (media) {
         if (!state().project.assets.some((a) => a.hash === media.hash))
-          commit('导入链接片段', [{ type: 'addAsset', asset: media }])
+          commit(full ? '导入完整视频' : '导入链接片段', [{ type: 'addAsset', asset: media }])
         set({ modal: null })
       }
     } catch (e) {
@@ -302,10 +306,16 @@ export function ImportDialog() {
         >
           <input
             aria-label="视频链接"
+            disabled={!!task}
             placeholder="B 站或 YouTube 链接"
             value={url}
             onChange={(e) => edit(e.target.value)}
           />
+          <label>
+            下载完整视频
+            <input type="checkbox" disabled={!!task} checked={full} onChange={(e) => setFull(e.target.checked)} />
+          </label>
+          {full ? <p>取消后保留下载进度。在同一工程再次导入此链接时，支持续传的源会从断点继续。</p> : <>
           <label>
             起点（秒）
             <input
@@ -328,6 +338,7 @@ export function ImportDialog() {
               onChange={(e) => length(+e.target.value)}
             />
           </label>
+          </>}
           <label>
             使用 cookies.txt
             <input type="checkbox" checked={cookies} onChange={(e) => check(e.target.checked)} />
@@ -335,7 +346,7 @@ export function ImportDialog() {
           <TaskLine />
           {problem && <p role="alert">{problem}</p>}
           <Button className="primary" disabled={!!task || !url.trim()}>
-            导入选定片段
+            {full ? '导入完整视频' : '导入选定片段'}
           </Button>
         </form>
       )}

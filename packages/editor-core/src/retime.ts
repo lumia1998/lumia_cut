@@ -1,6 +1,6 @@
 import { averageSpeed, frame, lanes, SECOND, snapFrame, type Clip, type Project, type TimelineOperation } from '@lumia/core-schema'
-import { replace, uid } from './index'
-import { sourceBoundary, timelineTick } from './motion'
+import { replace, trimClipKeys, uid } from './index'
+import { fitLocalCurves, sourceBoundary, timelineTick } from './motion'
 
 type Playback = Extract<Clip, { kind: 'audio' | 'video' }>
 export function followMedia(project: Project, original: Playback, parts: Playback[], ripple = false) {
@@ -30,6 +30,7 @@ export function followMedia(project: Project, original: Playback, parts: Playbac
   for (const track of project.tracks.overlay) {
     for (const clip of track.clips) {
       if (clip.kind !== 'text' || !clip.caption) continue
+      if (clip.caption.sourceTrackId && clip.caption.sourceTrackId !== original.trackId) continue
       if (clip.start >= original.end && offsets.has(clip.caption.assetId)) {
         changes.push(replace({ ...clip, start: clip.start + delta, end: clip.end + delta }))
         continue
@@ -46,10 +47,10 @@ export function followMedia(project: Project, original: Playback, parts: Playbac
       const karaoke = clip.karaoke && {
         ...clip.karaoke,
         words: clip.karaoke.words.map((word) => {
-          const begin = position(clip.start + word.start, false)
-          const stop = position(clip.start + word.end, true)
+          const begin = position(clip.start + word.start - clip.in, false)
+          const stop = position(clip.start + word.end - clip.in, true)
           return { ...word, start: Math.max(0, Math.min(begin, stop) - start), end: Math.min(finish, Math.max(begin, stop)) - start }
-        }).filter((word) => word.end > word.start).sort((left, right) => left.start - right.start),
+        }).filter((word) => word.end > word.start),
       }
       changes.push(replace({ ...clip, start, end: finish, in: 0, out: finish - start, karaoke }))
     }
@@ -66,7 +67,7 @@ export function speedRamp(project: Project, clip: Playback, speeds: number[], se
     const speedCurve = { speeds, from: 0, to: 1 }
     const span = snapFrame(length / averageSpeed(speedCurve), project.fps)
     if (span < step) throw Error('变速后片段短于一帧')
-    const updated = { ...clip, speed: undefined, speedCurve, end: clip.start + span }
+    const updated = { ...fitLocalCurves(clip, span, project.fps), speed: undefined, speedCurve, end: clip.start + span }
     return [replace(updated), ...followMedia(project, clip, [updated], true)]
   }
   const count = Math.min(24, Math.floor(length / Math.max(step * Math.max(...speeds), SECOND * 0.15)))
@@ -98,6 +99,14 @@ export function speedRamp(project: Project, clip: Playback, speeds: number[], se
     }
     parts.push(part)
     cursor += span
+  }
+  // Stretch the complete envelope once, then sample each cut. Restarting it on
+  // each short part produces a visible jump and repeats volume changes.
+  const fitted = fitLocalCurves(clip, cursor - clip.start, project.fps)
+  for (const [index, part] of parts.entries()) {
+    if (fitted.volumeKeys?.length) part.volumeKeys = fitted.volumeKeys
+    if (fitted.kind === 'video' && fitted.mask?.keys?.length && part.kind === 'video') part.mask = fitted.mask
+    parts[index] = trimClipKeys(part, clip.start)
   }
   return [
     replace(parts[0]),

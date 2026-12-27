@@ -19,15 +19,25 @@
 .transcript,
 .config-list {
   overflow: auto;
+  scrollbar-gutter: stable;
   font-size: 13px;
   overscroll-behavior: contain;
 }
 .ai-scroll {
   flex: 1;
+  overflow-wrap: anywhere;
+}
+.ai-scroll > * { flex-shrink: 0; }
+.ai-scroll .style-apply-cta { min-width: 0; max-width: 100%; }
+.ai-scroll .review-actions { flex-wrap: wrap; }
+.copilot:has(.ai-quick-select) .ai-model-bar:has(.proto) .ai-quick-select {
+  order: 2;
+  flex-basis: 100%;
 }
 .ai-welcome {
   margin: auto 0;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 8px;
 }
 .ai-welcome h3 {
@@ -37,7 +47,11 @@
 }
 .suggestion {
   justify-content: flex-start;
-  height: 35px;
+  min-height: 35px;
+  height: auto;
+  white-space: normal;
+  text-align: left;
+  padding-block: 7px;
   background: var(--soft);
   color: var(--ink);
   padding-inline: 12px;
@@ -127,6 +141,24 @@
 .transcript details button:hover {
   color: var(--mint-11);
 }
+.transcript-words {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin: 4px 0 8px;
+}
+.transcript-words button {
+  min-width: 28px;
+  min-height: 28px;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  border-radius: 4px;
+}
+.transcript-words button[aria-pressed=true] {
+  background: color-mix(in srgb, var(--mint-11) 18%, transparent);
+  color: var(--mint-11);
+  box-shadow: inset 0 0 0 1px currentColor;
+}
 .utterance {
   padding-top: 8px;
   border-top: var(--line);
@@ -170,7 +202,7 @@
   content: '';
   position: absolute;
   inset: auto 8px 0;
-  border-block-end: 0.5px solid var(--mint-9);
+  border-block-end: 2px solid var(--mint-9);
 }
 .ai-config-grid.two-col {
   display: grid;
@@ -186,6 +218,28 @@
   display: flex;
   flex-direction: column;
   gap: 10px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.ai-config-col .button, .chatbox, .ai-model-bar, .ai-chip.magpie.action { flex-shrink: 0; }
+.ai-config-col select { text-overflow: ellipsis; }
+.ai-config-grid.two-col label:has(> select, > input:not([type='checkbox'],[type='radio'])) {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 5px;
+}
+.ai-config-grid.two-col .ai-config-col > .flex:has(> label.grow) { align-items: end; }
+.ai-config-col label.grow { min-width: 0; }
+.model-progress {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 4px 8px;
+  align-items: center;
+}
+.model-progress progress { grid-column: 1 / -1; width: 100%; height: 6px; }
+.ai-config-grid.two-col .ai-config-col > .flex:has(> label.grow) .button { height: 33px; }
+.copilot {
+  overflow-y: auto;
   min-width: 0;
 }
 .ai-config-grid.two-col .ai-config-col:first-child {
@@ -221,7 +275,7 @@
   inset-block: 2px;
   z-index: 3;
   pointer-events: none;
-  border: 0.5px dashed currentColor;
+  border: 1px dashed currentColor;
   background: var(--violet-4);
   color: var(--violet-12);
   opacity: 0.92;
@@ -339,8 +393,9 @@ hyperframes-player {
   color: var(--mint-9);
 }
 .keys .button {
-  min-width: 23px;
-  padding: 0 3px;
+  min-width: 28px;
+  height: 28px;
+  padding: 0 4px;
 }
 .keys .button[aria-pressed='true'] svg {
   fill: currentColor;
@@ -356,6 +411,7 @@ hyperframes-player {
 }
 .ai-model-bar {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 6px;
   min-width: 0;
@@ -394,6 +450,8 @@ hyperframes-player {
   color: var(--violet-11);
 }
 .ai-quick-select {
+  flex: 1 1 110px;
+  text-overflow: ellipsis;
   height: 26px;
   padding: 2px 8px;
   font-size: 12px;
@@ -406,8 +464,9 @@ hyperframes-player {
   padding: 10px 12px;
   border-radius: 8px;
   background: var(--teal-3);
-  border: 0.5px solid var(--teal-7);
+  border: 1px solid var(--teal-7);
 }
+.magpie-banner > .grow { min-width: 0; }
 .magpie-banner strong {
   display: block;
   font-size: 12px;
@@ -421,7 +480,7 @@ hyperframes-player {
   padding: 9px 11px;
   border-radius: 8px;
   background: var(--amber-3);
-  border: 0.5px solid var(--amber-7);
+  border: 1px solid var(--amber-7);
 }
 .magpie-empty p {
   color: var(--amber-11);
@@ -490,7 +549,7 @@ hyperframes-player {
   text-align: left;
   padding: 7px 9px;
   border-radius: 6px;
-  border: 0.5px solid transparent;
+  border: 1px solid transparent;
   background: var(--panel);
   color: var(--ink);
 }
@@ -566,7 +625,7 @@ hyperframes-player {
   height: 33px;
   padding-inline: 10px;
   background: linear-gradient(135deg, var(--teal-4), var(--violet-4));
-  border: 0.5px solid var(--teal-8);
+  border: 1px solid var(--teal-8);
   color: var(--mint-12);
   font-size: 12px;
   font-weight: 560;
@@ -598,7 +657,7 @@ hyperframes-player {
   color: var(--muted);
 }
 .bubble.streaming {
-  border: 0.5px dashed var(--teal-8);
+  border: 1px dashed var(--teal-8);
 }
 .review-line {
   display: flex;

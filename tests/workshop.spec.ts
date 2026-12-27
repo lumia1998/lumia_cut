@@ -1,20 +1,13 @@
 import { test, expect } from '@playwright/test'
-import { mkdir, unlink, symlink, readFile } from 'node:fs/promises'
+import { unlink, readFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import { button, launch, media, fixtures, loadAssets, selectOutput } from './helpers'
+import { button, launch, media, fixtures, loadAssets, selectOutput, useInstalledModels } from './helpers'
 
 test('skill creation, local clip, note, filter, mount, ZIP and re-import without source', async ({}, info) => {
   const dir = info.outputPath('skills')
   const [movie] = await fixtures(dir, 8, 720)
   const profile = join(dir, 'profile')
-  if (process.env.LUMIA_MODELS) {
-    await mkdir(join(profile, 'lumiacut'), { recursive: true })
-    await symlink(
-      join(process.env.APPDATA!, 'LumiaCut/lumiacut/models'),
-      join(profile, 'lumiacut/models'),
-      'junction',
-    )
-  }
+  if (process.env.LUMIA_MODELS) await useInstalledModels(profile)
   const { app, page } = await launch(profile)
   try {
     await button(page, '风格技能坊').click()
@@ -148,14 +141,7 @@ test('cover uploads, frame extraction, templates, PNG aspect ratios and local cu
   const dir = info.outputPath('cover')
   const [movie, image] = await fixtures(dir, 6, 720)
   const profile = join(dir, 'profile')
-  if (process.env.LUMIA_MODELS) {
-    await mkdir(join(profile, 'lumiacut'), { recursive: true })
-    await symlink(
-      join(process.env.APPDATA!, 'LumiaCut/lumiacut/models'),
-      join(profile, 'lumiacut/models'),
-      'junction',
-    )
-  }
+  if (process.env.LUMIA_MODELS) await useInstalledModels(profile)
   const { app, page } = await launch(profile)
   try {
     await loadAssets(app, page, [movie])

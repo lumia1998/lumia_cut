@@ -8,6 +8,8 @@ export * from './time'
 import { studioCommand, type StudioCommand, type StudioEvent } from './studio'
 export * from './studio'
 export * from './recipe'
+import { portrait, videoEffect, type FacePoint, type CubeLut, type StickerHint } from './visual'
+export * from './visual'
 
 export const id = z.string().regex(/^[a-zA-Z0-9_-]{1,80}$/)
 const title = z.string().trim().min(1).max(260)
@@ -56,6 +58,8 @@ const path = z
   .min(1)
   .max(32767)
   .refine((p) => !p.includes('\0'))
+export const mouthRate = 25
+const mouthSequence = z.string().min(1).max(86400 * mouthRate).regex(/^[0-4]+$/)
 export const asset = z.strictObject({
   id,
   name: title,
@@ -70,6 +74,8 @@ export const asset = z.strictObject({
   proxyPath: path.optional(),
   thumbnail: path.optional(),
   waveform: z.array(z.number().min(0).max(1)).max(2048).optional(),
+  // Source-time SAPI mouth poses. A dot leaves the frame to the energy detector.
+  visemes: z.string().min(1).max(86400 * mouthRate).regex(/^[0-4.]+$/).optional(),
   compoundSceneId: id.optional(),
   origin: z.strictObject({
     provider: z.string().max(80),
@@ -200,6 +206,7 @@ export const assistantSettings = z.strictObject({
   imageEndpoint: z.string().max(500).optional(),
   imageTransparent: z.boolean().optional(),
   hfMirror: z.string().max(300).optional(),
+  mattingDevice: z.union([z.literal('auto'), z.int().min(0).max(63)]).optional(),
   proxyUrl: z.string().max(300).optional(),
 })
 export type AssistantSettings = z.infer<typeof assistantSettings>
@@ -213,6 +220,9 @@ export interface ProviderProbe {
   models: string[]
   discovered?: DiscoveredModel[]
   imageModels?: DiscoveredModel[]
+  speechModels?: DiscoveredModel[]
+  speechError?: string
+  imageError?: string
   isMagpie?: boolean
   magpieEmpty?: boolean
   message?: string
@@ -240,13 +250,21 @@ export interface FontInfo {
   licenseFile?: string
   bundled: boolean
 }
+export interface ModelProgress {
+  stage: string
+  progress: number
+}
 export interface AiStatus {
   state: 'offline' | 'ready' | 'starting'
-  models: { name: string; ready: boolean; bytes: number }[]
+  models: { name: string; ready: boolean; bytes: number; downloaded?: number; integrity?: 'valid' | 'corrupt' | 'unchecked' }[]
+  modelDirectory?: string
+  devices?: { id: number; name: string; vram: number }[]
+  modelTask?: ModelProgress
   settings: AssistantSettings
   configured: string[]
   mcpPort?: number
   magpie?: ProviderProbe
+  magpieImage?: ProviderProbe
 }
 
 export const transform = z.strictObject({
@@ -280,9 +298,18 @@ export const transitionCatalog: Record<TransitionType, { label: string; defaultD
   'slide-left': { label: '推拉滑入', defaultDuration: Math.round(0.35 * SECOND) },
   zoom: { label: '缩放冲击', defaultDuration: Math.round(0.3 * SECOND) },
   glitch: { label: '故障闪烁', defaultDuration: Math.round(0.25 * SECOND) },
+  iris: { label: '圆形开幕', defaultDuration: 66000 },
+  diagonal: { label: '斜切擦除', defaultDuration: 54000 },
+  whip: { label: '甩镜横移', defaultDuration: 48000 },
+  'spin-zoom': { label: '旋转拉近', defaultDuration: 72000 },
+  pixelate: { label: '像素溶解', defaultDuration: 60000 },
+  'flash-blur': { label: '虚焦闪光', defaultDuration: 54000 },
+  blinds: { label: '百叶窗', defaultDuration: 66000 },
+  wave: { label: '波纹转场', defaultDuration: 72000 },
 }
 export const clipTransition = z.strictObject({
   type: transitionType,
+  bridge: z.boolean().optional(),
   durationTicks: ticks.positive().max(3 * SECOND),
 })
 export type ClipTransition = z.infer<typeof clipTransition>
@@ -450,8 +477,16 @@ export const fxCatalog = {
   zoom: { label: '推进', version: 1, duration: 84000 },
   rise: { label: '跃入', version: 1, duration: 60000 },
   spin: { label: '旋入', version: 1, duration: 66000 },
+  bounce: { label: '落下', version: 1, duration: 84000 },
+  swing: { label: '摇摆', version: 1, duration: 96000 },
+  stretch: { label: '拉伸', version: 1, duration: 48000 },
+  flip: { label: '翻页', version: 1, duration: 60000 },
+  focus: { label: '聚焦', version: 1, duration: 72000 },
+  stamp: { label: '盖章', version: 1, duration: 42000 },
+  wipe: { label: '展开', version: 1, duration: 78000 },
+  dash: { label: '疾驰', version: 1, duration: 54000 },
 } as const
-export const fxTemplate = z.enum(['pop', 'slide', 'pulse', 'zoom', 'rise', 'spin'])
+export const fxTemplate = z.enum(Object.keys(fxCatalog) as (keyof typeof fxCatalog)[])
 export const effect = z.strictObject({
   version: z.literal(1),
   template: fxTemplate,
@@ -512,41 +547,123 @@ export const karaokeWord = z.strictObject({
   end: ticks,
   text: z.string().max(80),
 })
+export const wordModes = {
+  classic: '逐字点亮', active: '跟读弹跳', type: '打字机', block: '荧光色块', underline: '跟读划线', focus: '聚焦当前词',
+} as const
+export const wordMode = z.enum(Object.keys(wordModes) as (keyof typeof wordModes)[])
+export type WordMode = z.infer<typeof wordMode>
+export const wordStyle = z.strictObject({ mode: wordMode, highlight: hexColor })
+export type WordStyle = z.infer<typeof wordStyle>
 export const clipKaraoke = z.strictObject({
   enabled: z.boolean(),
+  mode: wordMode.optional(),
   highlightColor: hexColor.default('#FFE600'),
   words: z.array(karaokeWord).max(160),
 })
 export type ClipKaraoke = z.infer<typeof clipKaraoke>
 
+export const bubbleTemplate = z.enum([
+  'comic', 'chat', 'cloud', 'neon', 'memo', 'ticket', 'fox', 'plum', 'tape', 'terminal', 'pixel',
+  'frame', 'stitch', 'warning', 'wave', 'frost', 'soda', 'seal',
+])
+export type BubbleTemplate = z.infer<typeof bubbleTemplate>
+export const bubbleCatalog = {
+  comic: { label: '漫画对白', sample: '真的假的', fill: '#fffdf3', accent: '#ffcd32', ink: '#191620' },
+  chat: { label: '薄荷聊天', sample: '出发吧', fill: '#99f5cf', accent: '#2aa98a', ink: '#103e37' },
+  cloud: { label: '心声云朵', sample: '想一想', fill: '#fff3f6', accent: '#f589ac', ink: '#82284d' },
+  neon: { label: '霓虹弹窗', sample: '高能时刻', fill: '#21183c', accent: '#ad8cff', ink: '#ffffff' },
+  memo: { label: '胶带便签', sample: '记下来', fill: '#fff2ac', accent: '#ff9071', ink: '#55382c' },
+  ticket: { label: '蓝调票根', sample: '今日限定', fill: '#2452cc', accent: '#96deff', ink: '#ffffff' },
+  fox: { label: '焦糖猫耳', sample: '喵呜', fill: '#ffba77', accent: '#af4327', ink: '#502516' },
+  plum: { label: '樱色手帐', sample: '春天到', fill: '#ffe5ed', accent: '#d75982', ink: '#6c2346' },
+  tape: { label: '胶片旁白', sample: '昨日重现', fill: '#222127', accent: '#eee8d9', ink: '#fffaf0' },
+  terminal: { label: '终端消息', sample: '连接成功', fill: '#112a28', accent: '#57edbe', ink: '#c0ffdd' },
+  pixel: { label: '像素弹框', sample: '新纪录', fill: '#7e5cca', accent: '#422977', ink: '#ffffff' },
+  frame: { label: '取景器', sample: '捕捉瞬间', fill: '#0c1528ce', accent: '#5bddeb', ink: '#f0f9ff' },
+  stitch: { label: '牛仔布贴', sample: '自由日', fill: '#365886', accent: '#d2e1fe', ink: '#f4f1e6' },
+  warning: { label: '警戒线', sample: '请注意', fill: '#ffdc37', accent: '#221d31', ink: '#221d31' },
+  wave: { label: '海盐波纹', sample: '去看海', fill: '#dcf8ff', accent: '#259ad3', ink: '#134563' },
+  frost: { label: '极光玻璃', sample: '晚安', fill: '#443879da', accent: '#bcebf7', ink: '#ffffff' },
+  soda: { label: '汽水泡泡', sample: '好清爽', fill: '#a8f5e3', accent: '#1686a3', ink: '#164653' },
+  seal: { label: '朱砂印章', sample: '已收到', fill: '#ad2935', accent: '#ffdec1', ink: '#fff2da' },
+} as const satisfies Record<BubbleTemplate, { label: string; sample: string; fill: string; accent: string; ink: string }>
+export const textBubble = z.strictObject({
+  template: bubbleTemplate,
+  tail: z.enum(['left', 'right', 'none']).optional(),
+  fill: hexColor.optional(),
+  accent: hexColor.optional(),
+})
+export type TextBubble = z.infer<typeof textBubble>
+export const keywordStyle = z.strictObject({
+  terms: z.array(z.string().trim().min(1).max(80)).min(1).max(40),
+  color: hexColor,
+})
+export function defaultTail(template: BubbleTemplate) {
+  return ['memo', 'ticket', 'tape', 'frame', 'stitch', 'warning', 'seal', 'terminal'].includes(template) ? 'none' : 'left'
+}
+
+export const textStyle = z.strictObject({
+  bubble: z.union([textBubble, z.strictObject({ template: z.literal('image'), assetId: id })]).optional(),
+  gradientColor: hexColor.optional(),
+  keywords: keywordStyle.optional(),
+  fontFamily: projectFont.optional(),
+  fontSize: z.int().min(12).max(240),
+  bold: z.boolean(),
+  color: palette,
+  hexColor: hexColor.optional(),
+  strokeColor: hexColor.optional(),
+  strokeWidth: z.number().min(0).max(24).optional(),
+  shadowColor: hexColor.optional(),
+  shadowBlur: z.number().min(0).max(40).optional(),
+  backgroundColor: hexColor.optional(),
+  letterSpacing: z.number().min(-4).max(40).optional(),
+  lineHeight: z.number().min(0.8).max(2.5).optional(),
+  align: z.enum(['left', 'center', 'right']),
+})
+export type TextStyle = z.infer<typeof textStyle>
+export const savedTextStyle = z.strictObject({
+  id,
+  label: z.string().trim().min(1).max(40),
+  style: textStyle,
+  timing: wordStyle.optional(),
+  imageHash: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+})
+export type SavedTextStyle = z.infer<typeof savedTextStyle>
+
+export const presenterStyle = z.enum(['host', 'cat', 'robot'])
+export type PresenterStyle = z.infer<typeof presenterStyle>
+export const presenterExpression = z.enum(['neutral', 'happy', 'surprised', 'serious', 'wink'])
+export type PresenterExpression = z.infer<typeof presenterExpression>
+export const presenter = z.strictObject({
+  style: presenterStyle,
+  expression: presenterExpression.optional(),
+  customAssetId: id.optional(),
+  // Five articulation states, sampled from the speech track in source time.
+  mouths: mouthSequence,
+})
+export function mouthAt(clip: Extract<Clip, { kind: 'shape' }>, tick: number) {
+  return Number(clip.presenter?.mouths[Math.floor(tick * mouthRate / SECOND)] ?? '0')
+}
+
 export const clip = z.discriminatedUnion('kind', [
-  base.extend({ kind: z.literal('video'), assetId: id, ...visualExtra, ...playbackExtra }),
+  base.extend({ kind: z.literal('effect'), fx: videoEffect }),
+  base.extend({ kind: z.literal('video'), assetId: id, portrait: portrait.optional(), ...visualExtra, ...playbackExtra }),
   base.extend({ kind: z.literal('audio'), assetId: id, ...playbackExtra }),
-  base.extend({ kind: z.literal('image'), assetId: id, ...visualExtra }),
+  base.extend({ kind: z.literal('image'), assetId: id, portrait: portrait.optional(), ...visualExtra }),
   base.extend({
     kind: z.literal('text'),
     effect: effect.optional(),
-    caption: z.strictObject({ assetId: id, segment: z.int().nonnegative() }).optional(),
+    caption: z.strictObject({ assetId: id, segment: z.int().nonnegative(), sourceTrackId: id.optional() }).optional(),
+    subtitle: z.literal(true).optional(),
     karaoke: clipKaraoke.optional(),
     version: z.literal(1),
     text: z.string().max(500),
-    fontFamily: projectFont.optional(),
-    fontSize: z.int().min(12).max(240),
-    bold: z.boolean(),
-    color: palette,
-    hexColor: hexColor.optional(),
-    strokeColor: hexColor.optional(),
-    strokeWidth: z.number().min(0).max(24).optional(),
-    shadowColor: hexColor.optional(),
-    shadowBlur: z.number().min(0).max(40).optional(),
-    backgroundColor: hexColor.optional(),
-    letterSpacing: z.number().min(-4).max(40).optional(),
-    lineHeight: z.number().min(0.8).max(2.5).optional(),
-    align: z.enum(['left', 'center', 'right']),
+    ...textStyle.shape,
     ...visualExtra,
   }),
   base.extend({
     kind: z.literal('shape'),
+    presenter: presenter.optional(),
     adjustment: z.boolean().optional(),
     version: z.literal(1),
     shape: z.enum(['rectangle', 'ellipse']),
@@ -556,7 +673,18 @@ export const clip = z.discriminatedUnion('kind', [
   }),
 ])
 export type Clip = z.infer<typeof clip>
-export const kind = z.enum(['video', 'image', 'text', 'shape', 'audio'])
+export type PictureClip = Extract<Clip, { kind: 'image' | 'video' }>
+export type EffectClip = Extract<Clip, { kind: 'effect' }>
+export type TextClip = Extract<Clip, { kind: 'text' }>
+export function isSubtitle(clip: Clip) {
+  return clip.kind === 'text' && Boolean(clip.caption || clip.subtitle)
+}
+export function karaokeStops(clip: TextClip) {
+  if (!clip.karaoke?.enabled) return []
+  const stops = clip.karaoke.words.flatMap((word) => [word.start, word.end])
+  return [...new Set(stops)].filter((at) => at > clip.in && at < clip.out).sort((a, b) => a - b)
+}
+export const kind = z.enum(['video', 'image', 'text', 'shape', 'audio', 'effect'])
 export type Kind = z.infer<typeof kind>
 export function trackKind(kind: Kind) {
   return kind === 'image' ? 'video' : kind
@@ -570,6 +698,7 @@ export const track = z.strictObject({
   hidden: z.boolean(),
   muted: z.boolean(),
   locked: z.boolean(),
+  keepEmpty: z.boolean().optional(),
   clips: z.array(clip),
 })
 export type Track = z.infer<typeof track>
@@ -589,6 +718,22 @@ export const bookmark = z.strictObject({
 export type Bookmark = z.infer<typeof bookmark>
 export const scene = z.strictObject({ id, name: title, tracks, bookmarks: z.array(bookmark) })
 export type Scene = z.infer<typeof scene>
+export const sceneTemplate = z.strictObject({
+  scene,
+  sources: z.array(z.strictObject({ id, kind: asset.shape.kind, hash: asset.shape.hash.optional(), name: title })),
+}).transform((template) => {
+  // Early v9 templates stored the presenter reference without its image slot or hash.
+  const ids = new Set(template.sources.map((slot) => slot.id))
+  for (const clip of allClips(template.scene.tracks)) {
+    if (clip.kind !== 'shape') continue
+    const image = clip.presenter?.customAssetId
+    if (!image || ids.has(image)) continue
+    template.sources.push({ id: image, kind: 'image', name: '自定义角色 ' + (ids.size + 1) })
+    ids.add(image)
+  }
+  return template
+})
+export type SceneTemplate = z.infer<typeof sceneTemplate>
 export const exchangeFormat = z.enum(['otio', 'fcpxml', 'jianying'])
 export type ExchangeFormat = z.infer<typeof exchangeFormat>
 export const timelinePreview = z.strictObject({
@@ -618,7 +763,7 @@ export const settings = z.strictObject({
   proxy: proxySize,
   background: canvasBg.optional(),
 })
-export const schemaVersion = 6
+export const schemaVersion = 9
 const document = z.strictObject({
   schemaVersion: z.literal(schemaVersion),
   id,
@@ -690,6 +835,10 @@ function validateProject(p: Project, ctx: z.RefinementCtx) {
         unique(c.id)
         if (c.kind === 'audio' && c.keyframes?.length) fail('音轨无法使用画面关键帧')
         if (c.kind === 'text' && c.effect && c.out > 7200000) fail('单个动效最长 60 秒')
+        if (c.kind === 'text' && c.bubble?.template === 'image' && sources.get(c.bubble.assetId)?.kind !== 'image')
+          fail('气泡底图需要工程中的图片素材')
+        if (c.kind === 'shape' && c.presenter?.customAssetId && sources.get(c.presenter.customAssetId)?.kind !== 'image')
+          fail('数字人自定义形象需要工程中的图片素材')
         if (lane.id !== c.trackId || lane.kind !== trackKind(c.kind)) fail('片段与轨道不匹配')
         const ramp = 'speedCurve' in c ? c.speedCurve : undefined
         const spd = ramp ? averageSpeed(ramp) : 'speed' in c && c.speed ? c.speed : 1
@@ -742,7 +891,8 @@ export function migrateProject(value: unknown): Project {
     value &&
     typeof value === 'object' &&
     'schemaVersion' in value &&
-    (value.schemaVersion === 3 || value.schemaVersion === 4 || value.schemaVersion === 5)
+    (value.schemaVersion === 3 || value.schemaVersion === 4 || value.schemaVersion === 5 ||
+      value.schemaVersion === 6 || value.schemaVersion === 7 || value.schemaVersion === 8)
   ) {
     return project.parse({ ...value, schemaVersion })
   }
@@ -753,6 +903,8 @@ export const operation = z.discriminatedUnion('type', [
   z.strictObject({ type: z.literal('builtinSound'), soundId, at: ticks, gainDb: z.number().min(-48).max(0) }),
   z.strictObject({
     type: z.literal('generateSticker'),
+    placement: z.strictObject({ duration: ticks.positive(), x: z.number().min(-1).max(1),
+      y: z.number().min(-1).max(1), scale: z.number().min(.05).max(1) }).optional(),
     prompt: z.string().trim().min(1).max(2000),
     provider: z.enum(['openai', 'gemini', 'magpie']),
     model: z.string().max(512).optional(),
@@ -768,6 +920,7 @@ export const operation = z.discriminatedUnion('type', [
   z.strictObject({ type: z.literal('relink'), id, asset }),
   z.strictObject({ type: z.literal('transcript'), record: transcript }),
   z.strictObject({ type: z.literal('addTrack'), track, index: z.int().nonnegative().optional() }),
+  z.strictObject({ type: z.literal('removeEmptyTrack'), id }),
   z.strictObject({ type: z.literal('mix'), id, gain: z.number().min(0).max(2), pan: z.number().min(-1).max(1), solo: z.boolean() }),
   z.strictObject({
     type: z.literal('track'),
@@ -804,12 +957,15 @@ export const proposal = z.strictObject({
 })
 export type PatchProposal = z.infer<typeof proposal>
 export const exportOptions = z.strictObject({
-  codec: z.enum(['h264', 'hevc']).optional(),
+  codec: z.enum(['h264', 'hevc', 'av1']).optional(),
+  bitDepth: z.union([z.literal(8), z.literal(10)]).optional(),
   resolution: size,
   fps: projectRate,
   bitrate: z.int().min(1).max(100),
   audio: z.boolean(),
   hardware: z.boolean(),
+}).refine((o) => o.bitDepth !== 10 || o.codec === 'hevc' || o.codec === 'av1', {
+  message: '10 位输出需要 HEVC 或 AV1', path: ['bitDepth'],
 })
 export type ExportOptions = z.infer<typeof exportOptions>
 export const still = z.strictObject({
@@ -823,6 +979,8 @@ export const still = z.strictObject({
 export type Still = z.infer<typeof still>
 export const job = z.strictObject({
   id,
+  projectId: id.optional(),
+  restoredIds: z.array(id).optional(),
   kind: z.enum(['import', 'export']),
   status: z.enum(['queued', 'running', 'cancelled', 'succeeded', 'failed']),
   stage: z.string(),
@@ -835,10 +993,63 @@ export const job = z.strictObject({
 })
 export type Job = z.infer<typeof job>
 
+// Persist only resumable state. Encoder IDs and progress belong to one process.
+const queueEntry = z.strictObject({
+  id,
+  sceneId: id,
+  sceneName: title,
+  status: job.shape.status,
+  output: path.optional(),
+  error: z.string().optional(),
+})
+export const exportQueue = z.strictObject({
+  projectId: id,
+  folder: z.union([z.literal(''), path]),
+  paused: z.boolean(),
+  options: exportOptions,
+  items: z.array(queueEntry),
+}).refine((queue) => new Set(queue.items.map((item) => item.id)).size === queue.items.length)
+export type ExportQueue = z.infer<typeof exportQueue>
+
+export interface OpenedProject {
+  project: Project
+  warning?: string
+  missing: string[]
+  recovery?: RecoveryInfo
+  queue?: ExportQueue
+}
+
+export const storageCategory = z.enum(['proxies', 'thumbnails', 'renders', 'models'])
+export type StorageCategory = z.infer<typeof storageCategory>
+export type StorageStats = Record<StorageCategory, { count: number; bytes: number; removable: number }>
+export interface SnapshotInfo {
+  name: string
+  revision: number
+  updatedAt: string
+}
+export interface RecoveryInfo {
+  project: Project
+  savedAt: string
+}
+
 const serviceName = z.enum(['openai', 'anthropic', 'gemini', 'magpie', 'freesound', 'pixabay', 'pexels'])
 export type ServiceName = z.infer<typeof serviceName>
 
 export const request = {
+  localVoices: z.tuple([]),
+  speechMouths: z.tuple([id]),
+  cacheInfo: z.tuple([z.union([z.boolean(), z.array(storageCategory)])]),
+  relinkFolder: z.tuple([project]),
+  checkpoint: z.tuple([project]),
+  restoreRecovery: z.tuple([id, z.int().nonnegative()]),
+  discardRecovery: z.tuple([]),
+  snapshots: z.tuple([]),
+  restoreSnapshot: z.tuple([z.string().regex(/^[0-9]{16}\.json$/)]),
+  diskSpace: z.tuple([path.optional()]),
+  exportFolder: z.tuple([]),
+  exportScene: z.tuple([path, project, exportOptions, z.array(still)]),
+  saveExportQueue: z.tuple([exportQueue]),
+  revealExport: z.tuple([id.optional()]),
   compound: z.tuple([project, z.array(still)]),
   planStyle: z.tuple([project, id, z.array(id), z.number().min(0.5).max(1.5), styleTuning.optional()]),
   exportTimeline: z.tuple([id, project, exchangeFormat]),
@@ -850,6 +1061,8 @@ export const request = {
   ai: z.tuple([aiInput]),
   stopAi: z.tuple([id]),
   aiStatus: z.tuple([z.boolean()]),
+  manageModel: z.tuple([z.enum(['prepare-model', 'verify-model', 'move-models']), z.string().max(80)]),
+  stopModel: z.tuple([]),
   subtitles: z.tuple([z.enum(['srt', 'ass']), project, id]),
   preferences: z.tuple([assistantSettings]),
   context: z.tuple([project, editorContext]),
@@ -868,6 +1081,7 @@ export const request = {
     z
       .strictObject({
         transparent: z.boolean().optional(),
+        backgroundMode: z.enum(['transparent', 'cutout', 'original']).optional(),
         model: z.string().max(512).optional(),
         protocol: imageApiProtocol.optional(),
       })
@@ -890,6 +1104,9 @@ export const request = {
   useBuiltinSfx: z.tuple([id, proxySize]),
   freezeFrame: z.tuple([id, ticks, proxySize]),
   pickLut: z.tuple([]),
+  readLut: z.tuple([path]),
+  trackFace: z.tuple([id, ticks, ticks]),
+  suggestStickers: z.tuple([z.array(z.strictObject({ assetId: id, at: ticks })).min(1).max(12)]),
   pickSubtitles: z.tuple([]),
   detectScenes: z.tuple([id, z.number().min(0.1).max(0.8).optional()]),
   stabilizeAsset: z.tuple([id, z.enum(['low', 'medium', 'high']), proxySize]),
@@ -947,6 +1164,9 @@ export interface Desktop {
   ai(input: AiInput): Promise<string>
   stopAi(id: string): Promise<void>
   aiStatus(start: boolean): Promise<AiStatus>
+  manageModel(action: 'prepare-model' | 'verify-model' | 'move-models', name: string): Promise<void>
+  stopModel(): Promise<void>
+  onModelProgress(listener: (value: ModelProgress | null) => void): () => void
   preferences(settings: AssistantSettings): Promise<AiStatus>
   subtitles(format: 'srt' | 'ass', project: Project, assetId: string): Promise<boolean>
   context(project: Project, context: z.infer<typeof editorContext>): Promise<void>
@@ -965,21 +1185,29 @@ export interface Desktop {
     provider: 'openai' | 'gemini' | 'magpie',
     prompt: string,
     height: ProxySize,
-    options?: { transparent?: boolean; model?: string; protocol?: ImageApiProtocol },
+    options?: {
+      transparent?: boolean
+      backgroundMode?: 'transparent' | 'cutout' | 'original'
+      model?: string
+      protocol?: ImageApiProtocol
+    },
   ): Promise<string>
   thumbnail(rect: { x: number; y: number; width: number; height: number }): Promise<string>
   onAi(listener: (job: AiJob) => void): () => void
   onProposal(listener: (proposal: PatchProposal) => void): () => void
   onVoice(listener: (down: boolean) => void): () => void
-  open(): Promise<{ project: Project; warning?: string; missing: string[] }>
+  open(): Promise<OpenedProject>
   listProjects(): Promise<ProjectSummary[]>
-  createProject(name?: string, size?: CanvasSize): Promise<{ project: Project; missing: string[] }>
-  switchProject(id: string): Promise<{ project: Project; warning?: string; missing: string[] }>
+  createProject(name?: string, size?: CanvasSize): Promise<OpenedProject>
+  switchProject(id: string): Promise<OpenedProject>
   deleteProject(id: string): Promise<ProjectSummary[]>
   builtinSfx(): Promise<BuiltinSfxItem[]>
   useBuiltinSfx(id: string, height: ProxySize): Promise<MediaAsset>
   freezeFrame(assetId: string, tick: number, height: ProxySize): Promise<MediaAsset>
   pickLut(): Promise<{ path: string; name: string } | null>
+  readLut(file: string): Promise<CubeLut>
+  trackFace(assetId: string, start: number, end: number): Promise<FacePoint[]>
+  suggestStickers(frames: { assetId: string; at: number }[]): Promise<StickerHint[]>
   pickSubtitles(): Promise<{ name: string; content: string } | null>
   detectScenes(assetId: string, threshold?: number): Promise<number[]>
   stabilizeAsset(assetId: string, level: 'low' | 'medium' | 'high', height: ProxySize): Promise<string>
@@ -1009,6 +1237,20 @@ export interface Desktop {
   fonts(): Promise<FontInfo[]>
   licenses(): Promise<{ title: string; license: string; text: string }[]>
   ready(): Promise<void>
+  localVoices(): Promise<string[]>
+  speechMouths(assetId: string): Promise<string>
+  cacheInfo(clean: boolean | StorageCategory[]): Promise<StorageStats>
+  relinkFolder(p: Project): Promise<{ id: string; asset: MediaAsset }[] | null>
+  checkpoint(p: Project): Promise<void>
+  restoreRecovery(projectId: string, revision: number): Promise<OpenedProject>
+  discardRecovery(): Promise<void>
+  snapshots(): Promise<SnapshotInfo[]>
+  restoreSnapshot(name: string): Promise<OpenedProject>
+  diskSpace(folder?: string): Promise<{ freeBytes: number; path: string }>
+  exportFolder(): Promise<string | null>
+  exportScene(folder: string, project: Project, options: ExportOptions, layers: Still[]): Promise<string>
+  saveExportQueue(queue: ExportQueue): Promise<void>
+  revealExport(itemId?: string): Promise<void>
   save(p: Project, important: boolean): Promise<void>
   importMedia(files: File[], height: ProxySize): Promise<string | null>
   restoreMedia(ids: string[]): Promise<string>

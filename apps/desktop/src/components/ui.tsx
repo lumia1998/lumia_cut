@@ -1,7 +1,7 @@
 import * as Dialog from '@radix-ui/react-dialog'
 import { Slot } from '@radix-ui/react-slot'
 import { X, type LucideIcon } from 'lucide-react'
-import type { ComponentProps, ReactNode } from 'react'
+import { useLayoutEffect, useRef, type ComponentProps, type ReactNode } from 'react'
 import { set } from '../features/editor/state'
 
 export function Button({
@@ -17,17 +17,80 @@ export function Tool({
   label,
   size = 16,
   children,
+  className = '',
   ...props
 }: ComponentProps<'button'> & {
   icon: LucideIcon
   label: string
   size?: number
 }) {
+  const iconOnly = children === undefined || children === null || children === false
   return (
-    <Button type="button" title={label} aria-label={label} {...props}>
+    <Button
+      type="button"
+      title={label}
+      aria-label={label}
+      className={(className ? className + ' ' : '') + (iconOnly ? 'icon-only' : '')}
+      {...props}
+    >
       <Icon size={size} />
       {children}
     </Button>
+  )
+}
+export function ContextMenu({
+  label,
+  position,
+  onClose,
+  children,
+}: {
+  label: string
+  position: { x: number; y: number } | null
+  onClose: () => void
+  children: ReactNode
+}) {
+  const ref = useRef<HTMLDivElement>(null)
+  useLayoutEffect(() => {
+    const menu = ref.current
+    if (!menu || !position) return
+    if (!menu.matches(':popover-open')) menu.showPopover()
+    const place = () => {
+      menu.style.left = '8px'
+      menu.style.top = '8px'
+      const { width, height } = menu.getBoundingClientRect()
+      menu.style.left = Math.max(8, Math.min(innerWidth - width - 8, position.x)) + 'px'
+      menu.style.top = Math.max(8, Math.min(innerHeight - height - 8, position.y)) + 'px'
+    }
+    place()
+    menu.querySelector<HTMLButtonElement>('button:enabled')?.focus({ preventScroll: true })
+    window.addEventListener('resize', place)
+    return () => window.removeEventListener('resize', place)
+  }, [position])
+  if (!position) return null
+  return (
+    <div
+      ref={ref}
+      popover="auto"
+      className="context-menu"
+      role="menu"
+      aria-label={label}
+      onToggle={(event) => {
+        if (!event.currentTarget.matches(':popover-open')) onClose()
+      }}
+      onKeyDown={(event) => {
+        if (!['ArrowUp', 'ArrowDown', 'Home', 'End'].includes(event.key)) return
+        event.preventDefault()
+        const items = [...event.currentTarget.querySelectorAll<HTMLButtonElement>('button:enabled')]
+        const current = items.indexOf(document.activeElement as HTMLButtonElement)
+        const step = event.key === 'ArrowUp' ? -1 : 1
+        let next = (current + step + items.length) % items.length
+        if (event.key === 'Home') next = 0
+        if (event.key === 'End') next = items.length - 1
+        items[next]?.focus()
+      }}
+    >
+      {children}
+    </div>
   )
 }
 export function Modal({

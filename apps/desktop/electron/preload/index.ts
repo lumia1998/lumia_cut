@@ -1,4 +1,5 @@
 import { contextBridge, ipcRenderer, webUtils } from 'electron'
+import './render'
 import { request, type Desktop, type Job } from '@lumia/core-schema'
 
 function invoke(name: keyof typeof request, ...params: unknown[]) {
@@ -11,6 +12,20 @@ function listen<T>(name: string, listener: (payload: T) => void) {
   return () => ipcRenderer.off(name, handler)
 }
 const api: Desktop = {
+  localVoices: () => invoke('localVoices'),
+  speechMouths: (id) => invoke('speechMouths', id),
+  cacheInfo: (clean) => invoke('cacheInfo', clean),
+  relinkFolder: (project) => invoke('relinkFolder', project),
+  checkpoint: (project) => invoke('checkpoint', project),
+  restoreRecovery: (projectId, revision) => invoke('restoreRecovery', projectId, revision),
+  discardRecovery: () => invoke('discardRecovery'),
+  snapshots: () => invoke('snapshots'),
+  restoreSnapshot: (name) => invoke('restoreSnapshot', name),
+  diskSpace: (folder) => invoke('diskSpace', folder),
+  exportFolder: () => invoke('exportFolder'),
+  exportScene: (folder, project, options, layers) => invoke('exportScene', folder, project, options, layers),
+  saveExportQueue: (queue) => invoke('saveExportQueue', queue),
+  revealExport: (itemId) => invoke('revealExport', itemId),
   compound: (project, layers) => invoke('compound', project, layers),
   planStyle: (project, skill, selected, strength, tuning) => invoke('planStyle', project, skill, selected, strength, tuning),
   exportTimeline: (id, p, format) => invoke('exportTimeline', id, p, format),
@@ -23,6 +38,9 @@ const api: Desktop = {
   ai: (input) => invoke('ai', input),
   stopAi: (id) => invoke('stopAi', id),
   aiStatus: (start) => invoke('aiStatus', start),
+  manageModel: (action, name) => invoke('manageModel', action, name),
+  stopModel: () => invoke('stopModel'),
+  onModelProgress: (listener) => listen('lumia:modelProgress', listener),
   preferences: (config) => invoke('preferences', config),
   subtitles: (format, project, id) => invoke('subtitles', format, project, id),
   context: (project, context) => invoke('context', project, context),
@@ -49,6 +67,9 @@ const api: Desktop = {
   useBuiltinSfx: (id, height) => invoke('useBuiltinSfx', id, height),
   freezeFrame: (assetId, tick, height) => invoke('freezeFrame', assetId, tick, height),
   pickLut: () => invoke('pickLut'),
+  readLut: (file) => invoke('readLut', file),
+  trackFace: (assetId, start, end) => invoke('trackFace', assetId, start, end),
+  suggestStickers: (frames) => invoke('suggestStickers', frames),
   pickSubtitles: () => invoke('pickSubtitles'),
   detectScenes: (assetId, threshold) => invoke('detectScenes', assetId, threshold),
   stabilizeAsset: (assetId, level, height) => invoke('stabilizeAsset', assetId, level, height),

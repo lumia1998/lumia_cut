@@ -46,6 +46,8 @@ LumiaCut 默认使用 OPPO Sans 4.0。内置合成音效按 CC0 提供。工坊�
 | `demucs` | `smank/htdemucs-onnx` | `fb1fd25aa626` | MIT License（原模型 Meta Research / Demucs） |
 | `clap` | `laion/clap-htsat-unfused` | `8fa0f1c6d043` | Apache-2.0（LAION-AI CLAP） |
 | `birefnet` | `onnx-community/BiRefNet_lite-ONNX` | `de15b22ba131` | MIT License（原模型 ZhengPeng7 / BiRefNet） |
+| `modnet` | `Xenova/modnet` | `fa2fa546052f` | Apache-2.0（人像抠像，ONNX Runtime DirectML 推理） |
+| `yunet` | `opencv/face_detection_yunet` | `3cc26e7f1014` | MIT License（YuNet 人脸检测，按需下载） |
 | `punkt` | `RedHatAI/nltk-punkt-tab` | `c677a47506d0` | Apache-2.0（NLTK Punkt 分句表） |
 | `qwen` | `Qwen/Qwen2.5-0.5B-Instruct` | `7ae557604adf` | Apache-2.0（Alibaba Qwen Team） |
 | `sensevoice` | `csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17` | `2365baeacb50` | FunASR Model License v1.1（原模型 FunAudioLLM/SenseVoiceSmall；ONNX 转换 csukuangfj） |

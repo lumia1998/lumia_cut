@@ -4,13 +4,18 @@ export * from './motion'
 export * from './distill'
 export * from './stylePlan'
 export * from './retime'
+export * from './visual'
+export * from './packaging'
+export * from './production'
 import { followMedia } from './retime'
-import { sourceBoundary } from './motion'
+import { fitLocalCurves, linearKeyValue, maskKeyAt, sourceBoundary } from './motion'
 import {
   SECOND,
   allClips,
+  bubbleCatalog,
   frame,
   initialTransform,
+  isSubtitle,
   lanes,
   project,
   proposal,
@@ -24,6 +29,8 @@ import {
   type PatchProposal,
   type Project,
   type SceneTracks,
+  type TextClip,
+  type TextStyle,
   type TimelineOperation as Op,
   type Track,
 } from '@lumia/core-schema'
@@ -96,6 +103,14 @@ function execute(p: Project, op: Op) {
         p.tracks.overlay.splice(firstText < 0 ? p.tracks.overlay.length : firstText, 0, op.track)
       }
       break
+    case 'removeEmptyTrack': {
+      const lane = editable(required(list.find((t) => t.id === op.id)))
+      if (lane.id === p.tracks.main.id) throw Error('主轨道必须保留')
+      if (lane.clips.length) throw Error('仅可删除空轨道')
+      const group = lane.kind === 'audio' ? p.tracks.audio : p.tracks.overlay
+      group.splice(group.indexOf(lane), 1)
+      break
+    }
     case 'track': {
       const lane = required(list.find((t) => t.id === op.id))
       lane[op.field] = op.value
@@ -161,6 +176,10 @@ function execute(p: Project, op: Op) {
         for (const clip of allClips(scene.tracks)) {
           if ('assetId' in clip && clip.assetId === op.id) clip.assetId = op.asset.id
           if (clip.kind === 'text' && clip.caption?.assetId === op.id) clip.caption.assetId = op.asset.id
+          if (clip.kind === 'text' && clip.bubble?.template === 'image' && clip.bubble.assetId === op.id)
+            clip.bubble.assetId = op.asset.id
+          if (clip.kind === 'shape' && clip.presenter?.customAssetId === op.id)
+            clip.presenter.customAssetId = op.asset.id
         }
       }
       break
@@ -169,12 +188,29 @@ function execute(p: Project, op: Op) {
       required(p.assets.find((a) => a.id === op.id))
       p.assets = p.assets.filter((a) => a.id !== op.id)
       p.transcripts = p.transcripts.filter((t) => t.assetId !== op.id)
-      const stripTrack = (t: Track) => {
-        t.clips = t.clips.filter((c) => !('assetId' in c && c.assetId === op.id))
-      }
-      lanes(p.tracks).forEach(stripTrack)
-      for (const s of p.otherScenes) {
-        lanes(s.tracks).forEach(stripTrack)
+      for (const scene of [p, ...p.otherScenes]) {
+        for (const lane of lanes(scene.tracks)) {
+          lane.clips = lane.clips.filter((clip) => {
+            if ('assetId' in clip && clip.assetId === op.id) {
+              editable(lane)
+              return false
+            }
+            if (clip.kind === 'text' && clip.caption?.assetId === op.id) {
+              editable(lane)
+              clip.subtitle = true
+              delete clip.caption
+            }
+            if (clip.kind === 'text' && clip.bubble?.template === 'image' && clip.bubble.assetId === op.id) {
+              editable(lane)
+              delete clip.bubble
+            }
+            if (clip.kind === 'shape' && clip.presenter?.customAssetId === op.id) {
+              editable(lane)
+              delete clip.presenter.customAssetId
+            }
+            return true
+          })
+        }
       }
       break
     }
@@ -248,8 +284,8 @@ export function apply(p: Project, input: PatchProposal): Project {
   const updated = produce(p, (draft) => {
     change.operations.forEach((op) => execute(draft, op))
     if (change.operations.some((op) => op.type === 'remove' || op.type === 'replace')) {
-      draft.tracks.audio = draft.tracks.audio.filter((t) => t.clips.length || t.locked)
-      draft.tracks.overlay = draft.tracks.overlay.filter((t) => t.clips.length || t.locked)
+      draft.tracks.audio = draft.tracks.audio.filter((t) => t.clips.length || t.locked || t.keepEmpty)
+      draft.tracks.overlay = draft.tracks.overlay.filter((t) => t.clips.length || t.locked || t.keepEmpty)
     }
     draft.revision++
   })
@@ -346,7 +382,8 @@ export function dropPosition(
     const row = Math.max(main + 1, Math.min(rows.length, boundary))
     return { row, index: row - main - 1 }
   }
-  const defaultRow = type === 'text' ? 0 : rows.filter((t) => t.kind === 'text').length
+  const defaultRow = type === 'text' ? 0 :
+    rows.filter((t) => t.kind === 'text' || (type !== 'effect' && t.kind === 'effect')).length
   const row = Math.max(
     0,
     Math.min(main, spot.boundary ?? (target >= 0 && target <= main ? target : defaultRow)),
@@ -376,7 +413,7 @@ export function dropClip(p: Project, clip: Clip, spot: DropSpot): Op[] {
 
 export function insert(
   p: Project,
-  source: MediaAsset | 'text' | 'shape',
+  source: MediaAsset | 'text' | 'shape' | 'effect',
   at: number,
   spot?: DropSpot,
   lengthTicks?: number,
@@ -398,7 +435,9 @@ export function insert(
     transform: { ...initialTransform },
   }
   let item: Clip
-  if (source === 'text') {
+  if (source === 'effect') {
+    item = { ...base, kind: 'effect', fx: { type: 'bloom', intensity: 0.65, speed: 1, fade: 0 } }
+  } else if (source === 'text') {
     item = {
       ...base,
       version: 1,
@@ -446,7 +485,7 @@ export function setClipSpeed(p: Project, c: Clip, speed: number, reversed?: bool
   const step = frame(p.fps)
   const span = clamped === 1 ? c.out - c.in : Math.max(step, snapFrame(Math.round((c.out - c.in) / clamped), p.fps))
   const updated: Clip = {
-    ...c,
+    ...fitLocalCurves(c, span, p.fps),
     end: c.start + span,
     speed: clamped === 1 ? undefined : clamped,
     speedCurve: undefined,
@@ -455,28 +494,98 @@ export function setClipSpeed(p: Project, c: Clip, speed: number, reversed?: bool
   return [...dropClip(p, updated, { trackId: c.trackId }), ...followMedia(p, c, [updated])]
 }
 
-export type SubtitleStylePatch = Partial<
-  Pick<
-    Extract<Clip, { kind: 'text' }>,
-    | 'fontFamily'
-    | 'fontSize'
-    | 'bold'
-    | 'color'
-    | 'hexColor'
-    | 'strokeColor'
-    | 'strokeWidth'
-    | 'shadowColor'
-    | 'shadowBlur'
-    | 'backgroundColor'
-    | 'align'
-  >
->
+export type SubtitleStylePatch = Partial<TextStyle>
+
+export function bubbleStyle(bubble: NonNullable<TextClip['bubble']>): SubtitleStylePatch {
+  return {
+    bubble,
+    hexColor: bubble.template === 'image' ? '#191620' : bubbleCatalog[bubble.template].ink,
+    backgroundColor: undefined,
+    gradientColor: undefined,
+    strokeWidth: 0,
+    shadowBlur: 0,
+  }
+}
+
+export function subtitleStyle(clip: TextStyle): TextStyle {
+  return {
+    fontFamily: clip.fontFamily,
+    fontSize: clip.fontSize,
+    bold: clip.bold,
+    color: clip.color,
+    hexColor: clip.hexColor,
+    strokeColor: clip.strokeColor,
+    strokeWidth: clip.strokeWidth,
+    shadowColor: clip.shadowColor,
+    shadowBlur: clip.shadowBlur,
+    backgroundColor: clip.backgroundColor,
+    bubble: clip.bubble,
+    gradientColor: clip.gradientColor,
+    keywords: clip.keywords,
+    letterSpacing: clip.letterSpacing,
+    lineHeight: clip.lineHeight,
+    align: clip.align,
+  }
+}
+
+export function editableTexts(p: Project, captionsOnly = true) {
+  return p.tracks.overlay.flatMap((track) => track.locked ? [] : track.clips).filter(
+    (c): c is TextClip => c.kind === 'text' && (!captionsOnly || isSubtitle(c)),
+  )
+}
 
 export function batchSubtitleStyle(p: Project, style: SubtitleStylePatch, captionsOnly = true): Op[] {
-  const texts = allClips(p.tracks).filter(
-    (c): c is Extract<Clip, { kind: 'text' }> => c.kind === 'text' && (!captionsOnly || !!c.caption),
-  )
-  return texts.map((clip) => replace({ ...clip, ...style }))
+  return editableTexts(p, captionsOnly).map((clip) => replace({ ...clip, ...style }))
+}
+
+// Terms are literal text. The longest match at a given position wins.
+export function keywordRanges(clip: TextClip) {
+  const ranges: { from: number; to: number }[] = []
+  if (!clip.keywords) return ranges
+  const terms = [...clip.keywords.terms].sort((a, b) => b.length - a.length)
+  let from = 0
+  while (from < clip.text.length) {
+    const match = terms.find((term) => clip.text.startsWith(term, from))
+    if (!match) {
+      from++
+      continue
+    }
+    const to = from + match.length
+    ranges.push({ from, to })
+    from = to
+  }
+  return ranges
+}
+
+// Volume keys are ordered by the project schema and measured from the clip's timeline start.
+export function volumeFactorAt(keys: { at: number; value: number }[] | undefined, local: number): number {
+  return linearKeyValue(keys, local, 1)
+}
+
+function trimLocalKeys<T extends { at: number }>(keys: T[], start: number, end: number, sample: (at: number) => T) {
+  const first = keys[0]
+  const last = keys[keys.length - 1]
+  if (end < first.at || start > last.at) return [{ ...sample(start), at: 0 }]
+  const kept = keys.filter((key) => key.at >= start && key.at <= end)
+  if (first.at < start && kept[0]?.at !== start) kept.unshift(sample(start))
+  if (last.at > end && kept.at(-1)?.at !== end) kept.push(sample(end))
+  return kept.map((key) => ({ ...key, at: key.at - start }))
+}
+
+export function trimClipKeys<T extends Clip>(clip: T, originalStart: number): T {
+  const start = clip.start - originalStart
+  const end = clip.end - originalStart
+  if ('volumeKeys' in clip && clip.volumeKeys?.length) {
+    const keys = clip.volumeKeys
+    const volumeKeys = trimLocalKeys(keys, start, end, (at) => ({ at, value: volumeFactorAt(keys, at) }))
+    clip = { ...clip, volumeKeys }
+  }
+  if ('mask' in clip && clip.mask?.keys?.length) {
+    const mask = clip.mask
+    const keys = trimLocalKeys(clip.mask.keys, start, end, (at) => maskKeyAt(mask, at))
+    return { ...clip, mask: { ...mask, keys } }
+  }
+  return clip
 }
 
 export function cut(c: Clip, at: number, side: 'left' | 'right' | 'split'): Op[] {
@@ -494,22 +603,35 @@ export function cut(c: Clip, at: number, side: 'left' | 'right' | 'split'): Op[]
     Object.assign(left, { speedCurve: { ...c.speedCurve, to: boundary } })
     Object.assign(right, { speedCurve: { ...c.speedCurve, from: boundary } })
   }
-  if (side === 'split' && left.kind !== 'audio' && right.kind !== 'audio') {
+  if (side === 'split' && left.kind !== 'audio' && right.kind !== 'audio' && left.kind !== 'effect' && right.kind !== 'effect') {
     delete left.transitionOut
     delete right.transitionIn
   }
-  if (side === 'left') return [replace(right)]
-  if (side === 'right') return [replace(left)]
-  return [replace(left), { type: 'insert', clip: { ...right, id: uid() } }]
+  if (side === 'left') return [replace(trimClipKeys(right, c.start))]
+  if (side === 'right') return [replace(trimClipKeys(left, c.start))]
+  if ('audioFade' in left && left.audioFade) left.audioFade = { ...left.audioFade, fadeOut: 0 }
+  if ('audioFade' in right && right.audioFade) right.audioFade = { ...right.audioFade, fadeIn: 0 }
+  return [
+    replace(trimClipKeys(left, c.start)),
+    { type: 'insert', clip: trimClipKeys({ ...right, id: uid() }, c.start) },
+  ]
 }
 
 export function remove(p: Project, selected: string[], forceRipple?: boolean): Op[] {
-  const ops: Op[] = selected.map((id) => ({ type: 'remove', id }))
+  const lockedIds = new Set(
+    lanes(p.tracks)
+      .filter((lane) => lane.locked)
+      .flatMap((lane) => lane.clips.map((c) => c.id)),
+  )
+  const removable = selected.filter((id) => !lockedIds.has(id))
+  if (!removable.length && selected.length) throw Error('轨道已锁定')
+  const ops: Op[] = removable.map((id) => ({ type: 'remove', id }))
   if (forceRipple ?? p.settings.ripple) {
     for (const lane of lanes(p.tracks)) {
+      if (lane.locked) continue
       let offset = 0
       for (const c of lane.clips) {
-        if (selected.includes(c.id)) offset += c.end - c.start
+        if (removable.includes(c.id)) offset += c.end - c.start
         else if (offset) ops.push(replace({ ...c, start: c.start - offset, end: c.end - offset }))
       }
     }
@@ -591,7 +713,7 @@ export function rollEdit(p: Project, left: Clip, right: Clip, deltaTicks: number
     start: right.start + shift,
     in: Math.max(0, right.in + (rightSpd === 1 ? shift : Math.round(shift * rightSpd))),
   }
-  return [replace(nextLeft), replace(nextRight)]
+  return [replace(trimClipKeys(nextLeft, left.start)), replace(trimClipKeys(nextRight, right.start))]
 }
 
 /**
@@ -609,7 +731,10 @@ export function addAdjustmentLayer(p: Project, at: number, lengthTicks = 5 * SEC
 
 export function duplicate(p: Project, selected: string[]): Op[] {
   const items = allClips(p.tracks).filter((c) => selected.includes(c.id))
+  if (!items.length) return []
   const offset = Math.max(...items.map((c) => c.end)) - Math.min(...items.map((c) => c.start))
+  const linkMap = new Map<string, string>()
+  const trackMap = new Map<string, string>()
   const ops: Op[] = []
   for (const lane of lanes(p.tracks)) {
     const copies = items.filter((c) => c.trackId === lane.id)
@@ -621,12 +746,23 @@ export function duplicate(p: Project, selected: string[]): Op[] {
       ops.push({ type: 'addTrack', track })
       trackId = track.id
     }
+    trackMap.set(lane.id, trackId)
     for (const c of copies) {
+      const cloned = structuredClone(c)
+      if (cloned.linkId) {
+        if (!linkMap.has(cloned.linkId)) linkMap.set(cloned.linkId, uid())
+        cloned.linkId = linkMap.get(cloned.linkId)
+      }
       ops.push({
         type: 'insert',
-        clip: { ...c, trackId, id: uid(), start: c.start + offset, end: c.end + offset },
+        clip: { ...cloned, trackId, id: uid(), start: cloned.start + offset, end: cloned.end + offset },
       })
     }
+  }
+  for (const op of ops) {
+    if (op.type !== 'insert' || op.clip.kind !== 'text') continue
+    const caption = op.clip.caption
+    if (caption?.sourceTrackId) caption.sourceTrackId = trackMap.get(caption.sourceTrackId) ?? caption.sourceTrackId
   }
   return ops
 }
@@ -640,13 +776,18 @@ export function drag(
   tolerance: number,
   cursor: number,
   target?: string,
+  onSnap?: (at: number) => void,
+  disableSnap = false,
 ): Clip[] {
+  const lockedTrackIds = new Set(lanes(p.tracks).filter((lane) => lane.locked).map((lane) => lane.id))
+  if (lockedTrackIds.has(primary.trackId)) return []
   const items = allClips(p.tracks)
-  const initialGroup = edge === 'move' ? items.filter((c) => ids.includes(c.id)) : [primary]
+  const initialGroup =
+    edge === 'move' ? items.filter((c) => ids.includes(c.id) && !lockedTrackIds.has(c.trackId)) : [primary]
   const linkIds = new Set(initialGroup.map((c) => c.linkId).filter((v): v is string => !!v))
   const group =
     edge === 'move' && linkIds.size
-      ? items.filter((c) => ids.includes(c.id) || (c.linkId && linkIds.has(c.linkId)))
+      ? items.filter((c) => !lockedTrackIds.has(c.trackId) && (ids.includes(c.id) || (c.linkId && linkIds.has(c.linkId))))
       : initialGroup
   const anchors = [
     0,
@@ -656,19 +797,22 @@ export function drag(
   ]
   let shift = delta
   let distance = tolerance
-  if (p.settings.snapping) {
+  let snapped: number | undefined
+  if (p.settings.snapping && !disableSnap) {
     for (const point of edge === 'move' ? [primary.start, primary.end] : [primary[edge]]) {
       for (const anchor of anchors) {
         const gap = anchor - (point + delta)
         if (Math.abs(gap) < distance) {
           distance = Math.abs(gap)
           shift = delta + gap
+          snapped = anchor
         }
       }
     }
   }
   const step = frame(p.fps)
   shift = Math.round(shift / step) * step
+  if (snapped !== undefined) onSnap?.(snapped)
   if (edge === 'move') {
     shift = Math.max(shift, -Math.min(...group.map((c) => c.start)))
     return group.map((c) => ({
@@ -689,16 +833,16 @@ export function drag(
     const total = required(p.assets.find((asset) => asset.id === c.assetId)).durationTicks
     if (edge === 'start') {
       shift = Math.max(-c.start, -Math.floor((total - c.out) / spd), Math.min(shift, c.end - c.start - step))
-      return [{ ...c, start: c.start + shift, out: c.out - Math.round(shift * spd) }]
+      return [trimClipKeys({ ...c, start: c.start + shift, out: c.out - Math.round(shift * spd) }, c.start)]
     }
     shift = Math.min(Math.floor(c.in / spd), Math.max(shift, c.start + step - c.end))
-    return [{ ...c, end: c.end + shift, in: c.in - Math.round(shift * spd) }]
+    return [trimClipKeys({ ...c, end: c.end + shift, in: c.in - Math.round(shift * spd) }, c.start)]
   }
   if (edge === 'start') {
     const minBySource = -Math.floor(c.in / spd)
     shift = Math.max(-c.start, minBySource, Math.min(shift, c.end - c.start - step))
     const sourceShift = spd === 1 ? shift : Math.round(shift * spd)
-    return [{ ...c, start: c.start + shift, in: Math.max(0, c.in + sourceShift) }]
+    return [trimClipKeys({ ...c, start: c.start + shift, in: Math.max(0, c.in + sourceShift) }, c.start)]
   }
   const sourceLimit =
     c.kind === 'video' || c.kind === 'audio'
@@ -709,5 +853,5 @@ export function drag(
   const limit = Number.isFinite(sourceLimit) ? Math.floor(sourceLimit / spd) : Infinity
   shift = Math.min(Math.floor(limit / step) * step, Math.max(shift, c.start + step - c.end))
   const sourceShift = spd === 1 ? shift : Math.round(shift * spd)
-  return [{ ...c, end: c.end + shift, out: c.out + sourceShift }]
+  return [trimClipKeys({ ...c, end: c.end + shift, out: c.out + sourceShift }, c.start)]
 }

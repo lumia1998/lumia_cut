@@ -17,6 +17,31 @@ def test_auto_reframe_tracks_subject_moving_left_to_right():
     assert kfs[0]['pose']['scale'] > 1.5
 
 
+def test_reframe_holds_still_portrait_shots_until_a_cut_and_obeys_trim():
+    def portrait(y, background):
+        img = np.full((160, 90, 3), background, dtype=np.uint8)
+        img[y - 10:y + 10, 25:65] = [225, 175, 145]
+        return img
+    frames = [portrait(40, 25)] * 4 + [portrait(120, 110)] * 5
+    keys = compute_reframe_trajectory(iter(frames), 9 / 16, 16 / 9, 4, 2 * SECOND)
+    assert [k['at'] for k in keys] == [0, 3 * SECOND // 4, SECOND, 7 * SECOND // 4]
+    assert keys[1]['easing'] == 'hold'
+    assert keys[0]['pose'] == keys[1]['pose']
+    assert keys[2]['pose'] == keys[3]['pose']
+    assert keys[1]['pose']['y'] > 0.5 and keys[2]['pose']['y'] < -0.5
+    assert all(k['pose']['x'] == 0 and 3.16 < k['pose']['scale'] < 3.17 for k in keys)
+    assert len(compute_reframe_trajectory(frames, 9 / 16, 16 / 9, 4, 1000)) == 1
+
+
+def test_reframe_long_cut_sequence_fits_project_limit_and_preserves_endpoints():
+    frames = (np.full((16, 32, 3), 30 + (i % 2) * 150, dtype=np.uint8) for i in range(240))
+    keys = compute_reframe_trajectory(frames, 16 / 9, 9 / 16, 4, 60 * SECOND)
+    times = [k['at'] for k in keys]
+    assert len(keys) <= 128
+    assert times == sorted(set(times))
+    assert times[0] == 0 and times[-1] == 239 * SECOND // 4
+
+
 def test_track_object_follows_moving_patch():
     frames = []
     for i in range(6):
@@ -31,6 +56,8 @@ def test_track_object_follows_moving_patch():
     assert len(kfs) >= 2
     assert kfs[-1]['pose']['x'] > kfs[0]['pose']['x'] + 0.25
     assert kfs[-1]['pose']['y'] > kfs[0]['pose']['y'] + 0.12
+    short = track_template_frames(frames, box, 5.0, SECOND // 60)
+    assert [key['at'] for key in short] == [0]
 
 
 def test_inpaint_array_cleanly_erases_watermark_patch():

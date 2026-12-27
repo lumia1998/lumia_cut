@@ -8,6 +8,7 @@ import {
   dropClip,
   patch,
   History,
+  makeTrack,
   remove,
   timelineRows,
   uid,
@@ -80,6 +81,15 @@ test('blank space and boundaries create tracks in visual order and release empty
   )
   expect(timelineRows(empty.tracks)).toHaveLength(1)
 })
+test('empty track removal rejects main, populated, locked and stale targets', () => {
+  const locked = { ...makeTrack('text'), keepEmpty: true, locked: true }
+  const project = apply(full, patch(full, '新建轨道', [{ type: 'addTrack', track: locked }]))
+  const erase = (id: string) => apply(project, patch(project, '删除空轨道', [{ type: 'removeEmptyTrack', id }]))
+  expect(() => erase(project.tracks.main.id)).toThrow(/主轨道/)
+  expect(() => erase(project.tracks.audio[0].id)).toThrow(/空轨道/)
+  expect(() => erase(locked.id)).toThrow(/锁定/)
+  expect(() => erase(uid())).toThrow(/不存在/)
+})
 test('locked target cannot be overwritten, empty space starts a separate lane', () => {
   const locked = apply(
     full,
@@ -109,7 +119,10 @@ test('v1 image and audio tracks keep clip identity across all scenes', () => {
   expect(migrated.tracks.overlay[0].kind).toEqual('video')
   expect(migrated.tracks.overlay[0].clips).toEqual(old.tracks.overlay[0].clips)
   expect(migrated.tracks.audio).toEqual(old.tracks.audio)
-  expect(migrated.schemaVersion).toBe(6)
+  expect(migrated.schemaVersion).toBe(9)
+  expect(migrateProject({ ...migrated, schemaVersion: 8 }).tracks).toEqual(migrated.tracks)
+  expect(migrateProject({ ...migrated, schemaVersion: 7 }).tracks).toEqual(migrated.tracks)
+  expect(migrateProject({ ...migrated, schemaVersion: 6 }).tracks).toEqual(migrated.tracks)
   expect(migrateProject({ ...migrated, schemaVersion: 5 }).tracks).toEqual(migrated.tracks)
   expect(migrateProject({...migrated,schemaVersion:4}).tracks).toEqual(migrated.tracks)
   expect(migrateProject({...migrated,schemaVersion:3}).tracks).toEqual(migrated.tracks)

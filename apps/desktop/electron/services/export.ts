@@ -1,10 +1,13 @@
-import { mkdtemp, rename, rm, writeFile } from 'node:fs/promises'
-import { dirname, join } from 'node:path'
+import { constants, copyFile, link, mkdtemp, rename, rm, statfs, writeFile } from 'node:fs/promises'
+import { dirname, join, parse, resolve } from 'node:path'
 import {
   duration,
   elapsedFraction,
   frame,
+  karaokeStops,
+  isGpuTransition,
   lanes,
+  mouthRate,
   outputDimensions,
   SECOND,
   type BlendMode,
@@ -16,14 +19,17 @@ import {
   type ClipMask,
   type ClipTransition,
   type ExportOptions,
+  type PictureClip,
   type Project,
   type SpeedCurve,
   type Still,
 } from '@lumia/core-schema'
 import { inputFile, progressReader, seconds, type Progress } from './media'
-import type { MediaTools } from './tools'
+import { encoderPixelFormat, softwareEncoders, type MediaTools } from './tools'
 import { renderEffects, type EffectPaths } from './effects'
-import { expression } from '@lumia/editor-core'
+import { cropWindow, expression, visualLayers } from '@lumia/editor-core'
+import { preparePictures, type RenderHost } from './gpu'
+import { estimateExport } from '../../shared/exportEstimate'
 
 function atempoChain(speed: number): string[] {
   const filters: string[] = []
@@ -320,7 +326,7 @@ function transitionFilters(
   dir: 'in' | 'out',
   clipSeconds: number,
 ): string[] {
-  if (!tr) return []
+  if (!tr || isGpuTransition(tr.type)) return []
   const d = Math.min(clipSeconds * 0.48, tr.durationTicks / SECOND)
   if (d <= 0.01) return []
   const st = dir === 'in' ? 0 : Math.max(0, clipSeconds - d)
@@ -350,7 +356,7 @@ function transitionFilters(
 }
 
 function transitionXExpr(clip: Clip, baseX: string, width: number): string {
-  if (clip.kind === 'audio') return baseX
+  if (clip.kind === 'audio' || clip.kind === 'effect') return baseX
   const offsets: string[] = []
   for (const edge of ['in', 'out'] as const) {
     const transition = edge === 'in' ? clip.transitionIn : clip.transitionOut
@@ -362,8 +368,23 @@ function transitionXExpr(clip: Clip, baseX: string, width: number): string {
   return offsets.length ? '(' + baseX + '+' + offsets.join('+') + ')' : baseX
 }
 
-export function exportGraph(p: Project, options: ExportOptions, folder: string, alpha = false) {
+function timingFilters(clip: PictureClip, rate: string) {
+  const filters: string[] = []
+  if (clip.kind === 'video') {
+    if (clip.reversed) filters.push('reverse')
+    if (clip.speedCurve) {
+      filters.push(speedCurveVideoExpr(clip.speedCurve, (clip.out - clip.in) / SECOND, (clip.end - clip.start) / SECOND))
+    } else if (clip.speed && clip.speed !== 1) filters.push('setpts=(PTS-STARTPTS)/' + clip.speed.toFixed(4))
+  }
+  if (clip.enhance) filters.push(...enhanceFilters(clip.enhance, clip.kind === 'video' ? clip.speed : 1, rate))
+  filters.push('fps=' + rate)
+  return filters
+}
+
+export function exportGraph(p: Project, options: ExportOptions, folder: string, alpha = false, rendered = new Map<string, string>()) {
   const { width, height } = outputDimensions(p.canvas, options.resolution)
+  const tenBit = !alpha && options.bitDepth === 10
+  const compositeFormat = tenBit ? 'yuv444p10' : 'auto'
   const rate = options.fps.num + '/' + options.fps.den
   const step = frame(options.fps)
   const count = Math.ceil(duration(p.tracks) / step)
@@ -388,12 +409,13 @@ export function exportGraph(p: Project, options: ExportOptions, folder: string, 
       rate +
       ':d=' +
       seconds(length) +
-      (alpha ? ',format=rgba' : '') +
+      (alpha ? ',format=rgba' : tenBit ? ',format=yuv444p10le' : '') +
       '[base]',
   ]
   let picture = '[base]'
   let audio = ''
   let index = 0
+  let inputIndex = 0
   let audioCount = 0
   const sources = new Map(p.assets.map((a) => [a.id, a]))
   const allLanes = lanes(p.tracks)
@@ -403,7 +425,8 @@ export function exportGraph(p: Project, options: ExportOptions, folder: string, 
     const trackMuted = track.muted || (anySolo && !track.solo)
     const trackGain = track.gain ?? 1
     const trackPan = track.pan ?? 0
-    for (const clip of track.clips) {
+    for (const { clip, hold } of visualLayers(track)) {
+      if (clip.kind === 'effect') continue
       // Adjustment layer grades the current composite picture directly without requiring a separate input
       if (clip.kind === 'shape' && clip.adjustment && !alpha) {
         const gradeFilters = colorFilters(clip.filter)
@@ -416,7 +439,8 @@ export function exportGraph(p: Project, options: ExportOptions, folder: string, 
           graph.push(picture + 'split' + adjBase + adjSrc)
           const masked = clip.mask && clip.mask.shape !== 'none' ? ['format=rgba', ...maskFilter(clip.mask)] : []
           graph.push(adjSrc + [...gradeFilters, ...masked].join(',') + adjGraded)
-          graph.push(adjBase + adjGraded + `overlay=0:0:eof_action=pass:enable='${enable}'` + next)
+          const format = tenBit ? ':format=yuv444p10' : ''
+          graph.push(adjBase + adjGraded + `overlay=0:0${format}:eof_action=pass:enable='${enable}'` + next)
           picture = next
           index++
         }
@@ -436,8 +460,24 @@ export function exportGraph(p: Project, options: ExportOptions, folder: string, 
       const span = seconds(clip.end - clip.start)
       const sourceSpan = seconds(clip.out - clip.in)
       const sourceSpanSec = (clip.out - clip.in) / SECOND
-      if (clip.kind === 'text' && !animated && clip.karaoke?.enabled && clip.karaoke.words.length) {
+      const baked = rendered.get(clip.id)
+      const sequence = (clip.kind === 'text' && !animated && clip.karaoke?.enabled && clip.karaoke.words.length) ||
+        (clip.kind === 'shape' && clip.presenter?.mouths.length)
+      const staticGraphic = !baked && !sequence && still && (clip.kind === 'text' || clip.kind === 'shape')
+      // Text and shape bitmaps already include their color grade, before motion and compositing.
+      const graded = baked || clip.kind === 'text' || clip.kind === 'shape'
+      const videoInput = inputIndex++
+      let audioInput = videoInput
+      if (baked) {
+        inputs.push(...inputFile(baked))
+        if (hasAudio) {
+          audioInput = inputIndex++
+          inputs.push('-ss', seconds(clip.in), '-t', sourceSpan, ...inputFile(file))
+        }
+      } else if (sequence) {
         inputs.push('-f', 'concat', '-safe', '0', '-t', span, ...inputFile(join(folder, clip.id + '.ffconcat')))
+      } else if (staticGraphic) {
+        inputs.push('-framerate', rate, ...inputFile(file))
       } else if (still) {
         inputs.push('-framerate', rate, '-loop', '1', '-t', span, ...inputFile(file))
       } else {
@@ -449,35 +489,37 @@ export function exportGraph(p: Project, options: ExportOptions, folder: string, 
         const w = Math.max(2, Math.round(width * t.scale))
         const h = Math.max(2, Math.round(height * t.scale))
         const start = Math.ceil(clip.start / step)
-        const filters: string[] = []
-        if (reversed && clip.kind === 'video') filters.push('reverse')
-        if (speedCurveVal && clip.kind === 'video') {
-          filters.push(speedCurveVideoExpr(speedCurveVal, sourceSpanSec, clipSeconds))
-        } else if (speed !== 1 && clip.kind === 'video') {
-          filters.push('setpts=(PTS-STARTPTS)/' + speed.toFixed(4))
-        }
-        if ('enhance' in clip && clip.enhance) filters.push(...enhanceFilters(clip.enhance, speed, rate))
-        filters.push('fps=' + rate)
+        const filters = !baked && (clip.kind === 'video' || clip.kind === 'image')
+          ? timingFilters(clip, rate) : ['fps=' + rate]
         if ('flipH' in clip && clip.flipH) filters.push('hflip')
         if ('flipV' in clip && clip.flipV) filters.push('vflip')
         if ('crop' in clip && clip.crop) {
-          const { top, right, bottom, left } = clip.crop
-          if (top || right || bottom || left) {
-            const cw = Math.max(0.05, 1 - left - right).toFixed(4)
-            const ch = Math.max(0.05, 1 - top - bottom).toFixed(4)
-            filters.push('crop=iw*' + cw + ':ih*' + ch + ':iw*' + left.toFixed(4) + ':ih*' + top.toFixed(4))
-          }
+          const region = cropWindow(clip.crop)
+          if (region.width < 1 || region.height < 1)
+            filters.push(`crop=iw*${region.width.toFixed(8)}:ih*${region.height.toFixed(8)}:iw*${region.left.toFixed(8)}:ih*${region.top.toFixed(8)}:exact=1`)
         }
-        const isLocalGrade = Boolean('localGrade' in clip && clip.localGrade && 'mask' in clip && clip.mask && clip.mask.shape !== 'none' && 'filter' in clip && colorFilters(clip.filter).length)
-        if (!isLocalGrade && 'filter' in clip && clip.filter) filters.push(...colorFilters(clip.filter))
+        const isLocalGrade = Boolean(clip.localGrade && clip.mask && clip.mask.shape !== 'none' && clip.filter)
+        if (!graded && !isLocalGrade && clip.filter) filters.push(...colorFilters(clip.filter))
         const scaleIdx = filters.length
         filters.push('scale=' + w + ':' + h + ':force_original_aspect_ratio=decrease:reset_sar=1')
-        filters.push('format=rgba')
-        if ('chromaKey' in clip && clip.chromaKey?.enabled) filters.push(...chromaKeyFilter(clip.chromaKey))
-        if (!isLocalGrade && 'mask' in clip && clip.mask && clip.mask.shape !== 'none') filters.push(...maskFilter(clip.mask))
+        // Keep source precision on ordinary video layers. Masks, shader output and
+        // bitmap titles still use their existing RGBA processing.
+        const highPrecision = tenBit && clip.kind === 'video' && !baked &&
+          !clip.chromaKey?.enabled && (!clip.mask || clip.mask.shape === 'none') &&
+          !clip.transitionIn && !clip.transitionOut && !clip.keyframes?.length &&
+          !t.rotation && t.opacity === 1 && (!clip.blendMode || clip.blendMode === 'normal')
+        filters.push(highPrecision ? 'format=yuva444p10le' : 'format=rgba')
+        if (!graded && clip.chromaKey?.enabled) filters.push(...chromaKeyFilter(clip.chromaKey))
+        if (staticGraphic) {
+          // Decode and resize once, then evaluate masks, motion and transitions per frame.
+          const frames = Math.max(1, Math.ceil(clip.end / step) - start)
+          filters.push('tpad=stop_mode=clone:stop=' + (frames - 1))
+        }
+        if (!baked && !isLocalGrade && clip.mask && clip.mask.shape !== 'none') filters.push(...maskFilter(clip.mask))
 
         let dynamicOpacityExpr: string | undefined
         const postFilters: string[] = []
+        const padding = 'tpad=stop_mode=clone:stop_duration=' + (.1 + hold / SECOND)
         if (clip.keyframes?.length) {
           const offset = start * step - clip.start
           const clock = 'n*' + step + '+' + offset
@@ -501,19 +543,19 @@ export function exportGraph(p: Project, options: ExportOptions, folder: string, 
         if ('transitionIn' in clip) postFilters.push(...transitionFilters(clip.transitionIn, 'in', clipSeconds))
         if ('transitionOut' in clip) postFilters.push(...transitionFilters(clip.transitionOut, 'out', clipSeconds))
 
-        if (isLocalGrade && 'filter' in clip && 'mask' in clip) {
+        if (!graded && isLocalGrade && 'filter' in clip && 'mask' in clip) {
           const lgRaw = '[lgr' + index + ']'
           const lgBase = '[lgb' + index + ']'
           const lgCopy = '[lgc' + index + ']'
           const lgGraded = '[lgg' + index + ']'
           const lgComp = '[lgm' + index + ']'
-          graph.push('[' + index + ':V:0]' + filters.join(',') + lgRaw)
+          graph.push('[' + videoInput + ':V:0]' + filters.join(',') + lgRaw)
           graph.push(lgRaw + 'split' + lgBase + lgCopy)
           graph.push(lgCopy + [...colorFilters(clip.filter), 'format=rgba', ...maskFilter(clip.mask)].join(',') + lgGraded)
           graph.push(lgBase + lgGraded + 'overlay=0:0:format=auto' + lgComp)
           graph.push(
             lgComp +
-              [...postFilters, 'tpad=stop_mode=clone:stop_duration=0.1', 'setpts=PTS-STARTPTS+' + start].join(',') +
+              [...postFilters, padding, 'setpts=PTS-STARTPTS+' + start].join(',') +
               label,
           )
         } else if (dynamicOpacityExpr) {
@@ -527,7 +569,7 @@ export function exportGraph(p: Project, options: ExportOptions, folder: string, 
           const extRef = '[ver' + index + ']'
           const mulA = '[vam' + index + ']'
           const post = '[vpost' + index + ']'
-          graph.push('[' + index + ':V:0]' + filters.join(',') + pre)
+          graph.push('[' + videoInput + ':V:0]' + filters.join(',') + pre)
           graph.push(pre + 'split' + rgb + origA)
           graph.push(origA + 'alphaextract' + extA)
           graph.push(
@@ -545,17 +587,17 @@ export function exportGraph(p: Project, options: ExportOptions, folder: string, 
           graph.push(rgb + mulA + 'alphamerge' + post)
           graph.push(
             post +
-              [...postFilters, 'tpad=stop_mode=clone:stop_duration=0.1', 'setpts=PTS-STARTPTS+' + start].join(',') +
+              [...postFilters, padding, 'setpts=PTS-STARTPTS+' + start].join(',') +
               label,
           )
         } else {
           const allFilters = [
             ...filters,
             ...postFilters,
-            'tpad=stop_mode=clone:stop_duration=0.1',
+            padding,
             'setpts=PTS-STARTPTS+' + start,
           ]
-          graph.push('[' + index + ':V:0]' + allFilters.join(',') + label)
+          graph.push('[' + videoInput + ':V:0]' + allFilters.join(',') + label)
         }
 
         const local = 'round(t*' + SECOND + ')-' + clip.start
@@ -567,7 +609,7 @@ export function exportGraph(p: Project, options: ExportOptions, folder: string, 
         const y = clip.keyframes?.length
           ? "'" + height + '*(0.5+' + expression(clip, 'y', local) + ")'"
           : Math.round(height * (0.5 + t.y))
-        const enable = "between(round(t*" + SECOND + '),' + clip.start + ',' + (clip.end - 1) + ')'
+        const enable = "between(round(t*" + SECOND + '),' + clip.start + ',' + (clip.end + hold - 1) + ')'
         // Optional Gaussian blur or smart edge-extend canvas fill behind main-track visual clips
         if (!alpha && (bg?.mode === 'blur' || bg?.mode === 'extend') && track.id === p.tracks.main.id && (clip.kind === 'video' || clip.kind === 'image')) {
           const blurRadius = bg.mode === 'extend' ? 14 : Math.max(5, Math.min(60, Math.round(bg.blur ?? 24)))
@@ -585,7 +627,8 @@ export function exportGraph(p: Project, options: ExportOptions, folder: string, 
               : `scale=${width}:${height}:force_original_aspect_ratio=increase,crop=${width}:${height},boxblur=${blurRadius}:2`
           graph.push(blurSrc + bgFilter + blurLayer)
           graph.push(fgSplit + 'null' + label)
-          graph.push(picture + blurLayer + `overlay=0:0:eof_action=pass:enable='${enable}'` + withBlur)
+          const format = tenBit ? ':format=yuv444p10' : ''
+          graph.push(picture + blurLayer + `overlay=0:0${format}:eof_action=pass:enable='${enable}'` + withBlur)
           picture = withBlur
         }
         const mode = 'blendMode' in clip && clip.blendMode && clip.blendMode !== 'normal' ? clip.blendMode : null
@@ -634,7 +677,7 @@ export function exportGraph(p: Project, options: ExportOptions, folder: string, 
               x +
               '-w/2:y=' +
               y +
-              "-h/2:format=auto:eof_action=pass:enable='" +
+              "-h/2:format=" + compositeFormat + ":eof_action=pass:enable='" +
               enable +
               "'" +
               next,
@@ -676,14 +719,15 @@ export function exportGraph(p: Project, options: ExportOptions, folder: string, 
           afilters.push(`pan=stereo|c0=${leftG}*c0|c1=${rightG}*c1`)
         }
         afilters.push('adelay=' + delay + 'S:all=1')
-        graph.push('[' + index + ':a:0]' + afilters.join(',') + label)
+        graph.push('[' + audioInput + ':a:0]' + afilters.join(',') + label)
         audio += label
         audioCount++
       }
       index++
     }
   }
-  graph.push(picture + 'trim=end_frame=' + count + ',format=' + (alpha ? 'rgba' : 'yuv420p') + '[out]')
+  const outputFormat = alpha ? 'rgba' : encoderPixelFormat(options.bitDepth, false)
+  graph.push(picture + 'trim=end_frame=' + count + ',format=' + outputFormat + '[out]')
   if (options.audio) {
     graph.push('anullsrc=r=48000:cl=stereo:d=' + seconds(length) + '[silent]')
     graph.push(
@@ -691,6 +735,65 @@ export function exportGraph(p: Project, options: ExportOptions, folder: string, 
     )
   }
   return { inputs, graph: graph.join(';\n'), length, count, width, height }
+}
+
+async function writeGraphic(work: string, layer: Still, clip: Clip | undefined, signal: AbortSignal) {
+  if (!/^[a-zA-Z0-9_-]+$/.test(layer.id) || layer.png[0] !== 137 || layer.png[1] !== 80)
+    throw Error('图层格式无效')
+  signal.throwIfAborted()
+  await writeFile(join(work, layer.id + '.png'), layer.png)
+  if (clip?.kind === 'shape' && clip.presenter?.mouths.length) {
+    const poseFiles = new Map<number, string>([[0, layer.id + '.png']])
+    for (const state of layer.states ?? []) {
+      signal.throwIfAborted()
+      const idx = Math.max(1, Math.min(4, state.at))
+      const name = `${layer.id}.m${idx}.png`
+      await writeFile(join(work, name), state.png)
+      poseFiles.set(idx, name)
+    }
+    const mouths = clip.presenter.mouths
+    const startIdx = Math.max(0, Math.floor((clip.in * mouthRate) / SECOND))
+    const totalTicks = clip.end - clip.start
+    const stepTicks = Math.round(SECOND / mouthRate)
+    const count = Math.max(1, Math.ceil(totalTicks / stepTicks))
+    const runs: { pose: number; ticks: number }[] = []
+    for (let i = 0; i < count; i++) {
+      const ch = mouths[startIdx + i] ?? '0'
+      const pose = Number(ch) >= 0 && Number(ch) <= 4 ? Number(ch) : 0
+      const span = Math.min(stepTicks, totalTicks - i * stepTicks)
+      if (span <= 0) break
+      const prev = runs[runs.length - 1]
+      if (prev && prev.pose === pose) prev.ticks += span
+      else runs.push({ pose, ticks: span })
+    }
+    const lines = ['ffconcat version 1.0']
+    for (const [i, run] of runs.entries()) {
+      const file = poseFiles.get(run.pose) ?? layer.id + '.png'
+      lines.push('file ' + file, 'option framerate ' + mouthRate, 'duration ' + seconds(run.ticks))
+      if (i === runs.length - 1) lines.push('file ' + file, 'option framerate ' + mouthRate)
+    }
+    await writeFile(join(work, layer.id + '.ffconcat'), lines.join('\n') + '\n')
+    return
+  }
+  if (clip?.kind !== 'text' || !clip.karaoke?.enabled || !clip.karaoke.words.length) return
+  const stops = karaokeStops(clip)
+  if (stops.length !== (layer.states?.length ?? 0)) throw Error('逐字高亮帧数不匹配')
+  const lines = ['ffconcat version 1.0']
+  const states = [{ at: 0, png: layer.png }, ...(layer.states ?? [])]
+  for (const [index, state] of states.entries()) {
+    signal.throwIfAborted()
+    if (index && state.at !== stops[index - 1] - clip.in) throw Error('字幕高亮时间无效')
+    const until = states[index + 1]?.at ?? clip.end - clip.start
+    const name = index ? `${layer.id}.${index}.png` : layer.id + '.png'
+    if (index) await writeFile(join(work, name), state.png)
+    lines.push('file ' + name, 'option framerate ' + SECOND, 'duration ' + seconds(until - state.at))
+    if (index === states.length - 1) lines.push('file ' + name, 'option framerate ' + SECOND)
+  }
+  if (!clip.effect) await writeFile(join(work, layer.id + '.ffconcat'), lines.join('\n') + '\n')
+}
+
+export function estimateExportBytes(p: Project, options: ExportOptions) {
+  return estimateExport(p.canvas, [p.tracks], options).requiredBytes
 }
 
 export async function exportLayer(
@@ -706,8 +809,8 @@ export async function exportLayer(
 ) {
   const track = p.tracks.overlay.find((l) => !l.hidden && l.clips.some((c) => c.id === layer.id))
   const clip = track?.clips.find((c) => c.id === layer.id)
-  if (!track || clip?.kind !== 'text' || !clip.effect) throw Error('请选择可见的花字动效')
-  if (format === 'png' && (at < clip.start || at >= clip.end)) throw Error('请将播放头移到动效范围内')
+  if (!track || clip?.kind !== 'text') throw Error('请选择可见的文字图层')
+  if (format === 'png' && (at < clip.start || at >= clip.end)) throw Error('请将播放头移到文字片段内')
   const only = { ...clip, start: 0, end: clip.end - clip.start }
   const single: Project = {
     ...p,
@@ -724,7 +827,7 @@ export async function exportLayer(
   }
   const work = await mkdtemp(join(dirname(destination), '.lumia-'))
   try {
-    await writeFile(join(work, clip.id + '.png'), layer.png)
+    await writeGraphic(work, layer, clip, signal)
     await renderEffects(tools, single, options, work, paths, signal, report)
     const { inputs, graph, count } = exportGraph(single, options, work, true)
     const index = Math.floor((at - clip.start) / frame(p.fps))
@@ -765,6 +868,30 @@ export async function exportLayer(
   }
 }
 
+// Publish the verified file exclusively, including when another process creates the name during encoding.
+async function publishQueuedVideo(file: string, destination: string, reserved: ReadonlySet<string>, signal: AbortSignal) {
+  const { dir, name, ext } = parse(destination)
+  for (let index = 1; ; index++) {
+    signal.throwIfAborted()
+    const suffix = index === 1 ? '' : ' (' + index + ')'
+    const target = join(dir, name + suffix + ext)
+    if (reserved.has(resolve(target).toLowerCase())) continue
+    try {
+      try {
+        await link(file, target)
+      } catch (error) {
+        // FAT volumes and some network shares don't support hard links.
+        const code = (error as NodeJS.ErrnoException).code
+        if (code !== 'ENOTSUP' && code !== 'EPERM' && code !== 'ENOSYS' && code !== 'EXDEV' && code !== 'EINVAL') throw error
+        await copyFile(file, target, constants.COPYFILE_EXCL)
+      }
+      return target
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
+    }
+  }
+}
+
 export async function exportVideo(
   tools: MediaTools,
   p: Project,
@@ -774,42 +901,38 @@ export async function exportVideo(
   signal: AbortSignal,
   report: Progress,
   paths: EffectPaths,
+  renderer?: RenderHost,
+  reservedPaths?: ReadonlySet<string>,
 ) {
+  const requiredBytes = estimateExportBytes(p, options)
+  const fsInfo = await statfs(dirname(destination)).catch(() => null)
+  if (fsInfo) {
+    const freeBytes = Number(fsInfo.bavail) * Number(fsInfo.bsize)
+    if (Number.isFinite(freeBytes) && freeBytes < requiredBytes) {
+      const needMb = Math.ceil(requiredBytes / (1024 * 1024))
+      const freeMb = Math.floor(freeBytes / (1024 * 1024))
+      throw Error(`目标磁盘空间不足：本次导出预计需要约 ${needMb} MB 临时与输出空间，当前仅剩 ${freeMb} MB`)
+    }
+  }
   const work = await mkdtemp(join(dirname(destination), '.lumia-'))
   try {
-    for (const layer of layers) {
-      if (!/^[a-zA-Z0-9_-]+$/.test(layer.id) || layer.png[0] !== 137 || layer.png[1] !== 80)
-        throw Error('图层格式无效')
-      await writeFile(join(work, layer.id + '.png'), layer.png)
-      if (layer.states) {
-        const range = p.tracks.overlay.flatMap((track) => track.clips).find((clip) => clip.id === layer.id)
-        if (!range) throw Error('找不到逐字字幕')
-        const lines = ['ffconcat version 1.0']
-        const states = [{ at: 0, png: layer.png }, ...layer.states]
-        for (const [index, state] of states.entries()) {
-          const until = states[index + 1]?.at ?? range.end - range.start
-          if (until <= state.at) throw Error('字幕高亮时间无效')
-          const name = layer.id + (index ? '-' + index : '') + '.png'
-          signal.throwIfAborted()
-          if (index) await writeFile(join(work, name), state.png)
-          lines.push('file ' + name, 'option framerate ' + SECOND, 'duration ' + seconds(until - state.at))
-          if (index === states.length - 1) lines.push('file ' + name, 'option framerate ' + SECOND)
-        }
-        await writeFile(join(work, layer.id + '.ffconcat'), lines.join('\n') + '\n')
-      }
-    }
+    const clips = new Map(lanes(p.tracks).flatMap((track) => track.clips).map((clip) => [clip.id, clip]))
+    for (const layer of layers) await writeGraphic(work, layer, clips.get(layer.id), signal)
     await renderEffects(tools, p, options, work, paths, signal, report)
-    const { inputs, graph, length, count, width, height } = exportGraph(p, options, work)
+    const rendered = await preparePictures(tools, p, options, work, signal, report, renderer, timingFilters)
+    const { inputs, graph, length, count, width, height } = exportGraph(p, options, work, false, rendered)
     const file = join(work, 'output.mp4')
     await writeFile(join(work, 'filter.txt'), graph)
-    report(0.01, '检查编码器')
+    const startProgress = rendered.size ? .5 : .03
+    report(startProgress, '检查编码器')
     const warnings: string[] = []
     const codec = options.codec ?? 'h264'
-    const software = codec === 'hevc' ? 'libx265' : 'libx264'
-    let encoder = options.hardware ? await tools.hardware(signal, codec) : software
+    const software = softwareEncoders[codec]
+    const softwareArgs = codec === 'av1' ? ['-preset', '8', '-svtav1-params', 'lp=6'] : ['-preset', 'veryfast', '-threads', '6']
+    let encoder = options.hardware ? await tools.hardware(signal, codec, options.bitDepth) : software
     if (options.hardware && encoder === software) warnings.push('硬件编码不可用，已使用软件编码')
-    const encode = () =>
-      tools.ffmpeg(
+    const encode = async () => {
+      await tools.ffmpeg(
         [
           '-v',
           'error',
@@ -823,12 +946,12 @@ export async function exportVideo(
           ...(options.audio ? ['-map', '[audio]', '-c:a', 'aac', '-b:a', '192k'] : ['-an']),
           '-c:v',
           encoder,
-          ...(encoder === software ? ['-preset', 'veryfast', '-threads', '6'] : []),
+          ...(encoder === software ? softwareArgs : []),
           ...(codec === 'hevc' ? ['-tag:v', 'hvc1'] : []),
           '-b:v',
           options.bitrate + 'M',
           '-pix_fmt',
-          'yuv420p',
+          encoderPixelFormat(options.bitDepth, encoder !== software),
           '-movflags',
           '+faststart',
           '-t',
@@ -841,24 +964,29 @@ export async function exportVideo(
           cwd: work,
           signal,
           timeout: 12 * 3600000,
-          output: progressReader(length / SECOND, (v) => report(0.03 + v * 0.88, '编码 ' + encoder)),
+          output: progressReader(length / SECOND, (v) => report(startProgress + v * (.91 - startProgress), '编码 ' + encoder)),
         },
       )
+      report(0.92, '检查画面与音频')
+      const info = await tools.probe(file, signal)
+      const video = info.streams.find((s) => s.codec_type === 'video')
+      const expectedFormat = encoderPixelFormat(options.bitDepth, false)
+      if (video?.codec_name !== codec || video.pix_fmt !== expectedFormat)
+        throw Error('导出编码或位深错误，预期 ' + codec + ' / ' + expectedFormat)
+      return { video, audio: info.streams.find((s) => s.codec_type === 'audio') }
+    }
+    let streams
     try {
-      await encode()
+      streams = await encode()
     } catch (error) {
       if (encoder === software || signal.aborted) throw error
+      tools.invalidateHardware(codec, encoder, options.bitDepth)
       warnings.push(encoder + ' 失败，改用软件编码。' + String(error).slice(-300))
       encoder = software
-      await encode()
+      streams = await encode()
     }
-    report(0.92, '检查画面与音频')
-    const info = await tools.probe(file, signal)
-    const video = info.streams.find((s) => s.codec_type === 'video')
-    const audio = info.streams.find((s) => s.codec_type === 'audio')
+    const { video, audio } = streams
     if (
-      !video ||
-      video.codec_name !== codec ||
       video.width !== width ||
       video.height !== height ||
       Number(video.nb_frames) !== count
@@ -889,6 +1017,10 @@ export async function exportVideo(
     if (stderr.includes('black_start:')) warnings.push('检测到超过 0.5 秒的黑场')
     if (audio && stderr.includes('max_volume: 0.0 dB')) warnings.push('音量峰值达到 0 dB')
     signal.throwIfAborted()
+    if (reservedPaths) {
+      const output = await publishQueuedVideo(file, destination, reservedPaths, signal)
+      return { output, encoder, warnings }
+    }
     await rename(file, destination)
     return { output: destination, encoder, warnings }
   } finally {

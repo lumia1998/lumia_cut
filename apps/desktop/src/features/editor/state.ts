@@ -2,14 +2,21 @@ import { create } from 'zustand'
 import { renderLayers } from './graphics'
 import {
   History,
+  bubbleStyle,
   cut,
   dropAssets,
   duplicate,
+  fitLocalCurves,
   insert,
   apply,
   patch,
+  remapKeyframes,
+  remapTimedKeys,
   remove,
   replace,
+  sourceTick,
+  splitClipAtSourceTicks,
+  subtitleStyle,
   uid,
   type DropSpot,
 } from '@lumia/editor-core'
@@ -17,18 +24,23 @@ import {
   allClips,
   duration,
   frame,
+  isGpuTransition,
   lanes,
   snapFrame,
   type BlendMode,
   type Desktop,
   type Clip,
   type Job,
+  type OpenedProject,
   type MediaAsset,
   type Project,
+  type RecoveryInfo,
   type Scene,
   type PatchProposal,
   type TimelineOperation as Op,
 } from '@lumia/core-schema'
+import { loadShortcuts, matchAction, saveShortcuts, resetShortcuts, type ShortcutMap } from './shortcuts'
+import { flushQueue, restoreQueue } from './exportQueueState'
 
 declare global {
   interface Window {
@@ -51,7 +63,21 @@ export type Popup =
   | 'shortcuts'
   | 'script2video'
   | 'styleCompare'
+  | 'production'
+  | 'storage'
+  | 'paste'
   | null
+export type PasteCategory = 'transform' | 'color' | 'visual' | 'transitions' | 'audio' | 'keyframes' | 'text'
+export const allPasteCategories: PasteCategory[] = [
+  'transform',
+  'color',
+  'visual',
+  'transitions',
+  'audio',
+  'keyframes',
+  'text',
+]
+
 interface State {
   project: Project
   selected: string[]
@@ -70,48 +96,110 @@ interface State {
   zoom: number
   mediaVersion: number
   missing: string[]
-  copiedStyle?: Partial<Clip>
+  copiedStyle?: Clip
+  pasteTargets?: string[]
+  queueActive?: boolean
+  recovery?: RecoveryInfo
+  shortcuts: ShortcutMap
+  productionTab?: 'multicam' | 'templates' | 'batch' | 'dubbing' | 'presenter'
 }
 export const useEditor = create<State>(() => ({}) as State)
 export const set = useEditor.setState
 export const state = useEditor.getState
 let history: History
 let timer: number
+let checkpointTimer: number
 let messageTimer: number
 let important = false
 let saved = -1
 let pending = Promise.resolve(true)
+export function updateShortcuts(next: ShortcutMap) {
+  saveShortcuts(next)
+  set({ shortcuts: next })
+}
+export function restoreDefaultShortcuts() {
+  const next = resetShortcuts()
+  set({ shortcuts: next })
+  notify('快捷键已恢复默认设置', 'ok')
+}
 export function copyClipAttributes(item: Clip) {
-  const style: Record<string, unknown> = { transform: { ...item.transform } }
-  for (const key of ['filter', 'crop', 'blendMode', 'mask', 'chromaKey', 'flipH', 'flipV', 'transitionIn', 'transitionOut', 'audioFx', 'audioFade', 'enhance'] as const) {
-    if (key in item && item[key as keyof Clip] !== undefined) {
-      style[key] = structuredClone(item[key as keyof Clip])
-    }
-  }
-  set({ copiedStyle: style as Partial<Clip> })
-  notify('已复制片段属性（变换 / 滤镜 / 转场 / 音频效果）', 'ok')
+  set({ copiedStyle: structuredClone(item) })
+  notify(item.kind === 'text' ? '已复制文字样式、变换与关键帧属性' : '已复制片段属性（变换 / 调色 / 特效 / 音频 / 关键帧）', 'ok')
 }
 
-export function pasteClipAttributes(target: Clip) {
+function pasteAttributes(target: Clip, copied: Clip, categories: Set<PasteCategory>) {
+  copied = fitLocalCurves(copied, target.end - target.start, state().project.fps)
+  const next: Record<string, unknown> = structuredClone(target) as Record<string, unknown>
+  if (categories.has('text') && target.kind === 'text' && copied.kind === 'text') {
+    Object.assign(next, structuredClone(subtitleStyle(copied)))
+  }
+  const transform = { ...target.transform }
+  if (categories.has('transform') && target.kind !== 'audio' && copied.kind !== 'audio') {
+    Object.assign(transform, copied.transform, { volume: target.transform.volume })
+  }
+  next.transform = transform
+  if (categories.has('keyframes') && target.kind !== 'audio' && copied.keyframes?.length) {
+    const keys = remapKeyframes(copied, target, state().project.fps)
+    if (keys.length) next.keyframes = keys
+  }
+  if (target.kind !== 'audio' && target.kind !== 'effect' && copied.kind !== 'audio' && copied.kind !== 'effect') {
+    if (categories.has('color') && copied.filter) {
+      next.filter = structuredClone(copied.filter)
+      next.localGrade = copied.localGrade
+    }
+    if (categories.has('visual')) {
+      for (const k of ['crop', 'blendMode', 'mask', 'chromaKey', 'flipH', 'flipV', 'enhance'] as const) {
+        if (copied[k] !== undefined) next[k] = structuredClone(copied[k])
+      }
+    }
+    if (categories.has('transitions')) {
+      for (const k of ['transitionIn', 'transitionOut'] as const) {
+        if ((target.kind === 'text' || target.kind === 'shape') && isGpuTransition(copied[k]?.type)) continue
+        if (copied[k]) next[k] = structuredClone(copied[k])
+      }
+    }
+  }
+  if (categories.has('audio') && (target.kind === 'video' || target.kind === 'audio') &&
+      (copied.kind === 'video' || copied.kind === 'audio')) {
+    transform.volume = copied.transform.volume
+    for (const k of ['audioFx', 'audioFade', 'volumeKeys'] as const) {
+      if (copied[k] !== undefined) next[k] = structuredClone(copied[k])
+    }
+  }
+  if (target.kind === 'effect' && copied.kind === 'effect') {
+    const fx = { ...target.fx }
+    if (categories.has('visual')) {
+      const { type, intensity, speed, fade } = copied.fx
+      Object.assign(fx, { type, intensity, speed, fade })
+    }
+    if (categories.has('keyframes')) {
+      for (const field of ['intensityKeys', 'speedKeys'] as const) {
+        const keys = remapTimedKeys(copied.fx[field] ?? [], copied, target, state().project.fps)
+        if (keys.length) fx[field] = keys
+      }
+    }
+    next.fx = fx
+  }
+  return replace(next as Clip)
+}
+
+export function pasteClipAttributes(target: Clip | Clip[], selectedCategories?: PasteCategory[]) {
   const copied = state().copiedStyle
   if (!copied) return notify('请先复制一个片段的属性')
-  const next: Record<string, unknown> = { ...target }
-  if (copied.transform) next.transform = { ...copied.transform }
-  const visualKeys = ['filter', 'crop', 'blendMode', 'mask', 'chromaKey', 'flipH', 'flipV', 'transitionIn', 'transitionOut', 'enhance'] as const
-  const audioKeys = ['audioFx', 'audioFade'] as const
-  if (target.kind !== 'audio') {
-    for (const k of visualKeys) {
-      if (k in copied) next[k] = structuredClone(copied[k as keyof typeof copied])
-    }
-  }
-  if (target.kind === 'video' || target.kind === 'audio') {
-    for (const k of audioKeys) {
-      if (k in copied) next[k] = structuredClone(copied[k as keyof typeof copied])
-    }
-  }
-  if (commit('粘贴片段属性', [replace(next as Clip)])) {
-    notify('已粘贴片段属性', 'ok')
-  }
+  const lockedIds = new Set(lanes(state().project.tracks).filter((l) => l.locked).map((l) => l.id))
+  const categories = new Set<PasteCategory>(selectedCategories?.length ? selectedCategories : allPasteCategories)
+  const targets = (Array.isArray(target) ? target : [target]).filter((c) => !lockedIds.has(c.trackId))
+  if (!targets.length) return notify('目标轨道已锁定')
+  const ops = targets
+    .filter((c) => (c.kind === 'effect') === (copied.kind === 'effect'))
+    .map((c) => pasteAttributes(c, copied, categories))
+  if (!ops.length) return notify('请选择与已复制属性匹配的片段')
+  if (commit('粘贴片段属性', ops)) notify('已粘贴所选片段属性', 'ok')
+}
+
+export function openPasteDialog(targets: Clip[]) {
+  if (!state().copiedStyle) return notify('请先复制一个片段的属性')
+  set({ pasteTargets: targets.map((c) => c.id), modal: 'paste' })
 }
 
 export function notify(error: unknown, tone?: 'error' | 'ok') {
@@ -129,13 +217,17 @@ export function notify(error: unknown, tone?: 'error' | 'ok') {
   messageTimer = window.setTimeout(() => set({ message: undefined, messageTone: undefined }), 6000)
 }
 
-export function hydrateLoadedProject(result: { project: Project; warning?: string; missing: string[] }) {
+export function hydrateLoadedProject(result: OpenedProject) {
+  restoreQueue(result, notify)
   clearTimeout(timer)
+  clearTimeout(checkpointTimer)
   history = new History(result.project)
   saved = result.project.revision
   important = false
   set({
     project: result.project,
+    job: undefined,
+    copiedStyle: undefined,
     selected: [],
     tick: 0,
     playing: false,
@@ -146,13 +238,53 @@ export function hydrateLoadedProject(result: { project: Project; warning?: strin
     save: '已保存',
     mediaVersion: state().mediaVersion + 1,
     missing: result.missing,
+    recovery: result.recovery,
   })
   if (result.warning) notify(result.warning)
   if (result.missing.length) void window.lumia.restoreMedia(result.missing).catch(notify)
 }
 
+export async function acceptRecovery() {
+  const rec = state().recovery
+  if (!rec) return
+  try {
+    const result = await window.lumia.restoreRecovery(rec.project.id, rec.project.revision)
+    hydrateLoadedProject(result)
+    if (!result.warning) notify('已从崩溃检查点恢复最近的编辑状态', 'ok')
+  } catch (error) {
+    notify(error)
+  }
+}
+
+export async function dismissRecovery() {
+  set({ recovery: undefined })
+  await window.lumia.discardRecovery().catch(() => {})
+}
+
+export async function relinkMissingFolder() {
+  const { project } = state()
+  try {
+    const matches = await window.lumia.relinkFolder(project)
+    if (!matches) return
+    if (!matches.length) return notify('所选文件夹中未找到可匹配的缺失素材')
+    if (project !== state().project) throw Error('工程已更新，请重新批量链接')
+    const ops: Op[] = matches.map((m) => ({ type: 'relink', id: m.id, asset: m.asset }))
+    if (commit('批量重新链接素材文件夹', ops)) {
+      const relinkedIds = new Set(matches.map((m) => m.id))
+      set({
+        missing: state().missing.filter((id) => !relinkedIds.has(id)),
+        mediaVersion: state().mediaVersion + 1,
+      })
+      notify(`已批量重新链接 ${matches.length} 个素材`, 'ok')
+    }
+  } catch (error) {
+    notify(error)
+  }
+}
+
 export function saveNow() {
   clearTimeout(timer)
+  clearTimeout(checkpointTimer)
   pending = pending.then(write)
   return pending
 }
@@ -189,13 +321,18 @@ function publish(project: Project, selected = state().selected) {
     panel: selection.length ? 'properties' : state().panel,
   })
   clearTimeout(timer)
+  clearTimeout(checkpointTimer)
+  checkpointTimer = window.setTimeout(() => {
+    const current = state().project
+    if (saved !== current.revision) void window.lumia.checkpoint(current).catch(() => {})
+  }, 600)
   timer = window.setTimeout(() => void saveNow(), 2000)
 }
 export function commit(name: string, ops: Op[], selected?: string[], group?: string) {
   if (!ops.length) return false
   try {
     const p = history.commit(patch(state().project, name, ops), group)
-    important ||= ops.some((op) => ['remove', 'switchScene', 'newScene', 'deleteScene', 'addAsset'].includes(op.type))
+    important ||= ops.some((op) => ['remove', 'removeAsset', 'switchScene', 'newScene', 'importScene', 'addScene', 'deleteScene', 'addAsset'].includes(op.type))
     publish(p, selected)
     return true
   } catch (error) {
@@ -227,6 +364,28 @@ export function toggle() {
 export function choose(ids: string[]) {
   set({ selected: ids, ...(ids.length ? { panel: 'properties' as const } : {}) })
 }
+export async function freezeFrame(clip: Extract<Clip, { kind: 'video' }>) {
+  const { project, tick } = state()
+  try {
+    const frozen = await window.lumia.freezeFrame(clip.assetId, sourceTick(clip, tick), project.settings.proxy)
+    if (state().project !== project) throw Error('工程已更新，定格图片已保存在原工程的 media 目录')
+    const ops: Op[] = [{ type: 'addAsset', asset: frozen }, ...insert(project, frozen, tick)]
+    if (commit('定格画面', ops)) notify('已提取定格画面并插入时间线', 'ok')
+  } catch (error) {
+    notify(error)
+  }
+}
+export async function splitScenes(clip: Extract<Clip, { kind: 'video' }>) {
+  const { project } = state()
+  try {
+    const cuts = await window.lumia.detectScenes(clip.assetId, 0.32)
+    if (state().project !== project) throw Error('工程已更新，请重新检测镜头')
+    const ops = splitClipAtSourceTicks(project, clip, cuts)
+    if (commit('智能镜头分割', ops)) notify(`已自动拆分为 ${ops.length} 个镜头`, 'ok')
+  } catch (error) {
+    notify(error)
+  }
+}
 export function add(source: MediaAsset | 'text' | 'shape', at?: number, spot?: DropSpot) {
   const { project: p, tick } = state()
   const offset =
@@ -243,15 +402,20 @@ export function add(source: MediaAsset | 'text' | 'shape', at?: number, spot?: D
   }
 }
 export function update(clip: Clip, group?: string) {
+  const lane = lanes(state().project.tracks).find((l) => l.id === clip.trackId)
+  if (lane?.locked) return notify('轨道已锁定，请先解锁后再修改')
   commit('修改属性', [replace(clip)], undefined, group)
 }
 export function edit(action: 'delete' | 'copy' | 'left' | 'right' | 'split') {
   const { project: p, selected, tick } = state()
+  const lockedTrackIds = new Set(lanes(p.tracks).filter((l) => l.locked).map((l) => l.id))
   const items = allClips(p.tracks).filter((c) => selected.includes(c.id))
+  if (items.length && items.every((c) => lockedTrackIds.has(c.trackId))) return notify('轨道已锁定')
+  const editableItems = items.filter((c) => !lockedTrackIds.has(c.trackId))
   try {
-    if (action === 'delete') commit('删除', remove(p, selected), [])
+    if (action === 'delete') commit('删除', remove(p, editableItems.map((c) => c.id)), [])
     else if (action === 'copy') {
-      const ops = duplicate(p, selected)
+      const ops = duplicate(p, editableItems.map((c) => c.id))
       const clips = ops.flatMap((op) => (op.type === 'insert' ? [op.clip] : []))
       if (
         commit(
@@ -262,7 +426,7 @@ export function edit(action: 'delete' | 'copy' | 'left' | 'right' | 'split') {
       )
         seek(Math.min(...clips.map((c) => c.start)))
     } else {
-      const ops = items.flatMap((c) => cut(c, tick, action))
+      const ops = editableItems.flatMap((c) => cut(c, tick, action))
       if (!ops.length) return notify('请将播放头移到所选片段内')
       commit(action === 'split' ? '分割' : '裁剪', ops)
     }
@@ -291,62 +455,111 @@ interface TimelineDrop {
   spot: DropSpot
 }
 export type StickerOutcome =
-  | { status: 'applied'; revision: number }
-  | { status: 'saved' }
-  | { status: 'failed'; message: string }
+  | { status: 'applied'; revision: number; size?: string }
+  | { status: 'saved'; size?: string }
+  | { status: 'failed'; message: string; generated?: boolean }
 const pendingDrops = new Map<string, TimelineDrop & { sceneId: string }>()
-const pendingStickers = new Map<
-  string,
-  {
-    revision: number
-    at: number
-    id?: string
-    blendMode?: BlendMode
-    done?: (result: StickerOutcome) => void
-    collect?: (job: Job) => void
+interface PendingSticker {
+  revision: number
+  at: number
+  id?: string
+  bubbleTarget?: string
+  projectId: string
+  sceneId: string
+  blendMode?: BlendMode
+  destination?: 'timeline' | 'library'
+  done?: (result: StickerOutcome) => void
+  collect?: (job: Job) => void
+}
+const pendingStickers = new Map<string, PendingSticker>()
+const earlyImports = new Map<string, Job>()
+let startingImports = 0
+
+// The terminal IPC event can precede the reply containing the new job id.
+async function registerSticker(request: Promise<string | null>, sticker: PendingSticker) {
+  startingImports++
+  try {
+    const id = await request
+    if (!id) return
+    pendingStickers.set(id, sticker)
+    const early = earlyImports.get(id)
+    if (early) {
+      earlyImports.delete(id)
+      finishImport(early)
+    }
+  } finally {
+    startingImports--
+    if (!startingImports) {
+      for (const job of earlyImports.values()) finishImport(job)
+      earlyImports.clear()
+    }
   }
->()
+}
+function stickerContext(project: Project, at: number) {
+  return { projectId: project.id, sceneId: project.sceneId, revision: project.revision, at }
+}
+export function registerGeneratedImageJob(
+  request: Promise<string>,
+  project: Project,
+  at: number,
+  destination: 'timeline' | 'library',
+) {
+  return new Promise<StickerOutcome>((done, reject) => {
+    void registerSticker(request, { ...stickerContext(project, at), destination, done }).catch(reject)
+  })
+}
 export async function placeSticker() {
   const { project, tick } = state()
   try {
-    const id = await window.lumia.sticker(project.settings.proxy)
-    if (id) pendingStickers.set(id, { revision: project.revision, at: tick })
+    await registerSticker(window.lumia.sticker(project.settings.proxy), stickerContext(project, tick))
   } catch (error) {
     notify(error)
   }
+}
+const bubbleInstruction = '\n只绘制一个横向对话气泡底图，尽量铺满画面，四周透明。中心留出浅色空白区域，所有装饰靠边，无字、无标点、无水印。'
+export async function generateBubble(
+  provider: 'gemini' | 'openai' | 'magpie',
+  prompt: string,
+  model: string | undefined,
+  target: string,
+) {
+  const { project, tick } = state()
+  const description = prompt.trim() + bubbleInstruction
+  if (description.length > 2000) throw Error('气泡提示词最多 ' + (2000 - bubbleInstruction.length) + ' 字')
+  const request = window.lumia.generateImage(provider, description, project.settings.proxy, { model, transparent: true })
+  await registerSticker(request, { ...stickerContext(project, tick), bubbleTarget: target })
 }
 export async function requestSticker(change: PatchProposal, done?: (result: StickerOutcome) => void) {
   const op = change.operations[0]
   const { project } = state()
   if (op.type !== 'generateSticker' || change.baseRevision !== project.revision) throw Error('贴纸提案已过期')
-  const id = await window.lumia.generateImage(op.provider, op.prompt, project.settings.proxy, {
+  const request = window.lumia.generateImage(op.provider, op.prompt, project.settings.proxy, {
     transparent: op.transparent,
     ...(op.model ? { model: op.model } : {}),
   })
-  pendingStickers.set(id, {
-    revision: project.revision,
-    at: op.at,
+  await registerSticker(request, {
+    ...stickerContext(project, op.at),
     id: change.id,
     blendMode: op.blendMode,
     done,
   })
 }
 export async function prepareSticker(op: Extract<Op, { type: 'generateSticker' }>, project: Project) {
-  const id = await window.lumia.generateImage(op.provider, op.prompt, project.settings.proxy, {
+  const request = window.lumia.generateImage(op.provider, op.prompt, project.settings.proxy, {
     transparent: op.transparent, model: op.model,
   })
-  return collectMedia(id, project)
+  return collectMedia(request, project)
 }
-function collectMedia(id: string, project: Project) {
+function collectMedia(request: Promise<string>, project: Project) {
   return new Promise<MediaAsset>((resolve, reject) => {
-    pendingStickers.set(id, {
-      revision: project.revision,
-      at: 0,
+    void registerSticker(request, {
+      ...stickerContext(project, 0),
       collect: (job) => {
-        if (job.status === 'succeeded' && job.assets?.length) resolve(job.assets[0])
+        if (state().project.id !== project.id) reject(Error('工程已更换，素材保存在原工程'))
+        else if (job.status === 'succeeded' && job.assets?.length) resolve(job.assets[0])
         else reject(Error(job.message ?? '素材生成已取消'))
       },
-    })
+    }).catch(reject)
   })
 }
 export async function compound(refresh = false) {
@@ -362,13 +575,28 @@ export async function compound(refresh = false) {
       tracks: structuredClone(project.tracks), bookmarks: [],
     }
     if (!refresh) {
+      const trackIds = new Map<string, string>()
+      const links = new Map<string, string>()
       for (const lane of lanes(child.tracks)) {
         lane.clips = lane.clips.filter((clip) => selected.includes(clip.id))
         if (lane.clips.length && (lane.locked || lane.hidden)) throw Error('请先解锁并显示所选轨道')
-        lane.id = uid()
-        lane.clips = lane.clips.map((clip) => ({
-          ...clip, id: uid(), trackId: lane.id, start: clip.start - start, end: clip.end - start,
-        }))
+        const id = uid()
+        if (lane.clips.length) trackIds.set(lane.id, id)
+        lane.id = id
+      }
+      for (const lane of lanes(child.tracks)) {
+        for (const clip of lane.clips) {
+          clip.id = uid()
+          clip.trackId = lane.id
+          clip.start -= start
+          clip.end -= start
+          if (clip.kind === 'text' && clip.caption?.sourceTrackId)
+            clip.caption.sourceTrackId = trackIds.get(clip.caption.sourceTrackId)
+          if (clip.linkId) {
+            if (!links.has(clip.linkId)) links.set(clip.linkId, uid())
+            clip.linkId = links.get(clip.linkId)
+          }
+        }
       }
       child.tracks.overlay = child.tracks.overlay.filter((lane) => lane.clips.length)
       child.tracks.audio = child.tracks.audio.filter((lane) => lane.clips.length)
@@ -376,7 +604,7 @@ export async function compound(refresh = false) {
     const subproject = { ...project, sceneId: child.id, sceneName: child.name, tracks: child.tracks, otherScenes: [] }
     const layers = await renderLayers(subproject)
     if (state().project !== project) throw Error('工程已更新，请重试')
-    const media = await collectMedia(await window.lumia.compound(subproject, layers), project)
+    const media = await collectMedia(window.lumia.compound(subproject, layers), project)
     if (state().project !== project) throw Error('工程已更新，请重试')
     if (refresh) {
       if (commit('更新复合片段', [{ type: 'refreshCompound', asset: media }])) notify('已更新父场景', 'ok')
@@ -417,39 +645,175 @@ export async function relink(asset: MediaAsset) {
 export function isBusy(job?: Job) {
   return job?.status === 'running' || job?.status === 'queued'
 }
+export function nudgeSelection(frames: number) {
+  const { project, selected } = state()
+  const delta = frame(project.fps) * frames
+  const editable = lanes(project.tracks).filter((track) => !track.locked).flatMap((track) => track.clips)
+  const ids = new Set(selected)
+  const links = new Set(editable.filter((clip) => ids.has(clip.id) && clip.linkId).map((clip) => clip.linkId))
+  const targets = allClips(project.tracks).filter((clip) => links.has(clip.linkId) || (ids.has(clip.id) && editable.includes(clip)))
+  if (targets.some((clip) => clip.start + delta < 0)) return notify('片段已到时间线起点')
+  commit('微移片段', targets.map((c) => replace({ ...c, start: c.start + delta, end: c.end + delta })))
+}
 export function shortcut(e: KeyboardEvent) {
-  const { modal, project: p, tick } = state()
+  const { modal, project: p, tick, shortcuts } = state()
   if (modal) return
-  if (document.querySelector('.studio')) return
-  const ctrl = e.ctrlKey || e.metaKey
-  const key = e.key.toLowerCase()
-  if (ctrl && key === 's') {
+  if (document.querySelector('.studio, .context-menu:popover-open')) return
+  const matched = matchAction(e, shortcuts ?? loadShortcuts())
+  if (!matched) return
+  if (matched.action === 'save') {
     e.preventDefault()
     if (document.activeElement instanceof HTMLElement) document.activeElement.blur()
     void saveNow()
     return
   }
-  if ((e.target as HTMLElement)?.closest('input,textarea,select,[contenteditable]')) return
-  if (ctrl && key === 'z') changeHistory(!e.shiftKey)
-  else if (ctrl && key === 'y') changeHistory(false)
-  else if (ctrl && key === 'i') set({ modal: 'import' })
-  else if (ctrl && key === 'e') set({ modal: 'export' })
-  else if (ctrl && key === 'd') edit('copy')
-  else if (ctrl && key === 'a') choose(allClips(p.tracks).map((c) => c.id))
-  else if (key === 'delete' || key === 'backspace') edit('delete')
-  else if (key === ' ' && !(e.target as HTMLElement)?.closest('button:focus-visible:not(.clip)')) toggle()
-  else if (key === 'arrowleft' || key === 'arrowright')
-    seek(tick + frame(p.fps) * (key === 'arrowleft' ? -1 : 1))
-  else if (key === 'home') seek(0)
-  else if (key === 'end') seek(duration(p.tracks))
-  else if (key === 'escape') choose([])
-  else if (key === 'b') edit('split')
-  else if (key === 'm') bookmark()
-  else return
+  const targetEl = e.target as HTMLElement | null
+  if (
+    targetEl?.closest(
+      'input:not([type="range"]):not([type="checkbox"]):not([type="radio"]):not([type="color"]),textarea,select,[contenteditable]',
+    )
+  )
+    return
+  if (
+    targetEl?.closest('input[type="range"],[role="spinbutton"]') &&
+    ['prevFrame', 'nextFrame', 'start', 'end', 'nudgeLeft', 'nudgeRight'].includes(matched.action)
+  )
+    return
+  switch (matched.action) {
+    case 'undo': changeHistory(true); break
+    case 'redo': changeHistory(false); break
+    case 'import': set({ modal: 'import' }); break
+    case 'export': set({ modal: 'export' }); break
+    case 'duplicate': edit('copy'); break
+    case 'selectAll': choose(allClips(p.tracks).map((c) => c.id)); break
+    case 'delete': edit('delete'); break
+    case 'playPause':
+      if ((e.target as HTMLElement)?.closest('button:focus-visible:not(.clip)')) return
+      toggle()
+      break
+    case 'nudgeLeft': nudgeSelection(matched.tenFrames ? -10 : -1); break
+    case 'nudgeRight': nudgeSelection(matched.tenFrames ? 10 : 1); break
+    case 'prevFrame': seek(tick - frame(p.fps)); break
+    case 'nextFrame': seek(tick + frame(p.fps)); break
+    case 'start': seek(0); break
+    case 'end': seek(duration(p.tracks)); break
+    case 'clearSelection': choose([]); break
+    case 'split': edit('split'); break
+    case 'bookmark': bookmark(); break
+    case 'production': set({ modal: 'production', playing: false }); break
+    default: return
+  }
   e.preventDefault()
 }
+function finishImport(job: Job) {
+  const sticker = pendingStickers.get(job.id)
+  const drop = pendingDrops.get(job.id)
+  pendingStickers.delete(job.id)
+  pendingDrops.delete(job.id)
+  if (job.status === 'succeeded' && !job.warnings?.length && state().job?.id === job.id) set({ job: undefined })
+  if (sticker?.collect) return sticker.collect(job)
+  const { project } = state()
+  if (job.projectId && job.projectId !== project.id && !sticker) return
+  if (job.status !== 'succeeded' || !job.assets?.length) {
+    if (job.status === 'succeeded' && job.restoredIds) {
+      const restored = new Set(job.restoredIds)
+      set({ missing: state().missing.filter((id) => !restored.has(id)), mediaVersion: state().mediaVersion + 1 })
+    }
+    sticker?.done?.({
+      status: 'failed',
+      message: job.status === 'cancelled' ? '贴纸生成已取消' : (job.message ?? '贴纸生成失败'),
+    })
+    return
+  }
+
+  if (sticker && sticker.projectId !== project.id) {
+    const message = '工程已切换，图片保存在原工程的 media 目录'
+    sticker.done?.({ status: 'failed', generated: true, message })
+    notify(message, 'ok')
+    return
+  }
+  const known = new Map(project.assets.map((a) => [a.hash, a]))
+  const ops: Op[] = []
+  const assets = job.assets.map((item) => {
+    const existing = known.get(item.hash)
+    if (existing) return existing
+    known.set(item.hash, item)
+    ops.push({ type: 'addAsset', asset: item })
+    return item
+  })
+  if (sticker) {
+    let result: StickerOutcome
+    try {
+      result = applySticker(project, sticker, assets[0], ops, !!job.warnings?.length)
+      if (result.status !== 'failed') {
+        result.size = job.message
+        if (job.message?.startsWith('请求') && !job.warnings?.length) notify(job.message, 'ok')
+      }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      notify(message)
+      result = { status: 'failed', generated: true, message }
+    }
+    sticker.done?.(result)
+    return
+  }
+  if (drop && drop.sceneId === project.sceneId) {
+    try {
+      const changes = dropAssets(project, assets, drop.at, drop.spot)
+      const ids = changes.flatMap((op) => (op.type === 'insert' ? [op.clip.id] : []))
+      if (commit('拖入素材', [...ops, ...changes], ids)) seek(drop.at)
+    } catch (error) {
+      notify(error)
+    }
+  } else {
+    if (ops.length) commit('导入素材', ops)
+    else notify('素材已在库中')
+    if (drop) notify('场景已切换，文件已导入素材库')
+  }
+}
+
+function applySticker(
+  project: Project,
+  sticker: PendingSticker,
+  asset: MediaAsset,
+  ops: Op[],
+  hasWarnings: boolean,
+): StickerOutcome {
+  const current = sticker.sceneId === project.sceneId && sticker.revision === project.revision
+  if (current && sticker.bubbleTarget && !hasWarnings) {
+    const target = allClips(project.tracks).find((clip) => clip.id === sticker.bubbleTarget)
+    if (target?.kind === 'text') {
+      const style = bubbleStyle({ template: 'image', assetId: asset.id })
+      if (commit('生成气泡底图', [...ops, replace({ ...target, ...style })], [target.id])) {
+        notify('已将生成的气泡应用到文字', 'ok')
+        return { status: 'applied', revision: state().project.revision }
+      }
+    }
+  }
+  if (current && !sticker.bubbleTarget && sticker.destination !== 'library') {
+    const operations = [...ops, ...insert(project, asset, sticker.at, { boundary: 0 })]
+    const end = operations.at(-1)
+    if (end?.type === 'insert') {
+      end.clip.transform.scale = 0.32
+      if (sticker.blendMode && end.clip.kind === 'image') end.clip.blendMode = sticker.blendMode
+    }
+    if (sticker.id) {
+      acceptAgent({ ...patch(project, '生成贴纸', operations), id: sticker.id, actor: 'agent' })
+    } else if (!commit('导入贴纸', operations, end?.type === 'insert' ? [end.clip.id] : [])) {
+      throw Error('贴纸未能加入时间线，图片已保存在工程 media 目录')
+    }
+    return { status: 'applied', revision: state().project.revision }
+  }
+  if (ops.length && !commit('导入生成图片到素材库', ops)) {
+    throw Error('图片未能加入素材库，文件已保存在工程 media 目录')
+  }
+  if (!hasWarnings) notify(current ? '生成的图片已加入素材库' : '工程已更新，图片已加入素材库', 'ok')
+  return { status: 'saved' }
+}
+
 export async function initialize(flushWorkspace?: () => Promise<unknown>) {
   const result = await window.lumia.open()
+  restoreQueue(result, notify)
   history = new History(result.project)
   saved = result.project.revision
   set({
@@ -465,85 +829,25 @@ export async function initialize(flushWorkspace?: () => Promise<unknown>) {
     save: '已保存',
     mediaVersion: 0,
     missing: result.missing,
+    recovery: result.recovery,
+    shortcuts: loadShortcuts(),
   })
   if (result.warning) notify(result.warning)
   window.lumia.onJob((job) => {
     set({ job })
-    const drop = pendingDrops.get(job.id)
-    const sticker = pendingStickers.get(job.id)
-    if (!isBusy(job)) pendingStickers.delete(job.id)
-    if (!isBusy(job)) pendingDrops.delete(job.id)
-    if (sticker?.collect && !isBusy(job)) {
-      sticker.collect(job)
-      if (job.status === 'succeeded') set({ job: undefined })
+    if (job.kind !== 'import' || isBusy(job)) return
+    if (startingImports && !pendingStickers.has(job.id)) {
+      earlyImports.set(job.id, job)
       return
     }
-    if (job.status === 'succeeded' && job.kind === 'import' && !job.assets) {
-      set({ missing: [], mediaVersion: state().mediaVersion + 1 })
-    }
-    if (job.status === 'succeeded' && job.assets?.length) {
-      const { project } = state()
-      const known = new Map(project.assets.map((a) => [a.hash, a]))
-      const ops: Op[] = []
-      const assets = job.assets.map((item) => {
-        const existing = known.get(item.hash)
-        if (existing) return existing
-        known.set(item.hash, item)
-        ops.push({ type: 'addAsset', asset: item })
-        return item
-      })
-      if (sticker && sticker.revision === project.revision) {
-        const operations = [...ops, ...insert(project, assets[0], sticker.at, { boundary: 0 })]
-        const end = operations.at(-1)
-        if (end?.type === 'insert') {
-          end.clip.transform.scale = 0.32
-          if (sticker.blendMode && end.clip.kind !== 'audio') end.clip.blendMode = sticker.blendMode
-        }
-        if (sticker.id) {
-          const command = { ...patch(project, '生成贴纸', operations), id: sticker.id, actor: 'agent' as const }
-          try {
-            acceptAgent(command)
-            sticker.done?.({ status: 'applied', revision: state().project.revision })
-          } catch (error) {
-            notify(error)
-            sticker.done?.({
-              status: 'failed',
-              message: error instanceof Error ? error.message : String(error),
-            })
-          }
-        } else commit('导入贴纸', operations, end?.type === 'insert' ? [end.clip.id] : [])
-      } else if (drop && drop.sceneId === project.sceneId) {
-        try {
-          const changes = dropAssets(project, assets, drop.at, drop.spot)
-          const ids = changes.flatMap((op) => (op.type === 'insert' ? [op.clip.id] : []))
-          if (commit('拖入素材', [...ops, ...changes], ids)) seek(drop.at)
-        } catch (error) {
-          notify(error)
-        }
-      } else {
-        if (ops.length) commit('导入素材', ops)
-        else notify('素材已在库中')
-        if (drop) notify('场景已切换，文件已导入素材库')
-        if (sticker) {
-          notify('工程已变化，贴纸已保存到素材库')
-          sticker.done?.({ status: 'saved' })
-        }
-      }
-    } else if (sticker && !isBusy(job)) {
-      sticker.done?.({
-        status: 'failed',
-        message: job.status === 'cancelled' ? '贴纸生成已取消' : (job.message ?? '贴纸生成失败'),
-      })
-    }
-    if (job.status === 'succeeded' && job.kind === 'import' && !job.warnings?.length)
-      set({ job: undefined })
+    finishImport(job)
   })
   window.lumia.onClose(async () => {
     if (document.activeElement instanceof HTMLElement) document.activeElement.blur()
     set({ playing: false })
-    const [workspace, project] = await Promise.allSettled([flushWorkspace?.(), saveNow()])
+    const [workspace, project, queue] = await Promise.allSettled([flushWorkspace?.(), saveNow(), flushQueue()])
     if (workspace.status === 'rejected') notify(workspace.reason)
-    let ok = workspace.status === 'fulfilled' && project.status === 'fulfilled' && project.value
+    let ok = workspace.status === 'fulfilled' && project.status === 'fulfilled' && project.value && queue.status === 'fulfilled'
     while (ok && saved !== state().project.revision) ok = await saveNow()
     await window.lumia.closeReady(ok)
   })
