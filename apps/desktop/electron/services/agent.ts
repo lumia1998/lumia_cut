@@ -49,6 +49,7 @@ export interface AgentCallOptions {
   isMagpieGateway?: boolean
   onStep?: (step: number, stage: string, trace?: string[]) => void
   onDelta?: (partialText: string) => void
+  assertCurrent?: () => void
   executeTool?: (name: string, args: Record<string, unknown>) => Promise<unknown>
 }
 
@@ -1274,11 +1275,15 @@ export async function runAgentLoop(options: AgentCallOptions): Promise<{
   const toolHistory: { name: string; ok: boolean }[] = []
   const trace: string[] = []
   const maxSteps = options.maxSteps ?? 12
+  const assertCurrent = () => {
+    signal.throwIfAborted()
+    options.assertCurrent?.()
+  }
 
   for (let step = 0; step < maxSteps; step++) {
-    signal.throwIfAborted()
     const stageLabel = step === 0 ? `连接模型 (${protocol})` : `第 ${step + 1} 步推理`
     onStep?.(step, stageLabel, [...trace])
+    assertCurrent()
     const turn = await sendTurn(
       protocol,
       settings.provider,
@@ -1291,6 +1296,7 @@ export async function runAgentLoop(options: AgentCallOptions): Promise<{
       signal,
       { isMagpie, sessionId, reasoningLevel, onDelta },
     )
+    assertCurrent()
     if (!turn.toolCalls.length || !executeTool) {
       return {
         answer: turn.text || (toolHistory.length ? '已完成工具编排并生成提案。' : ''),
@@ -1305,8 +1311,10 @@ export async function runAgentLoop(options: AgentCallOptions): Promise<{
       const label = friendlyToolLabel(call.name)
       trace.push(`⏳ ${label}`)
       onStep?.(step, label, [...trace])
+      assertCurrent()
       try {
         const result = await executeTool(call.name, call.args)
+        assertCurrent()
         toolHistory.push({ name: call.name, ok: true })
         trace[trace.length - 1] = `✓ ${label}`
         onStep?.(step, label, [...trace])
@@ -1328,6 +1336,7 @@ export async function runAgentLoop(options: AgentCallOptions): Promise<{
           ...(protocol === 'messages' && toolImages?.length ? { images: toolImages } : {}),
         })
       } catch (error) {
+        assertCurrent()
         toolHistory.push({ name: call.name, ok: false })
         trace[trace.length - 1] = `✗ ${label}`
         onStep?.(step, label, [...trace])
@@ -1335,7 +1344,11 @@ export async function runAgentLoop(options: AgentCallOptions): Promise<{
           role: 'tool',
           toolCallId: call.id,
           toolName: call.name,
-          toolResult: JSON.stringify({ error: error instanceof Error ? error.message : String(error) }),
+          toolResult: JSON.stringify({
+            error: settings.shareTranscript && settings.shareSkill && settings.shareFrames
+              ? (error instanceof Error ? error.message : String(error))
+              : '工具执行失败，请检查参数和共享设置',
+          }),
         })
       }
     }
@@ -1348,6 +1361,7 @@ export async function runAgentLoop(options: AgentCallOptions): Promise<{
       })
     }
   }
+  assertCurrent()
   const finalTurn = await sendTurn(
     protocol,
     settings.provider,
@@ -1360,6 +1374,7 @@ export async function runAgentLoop(options: AgentCallOptions): Promise<{
     signal,
     { isMagpie, sessionId, reasoningLevel },
   )
+  assertCurrent()
   return {
     answer: finalTurn.text || '已完成多步分析与操作提案。',
     protocol,
@@ -1392,7 +1407,7 @@ export class ProposalAccumulator {
   // Allow selective per-group acceptance when accumulated operations don't share newly created tracks or clips.
   private isIndependent(ops: TimelineOperation[]): boolean {
     if (this.hasAtomicSubProposal || (this.deferred.length > 0 && ops.length > 0)) return false
-    if (ops.some((op) => op.type === 'remove' || op.type === 'addScene' || op.type === 'addAsset')) return false
+    if (ops.some((op) => op.type === 'remove' || op.type === 'addScene' || op.type === 'addAsset' || op.type === 'settings')) return false
     const touchedClips = new Set<string>()
     const createdTracks = new Set<string>()
     let currentNewTracks = new Set<string>()

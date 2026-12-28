@@ -690,8 +690,8 @@ export function remove(p: Project, selected: string[], forceRipple?: boolean, fo
                 removedMain.every((m) => c.start < m.end) ||
                 removedMain.some((m) => c.start < m.end && c.end > m.end + tol)),
           )
-          .map((c) => ({ id: c.id, start: c.start, end: c.end }))
-        let overflowTrack: Track | undefined
+          .map((c) => ({ start: c.start, end: c.end }))
+        const destinations = [{ id: lane.id, ranges: fixedRanges }]
         for (const c of lane.clips) {
           if (removedSet.has(c.id)) continue
           if (c.unlinked) continue
@@ -701,17 +701,17 @@ export function remove(p: Project, selected: string[], forceRipple?: boolean, fo
           if (!shift) continue
           const nextStart = Math.max(0, c.start - shift)
           const nextEnd = nextStart + (c.end - c.start)
-          const collides = fixedRanges.some((r) => r.id !== c.id && r.start < nextEnd && r.end > nextStart)
-          if (collides) {
-            if (!overflowTrack) {
-              overflowTrack = makeTrack(lane.kind)
-              ops.push({ type: 'addTrack', track: overflowTrack })
-            }
-            ops.push(replace({ ...c, trackId: overflowTrack.id, start: nextStart, end: nextEnd }))
-          } else {
-            fixedRanges.push({ id: c.id, start: nextStart, end: nextEnd })
-            ops.push(replace({ ...c, start: nextStart, end: nextEnd }))
+          let destination = destinations.find(({ ranges }) =>
+            ranges.every((r) => r.end <= nextStart || r.start >= nextEnd),
+          )
+          if (!destination) {
+            const track = makeTrack(lane.kind)
+            ops.push({ type: 'addTrack', track })
+            destination = { id: track.id, ranges: [] }
+            destinations.push(destination)
           }
+          destination.ranges.push({ start: nextStart, end: nextEnd })
+          ops.push(replace({ ...c, trackId: destination.id, start: nextStart, end: nextEnd }))
         }
         continue
       }
@@ -815,7 +815,6 @@ export function addAdjustmentLayer(p: Project, at: number, lengthTicks = 5 * SEC
   const last = ops.at(-1)
   if (last?.type === 'insert' && last.clip.kind === 'shape') {
     last.clip.adjustment = true
-    last.clip.filter = { preset: 'none', brightness: 0, contrast: 1.05, saturation: 1.05, temperature: 0, vignette: 0 }
   }
   return ops
 }
@@ -858,6 +857,20 @@ export function duplicate(p: Project, selected: string[]): Op[] {
   return ops
 }
 
+function moveGroup(p: Project, movable: Clip[], ids: string[]) {
+  const moving = new Set(ids)
+  let added = movable.filter((c) => moving.has(c.id))
+  // A link can bring in a main clip, and a magnetic attachment can bring in another link.
+  while (added.length) {
+    const links = new Set(added.map((c) => c.linkId).filter((id): id is string => !!id))
+    const attached = new Set(p.settings.magnetic ? attachedClips(p, added) : [])
+    if (!links.size && !attached.size) break
+    added = movable.filter((c) => !moving.has(c.id) && (attached.has(c) || (c.linkId && links.has(c.linkId))))
+    for (const c of added) moving.add(c.id)
+  }
+  return movable.filter((c) => moving.has(c.id))
+}
+
 export function drag(
   p: Project,
   ids: string[],
@@ -873,22 +886,10 @@ export function drag(
   const lockedTrackIds = new Set(lanes(p.tracks).filter((lane) => lane.locked).map((lane) => lane.id))
   if (lockedTrackIds.has(primary.trackId)) return []
   const items = allClips(p.tracks)
-  const initialGroup =
-    edge === 'move' ? items.filter((c) => ids.includes(c.id) && !lockedTrackIds.has(c.trackId)) : [primary]
-  const linkIds = new Set(initialGroup.map((c) => c.linkId).filter((v): v is string => !!v))
-  const magneticAttachments =
-    edge === 'move' && p.settings.magnetic
-      ? attachedClips(p, initialGroup.filter((c) => c.trackId === p.tracks.main.id))
-      : []
-  const attachedIds = new Set(magneticAttachments.map((c) => c.id))
   const group =
-    edge === 'move' && (linkIds.size || attachedIds.size)
-      ? items.filter(
-          (c) =>
-            !lockedTrackIds.has(c.trackId) &&
-            (ids.includes(c.id) || (c.linkId && linkIds.has(c.linkId)) || attachedIds.has(c.id)),
-        )
-      : initialGroup
+    edge === 'move' ? moveGroup(p, items.filter((c) => !lockedTrackIds.has(c.trackId)), ids) : [primary]
+  if (edge === 'move' && group.length === 1 && target && lockedTrackIds.has(target)) return []
+  const minShift = edge === 'move' ? -Math.min(...group.map((c) => c.start)) : -Infinity
   const anchors = [
     0,
     cursor,
@@ -902,7 +903,7 @@ export function drag(
     for (const point of edge === 'move' ? [primary.start, primary.end] : [primary[edge]]) {
       for (const anchor of anchors) {
         const gap = anchor - (point + delta)
-        if (Math.abs(gap) < distance) {
+        if (Math.abs(gap) < distance && anchor - point >= minShift) {
           distance = Math.abs(gap)
           shift = delta + gap
           snapped = anchor
@@ -914,7 +915,7 @@ export function drag(
   shift = Math.round(shift / step) * step
   if (snapped !== undefined) onSnap?.(snapped)
   if (edge === 'move') {
-    shift = Math.max(shift, -Math.min(...group.map((c) => c.start)))
+    shift = Math.max(shift, minShift)
     return group.map((c) => ({
       ...c,
       start: c.start + shift,

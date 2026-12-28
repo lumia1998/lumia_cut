@@ -29,12 +29,23 @@ export const useExportQueue = create<QueueState>(() => ({
   },
 }))
 
-let pending = Promise.resolve()
-let reportFailure: (error: unknown) => void
+function newSession(report: (error: unknown) => void) {
+  return {
+    report,
+    lifetime: new AbortController(),
+    pending: Promise.resolve(),
+    active: undefined as AbortController | undefined,
+    run: undefined as Promise<void> | undefined,
+  }
+}
+
+export let queueSession = newSession(() => {})
 
 export function restoreQueue({ project, queue }: OpenedProject, report: (error: unknown) => void) {
-  reportFailure = report
-  pending = Promise.resolve()
+  queueSession.lifetime.abort()
+  queueSession.active?.abort()
+  queueSession = newSession(report)
+  if (queue?.projectId !== project.id) queue = undefined
   const names = new Map(scenesOf(project).map((scene) => [scene.id, scene.name]))
   const items = (queue?.items ?? []).map((entry): ExportQueueItem => {
     if (entry.status === 'succeeded') return { ...entry, progress: 1 }
@@ -57,24 +68,52 @@ export function restoreQueue({ project, queue }: OpenedProject, report: (error: 
 }
 
 function persist() {
+  const session = queueSession
   const { projectId, folder, items, paused, options } = useExportQueue.getState()
   // Main serializes these atomic writes. Leave out high-frequency encoder events.
-  pending = window.lumia.saveExportQueue({
-    projectId, folder, paused, options,
-    items: items.map(({ id, sceneId, sceneName, status, error, output }) => ({
-      id, sceneId, sceneName, status, error, output,
-    })),
+  async function save() {
+    await window.lumia.saveExportQueue({
+      projectId, folder, paused, options,
+      items: items.map(({ id, sceneId, sceneName, status, startedAt, error, output }) => ({
+        id, sceneId, sceneName, status, startedAt, error, output,
+      })),
+    })
+  }
+  const pending = save()
+  session.pending = pending
+  void pending.catch((error) => {
+    if (session === queueSession && pending === session.pending) session.report(error)
   })
-  void pending.catch(reportFailure)
 }
 
 export async function flushQueue() {
-  try {
-    await pending
-  } catch {
-    persist()
-    await pending
+  const session = queueSession
+  let retried = false
+  while (session === queueSession) {
+    const writing = session.pending
+    try {
+      await writing
+      if (session === queueSession && writing === session.pending) return
+    } catch (error) {
+      if (session !== queueSession || writing !== session.pending) continue
+      if (retried) throw error
+      retried = true
+      persist()
+    }
   }
+  throw Error('工程已切换，请重新打开原工程')
+}
+
+export async function stopQueue() {
+  const session = queueSession
+  if (useExportQueue.getState().running) {
+    setQueue({ paused: true })
+    if (session.active) {
+      session.active.abort()
+      await session.run
+    }
+  }
+  await flushQueue()
 }
 
 export function setQueue(update: Partial<QueueState> | ((state: QueueState) => Partial<QueueState>)) {

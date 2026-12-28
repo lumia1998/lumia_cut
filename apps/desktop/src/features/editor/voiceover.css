@@ -1,0 +1,62 @@
+.audio-library .panel-title input {
+  width: calc(100% - 100px);
+  min-width: 0;
+}
+.audio-library .panel-title:has(> .voiceover) {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  background: var(--panel);
+}
+.audio-library .panel-title:has(> .voiceover) > :not(.voiceover) {
+  display: none;
+}
+.voiceover {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.voiceover [role='status'] {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  margin-right: auto;
+}
+.voiceover i {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--red-11);
+}
+.voiceover meter {
+  flex: 1;
+  min-width: 12px;
+  width: 0;
+  height: 12px;
+}
+.voiceover meter::-webkit-meter-bar {
+  background: var(--slate-6);
+  border: 0;
+}
+.voiceover meter::-webkit-meter-optimum-value {
+  background: var(--mint-9);
+}
+.voiceover .button:has(span) svg {
+  fill: var(--red-11);
+  color: var(--red-11);
+}
+@container (width < 210px) {
+  .audio-library .panel-title {
+    padding-inline: 6px;
+  }
+  .voiceover {
+    gap: 3px;
+  }
+  .voiceover .button span {
+    display: none;
+  }
+}

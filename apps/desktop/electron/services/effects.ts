@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process'
 import { existsSync } from 'node:fs'
-import { copyFile, mkdir, writeFile } from 'node:fs/promises'
+import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import {
   SECOND,
@@ -16,6 +16,7 @@ import {
 } from '@lumia/core-schema'
 import type { MediaTools } from './tools'
 import type { Progress } from './media'
+import { ExportWork } from './exportWork'
 
 export function composition(
   clip: Extract<Clip, { kind: 'text' }>,
@@ -114,7 +115,7 @@ export async function renderEffects(
   tools: MediaTools,
   p: Project,
   options: ExportOptions,
-  work: string,
+  workspace: string | ExportWork,
   paths: EffectPaths,
   signal: AbortSignal,
   report: Progress,
@@ -125,26 +126,29 @@ export async function renderEffects(
     .flatMap((t) => t.clips)
     .filter((c): c is Extract<Clip, { kind: 'text' }> => c.kind === 'text' && !!c.effect)
   if (effects.length > 40) throw Error('单次最多渲染 40 个动效')
+  const work = typeof workspace === 'string' ? await ExportWork.at(workspace) : workspace
   const dims: CanvasSize | { width: number; height: number } = outputDimensions(p.canvas, options.resolution)
   for (const [index, c] of effects.entries()) {
     signal.throwIfAborted()
     if (!paths.browser || !existsSync(paths.cli) || !existsSync(paths.gsap) || !existsSync(paths.browser))
       throw Error('缺少 HyperFrames 或本机 Chromium 浏览器，请安装 Chrome 或 Edge 后重试')
     report(0.01, '渲染透明动效 ' + (index + 1) + '/' + effects.length)
-    const dir = join(work, 'fx-' + c.id)
-    const file = join(work, c.id + '.mov')
-    await mkdir(dir)
-    await copyFile(join(work, c.id + '.png'), join(dir, 'layer.png'))
+    const folder = 'fx-' + c.id
+    const dir = await work.makeFolder(folder)
+    await work.write(join(folder, 'layer.png'), await readFile(join(work.dir, c.id + '.png')))
     const highlights = karaokeStops(c).map((_, i) => `layer-${i + 1}.png`)
     for (const [i, name] of highlights.entries()) {
       signal.throwIfAborted()
-      await copyFile(join(work, `${c.id}.${i + 1}.png`), join(dir, name))
+      await work.write(join(folder, name), await readFile(join(work.dir, `${c.id}.${i + 1}.png`)))
     }
-    await copyFile(paths.gsap, join(dir, 'gsap.min.js'))
-    await writeFile(join(dir, 'index.html'), composition(c, false, 'layer.png', dims, highlights))
+    await work.write(join(folder, 'gsap.min.js'), await readFile(paths.gsap))
+    await work.write(join(folder, 'index.html'), composition(c, false, 'layer.png', dims, highlights))
+    const metadata = await work.makeFolder(join(folder, '.hyperframes'))
+    const scratch = await work.makeScratch()
     signal.throwIfAborted()
     const rate = options.fps.den === 1 ? String(options.fps.num) : options.fps.num + '/' + options.fps.den
-    await new Promise<void>((resolve, reject) => {
+    const render = (file: string) => new Promise<void>((resolve, reject) => {
+      signal.throwIfAborted()
       const proc = spawn(
         paths.node,
         [
@@ -173,8 +177,11 @@ export async function renderEffects(
             HYPERFRAMES_NO_TELEMETRY: '1',
             HYPERFRAMES_BROWSER_PATH: paths.browser,
             HF_CLI_TELEMETRY_DISABLED: '1',
-            TEMP: work,
-            TMP: work,
+            HYPERFRAMES_NO_PREVIEW_DISCOVERY: '1',
+            HYPERFRAMES_HISTORY_ROOT: join(scratch, 'history'),
+            TEMP: scratch,
+            TMP: scratch,
+            TMPDIR: scratch,
           },
           stdio: ['ignore', 'pipe', 'pipe'],
         },
@@ -209,8 +216,16 @@ export async function renderEffects(
         else reject(Error('HyperFrames 渲染失败 ' + log.slice(-850)))
       })
     })
-    signal.throwIfAborted()
+    const rendered = join(scratch, 'fx.mov')
+    try {
+      await render(rendered)
+    } finally {
+      // HyperFrames also writes state beside the input HTML, including on cancellation.
+      await work.recordGenerated(metadata, ['history-id', 'video-state.json', 'video-state.json.bak', 'video-state-lock'])
+    }
+    const file = await work.acceptRender(rendered, c.id + '.mov', signal)
     const info = await tools.probe(file, signal)
+    await work.checkRendered(file)
     const video = info.streams.find((s) => s.codec_name === 'prores' && s.pix_fmt?.startsWith('yuva'))
     if (!video) throw Error('动效缺少透明通道')
     if (

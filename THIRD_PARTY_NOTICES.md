@@ -34,7 +34,7 @@ LumiaCut 默认使用 OPPO Sans 4.0。内置合成音效按 CC0 提供。工坊�
 - **FFmpeg / FFprobe**（打包目录 `resources/vendor/bin/`）：
   - 当前开发/便携构建引用 `ffmpeg-9.0-full_build`（采用 **GNU GPL v3** 许可，随发行包完整附带 `resources/vendor/FFmpeg-LICENSE.txt` 与构建清单 `resources/vendor/media-tools.json`）。
   - 随本软件分发 GPLv3 版 FFmpeg 时，必须同时附带 `FFmpeg-LICENSE.txt` 并履行 GPLv3 对应的完整源代码提供义务；如需闭源商业分发，请替换为 LGPL 编译版本（移除 libx264/libx265 等 GPL 组件，改用系统硬件编码器或 OpenH264/SVT-AV1）。
-- **核心开源组件**：Electron (MIT)、React (MIT)、Zustand (MIT)、Immer (MIT)、Zod (MIT)、yaml (ISC)、GSAP (Standard No Charge License)、HyperFrames (Apache-2.0)、Lucide Icons (ISC)、FastAPI (MIT)、yt-dlp (Unlicense)、OpenTimelineIO (Apache-2.0)、LanceDB (Apache-2.0)、pyJianYingDraft (Apache-2.0)、defusedxml (PSF-2.0)。
+- **核心开源组件**：Electron (MIT)、React (MIT)、Zustand (MIT)、Immer (MIT)、Zod (MIT)、yaml (ISC)、GSAP (Standard No Charge License)、HyperFrames (Apache-2.0)、Lucide Icons (ISC)、FastAPI (MIT)、yt-dlp (Unlicense)、yt-dlp-ejs (Unlicense AND MIT AND ISC)、OpenTimelineIO (Apache-2.0)、LanceDB (Apache-2.0)、pyJianYingDraft (Apache-2.0)、defusedxml (PSF-2.0)。
 
 ## 4. 本地 AI 模型权重清单（与 `services/ai-sidecar/models.lock.json` 逐项对应）
 

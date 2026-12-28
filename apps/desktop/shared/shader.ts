@@ -9,6 +9,10 @@ void main() {
   gl_Position = vec4(2.0 * p - 1.0, 0.0, 1.0);
 }`
 
+// ClipMask has a base shape and up to four additional layers.
+export const maxMaskLayers = 5
+export const maxPenPoints = 64
+
 export const fragmentShader = `#version 300 es
 precision highp float;
 precision highp sampler3D;
@@ -20,6 +24,7 @@ uniform float cubeSize;
 uniform vec3 domainMin, domainMax;
 uniform vec2 size;
 uniform vec4 balance, tone, detail;
+uniform vec4 compositeBackground;
 uniform vec3 bands[7];
 uniform vec4 curves[5];
 uniform vec4 face;
@@ -28,19 +33,15 @@ uniform vec3 keyColor;
 uniform vec2 keyRange;
 uniform int mode;
 uniform float time, strength;
-uniform int maskType;
 uniform bool localGrade, cutoutMask;
 uniform vec4 maskTransform;
-uniform vec4 maskBox;
-uniform vec3 maskEdge;
-uniform vec2 polygon[128];
-uniform int vertices;
 uniform int maskLayerCount;
-uniform int maskLayerType[4];
-uniform int maskLayerCombine[4];
-uniform vec4 maskLayerBox[4];
-uniform vec3 maskLayerEdge[4];
-uniform ivec2 maskLayerPoly[4];
+uniform ivec3 maskInfo[${maxMaskLayers}]; // shape, combine, pen edge count
+uniform vec4 maskBox[${maxMaskLayers}];
+uniform vec3 maskEdge[${maxMaskLayers}];
+layout(std140) uniform PenPaths {
+  vec4 penSegments[${maxMaskLayers * maxPenPoints}];
+};
 
 float hash(vec2 p) {
   vec3 v = fract(vec3(p.xyx) * vec3(.1031,.11369,.13787));
@@ -48,10 +49,39 @@ float hash(vec2 p) {
   return fract((v.x + v.y) * v.z);
 }
 float luminance(vec3 col) { return dot(col, vec3(.2126,.7152,.0722)); }
-vec4 sampleAt(vec2 pos) { return texture(source, clamp(pos,0.,1.)); }
+vec4 sampleAt(vec2 pos) {
+  vec4 raw=texture(source, clamp(pos,0.,1.));
+  // An adjustment grades the composited canvas, including the neighbors used for sharpening.
+  if(mode==0 && compositeBackground.a>0.)
+    return vec4(mix(compositeBackground.rgb,raw.rgb,raw.a),1.);
+  return raw;
+}
 
-float evalSingleMask(vec2 p, int mType, vec4 mBox, vec3 mEdge, int polyStart, int polyCount) {
-  if (mType == 0) return 1.;
+float penWeight(vec2 p, int layer) {
+  vec4 bounds = maskBox[layer];
+  if (any(lessThan(p, bounds.xy)) || any(greaterThan(p, bounds.zw))) return 0.;
+  float feather = maskEdge[layer].y;
+  bool inside = false;
+  float edge = 2.;
+  for (int i = 0; i < ${maxPenPoints}; i++) {
+    if (i >= maskInfo[layer].z) break;
+    vec4 segment = penSegments[layer * ${maxPenPoints} + i];
+    vec2 prev = segment.xy, cur = segment.zw;
+    if ((cur.y>p.y)!=(prev.y>p.y) && p.x<(prev.x-cur.x)*(p.y-cur.y)/(prev.y-cur.y)+cur.x) inside=!inside;
+    if (feather > 0.) {
+      vec2 side = cur-prev;
+      float t = clamp(dot(p-prev,side)/max(dot(side,side),1e-10),0.,1.);
+      edge = min(edge, distance(p,prev+t*side));
+    }
+  }
+  return inside ? clamp(2.*edge/max(.001,feather),0.,1.) : 0.;
+}
+
+float evalSingleMask(vec2 p, int layer) {
+  int mType = maskInfo[layer].x;
+  if (mType == 6) return penWeight(p, layer);
+  vec4 mBox = maskBox[layer];
+  vec3 mEdge = maskEdge[layer];
   vec2 d = (p - mBox.xy) * 2.;
   float c = cos(mEdge.x), s = sin(mEdge.x);
   d = vec2((d.x*c + d.y*s)/mBox.w, d.y*c - d.x*s);
@@ -62,37 +92,18 @@ float evalSingleMask(vec2 p, int mType, vec4 mBox, vec3 mEdge, int polyStart, in
   if (mType == 3) dist = a.x+a.y;
   if (mType == 4) dist = .5+d.y*.5;
   if (mType == 5) dist = a.y;
-  float weight = clamp((mBox.z-dist)/max(.001,mEdge.y),0.,1.);
-  if (mType == 6 && polyCount >= 3) {
-    bool inside = false;
-    float edge = 2.;
-    vec2 prev = polygon[polyStart + polyCount - 1];
-    for (int i=0;i<64;i++) {
-      if (i >= polyCount) break;
-      vec2 cur=polygon[polyStart + i];
-      if ((cur.y>p.y)!=(prev.y>p.y) && p.x<(prev.x-cur.x)*(p.y-cur.y)/(prev.y-cur.y)+cur.x) inside=!inside;
-      if (mEdge.y > 0.) {
-        vec2 side = cur-prev;
-        float t = clamp(dot(p-prev,side)/max(dot(side,side),1e-10),0.,1.);
-        edge = min(edge, distance(p,prev+t*side));
-      }
-      prev=cur;
-    }
-    weight = inside ? clamp(2.*edge/max(.001,mEdge.y),0.,1.) : 0.;
-  }
-  return mEdge.z > .5 ? 1.-weight : weight;
+  return clamp((mBox.z-dist)/max(.001,mEdge.y),0.,1.);
 }
 
 float maskAt(vec2 p) {
-  if (maskType == 0) return 1.;
+  if (maskLayerCount == 0) return 1.;
   p = p * maskTransform.xy + maskTransform.zw;
-  float result = evalSingleMask(p, maskType, maskBox, maskEdge, 0, vertices);
-  for (int i = 0; i < 4; i++) {
+  float result = 0.;
+  for (int i = 0; i < ${maxMaskLayers}; i++) {
     if (i >= maskLayerCount) break;
-    int lt = maskLayerType[i];
-    if (lt == 0) continue;
-    float m = evalSingleMask(p, lt, maskLayerBox[i], maskLayerEdge[i], maskLayerPoly[i].x, maskLayerPoly[i].y);
-    int op = maskLayerCombine[i];
+    float m = evalSingleMask(p, i);
+    if (maskEdge[i].z > .5) m = 1. - m;
+    int op = maskInfo[i].y;
     if (op == 0) result = max(result, m);
     else if (op == 1) result = result * (1. - m);
     else result = min(result, m);

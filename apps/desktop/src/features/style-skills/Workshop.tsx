@@ -42,6 +42,7 @@ import {
   type TechniqueCategory,
 } from '@lumia/core-schema'
 import { Button, Tool } from '../../components/ui'
+import { trackPointer } from '../../components/pointer'
 import { describeAction } from '@lumia/editor-core'
 import { notify, useEditor } from '../editor/state'
 import { Copilot } from '../editor/Assistant'
@@ -1143,8 +1144,12 @@ function Source({
         length(nextSpan)
       }
     }
-    window.addEventListener('pointermove', move)
-    window.addEventListener('pointerup', () => window.removeEventListener('pointermove', move), { once: true })
+    trackPointer(e.pointerId, move, (event) => {
+      if (!event) {
+        position(initStart)
+        length(initSpan)
+      }
+    })
   }
   const loadLink = (at: number, targetUrl?: string) =>
     studio({ action: 'link', url: (targetUrl ?? url).trim(), cookies, at })

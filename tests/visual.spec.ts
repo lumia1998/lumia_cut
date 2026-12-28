@@ -1,8 +1,8 @@
 import { expect, test, type Page } from '@playwright/test'
 import { execFileSync } from 'node:child_process'
-import { readFile } from 'node:fs/promises'
+import { readFile, readdir, unlink, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
-import { join, resolve } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import { button, launch, loadAssets, media, selectOutput, verifyExport } from './helpers'
 import { assertCleanLayout } from './ui-diagnostics'
 
@@ -20,6 +20,244 @@ function colorClips(dir: string, seconds: number) {
     return file
   })
 }
+
+function gradePixel(pixels: Buffer, frame = 0, x = 80) {
+  const start = ((frame * 90 + 45) * 160 + x) * 3
+  return [...pixels.subarray(start, start + 3)]
+}
+
+function pixelColor([r, g, b]: number[]) {
+  if (r > 180 && g < 70 && b < 70) return 'red'
+  if (g > 180 && r < 70 && b < 70) return 'green'
+  if (r > 24 && Math.max(r, g, b) - Math.min(r, g, b) < 10) return 'gray'
+  return [r, g, b]
+}
+
+const gradeOutput = ['-vf', 'scale=160:90:flags=area', '-pix_fmt', 'rgb24', '-f', 'rawvideo', 'pipe:1']
+async function previewPixel(page: Page, x = 80) {
+  const input = await page.locator('.screen').screenshot({ style: '.layer-target { visibility: hidden }' })
+  const pixels = execFileSync(resolve('vendor/bin/ffmpeg.exe'), ['-v', 'error', '-i', 'pipe:0', ...gradeOutput],
+    { input, windowsHide: true })
+  return gradePixel(pixels, 0, x)
+}
+
+async function gradeFilm({ app, page }: Awaited<ReturnType<typeof launch>>, dir: string) {
+  const output = join(dir, 'film.mp4')
+  await selectOutput(app, output)
+  await button(page, '导出').click()
+  await page.getByLabel('分辨率').selectOption('720')
+  await page.getByLabel('帧率').selectOption('30')
+  await page.getByLabel('硬件加速').uncheck()
+  await button(page, '开始导出').click()
+  await verifyExport(page)
+  return execFileSync(resolve('vendor/bin/ffmpeg.exe'), ['-v', 'error', '-i', output, ...gradeOutput],
+    { windowsHide: true, maxBuffer: 10 * 1024 * 1024 })
+}
+
+test('adjustment preserves placement and local masks through paste, undo, reload and frame boundaries', async ({}, info) => {
+  const dir = info.outputPath('grade')
+  const editor = await launch(dir)
+  const { app, page } = editor
+  try {
+    await page.setViewportSize({ width: 1440, height: 900 })
+    await loadAssets(app, page, colorClips(dir, 6))
+    await button(page, '添加 red.mp4').click()
+    const scale = page.getByLabel('缩放', { exact: true })
+    await scale.fill('77')
+    await page.getByText('蒙版与绿幕抠像', { exact: true }).click()
+    await page.getByLabel('画中画蒙版').selectOption('rect')
+    await page.getByLabel('范围', { exact: true }).fill('25')
+    await page.getByLabel('仅在蒙版区域局部调色').check()
+    await expect.poll(async () => pixelColor(await previewPixel(page, 40))).toBe('red')
+    await button(page, '添加调节图层（全局调色）').click()
+    await expect(page.getByRole('heading', { name: '调节图层', exact: true })).toBeVisible()
+    await expect(page.getByLabel('图形', { exact: true })).toHaveCount(0)
+    await expect(scale).toHaveCount(0)
+    await expect(button(page, '重置调色')).toBeDisabled()
+    const layer = page.locator('.clip.shape')
+    await layer.click({ button: 'right' })
+    await expect(page.getByRole('menuitem', { name: '复制调色' })).toBeVisible()
+    await expect(page.getByRole('menuitem', { name: /添加入场叠化/ })).toHaveCount(0)
+    await page.keyboard.press('Escape')
+    await button(page, '转场').click()
+    await button(page, '叠化').click()
+    await expect(page.locator('.toast').last()).toContainText('调节图层仅用于调色')
+    await page.getByLabel('亮度', { exact: true }).fill('50')
+    await expect.poll(async () => (await previewPixel(page, 8))[0]).toBeGreaterThan(120)
+    await button(page, '重置调色').click()
+    await expect.poll(async () => (await previewPixel(page, 8))[0]).toBeLessThan(22)
+    const preset = page.getByLabel('开源滤镜预设')
+    await preset.selectOption('bw')
+    await expect.poll(async () => pixelColor(await previewPixel(page))).toBe('gray')
+    await button(page, '复制调色').click()
+    await page.locator('.clip.video').click()
+    await expect(button(page, '选择性粘贴…')).toHaveCount(0)
+    await button(page, '粘贴调色').click()
+    await expect(scale).toHaveValue('77')
+    await expect(preset).toHaveValue('bw')
+    await expect(page.getByLabel('仅在蒙版区域局部调色')).toBeChecked()
+    await page.keyboard.press('Control+z')
+    await expect(preset).toHaveValue('none')
+    await page.keyboard.press('Control+y')
+    await expect(preset).toHaveValue('bw')
+    await page.keyboard.press('Control+z')
+    await expect(preset).toHaveValue('none')
+    const project = await savedProject(page)
+    const source = project.tracks.main.clips[0]
+    expect(source).toMatchObject({ transform: { scale: .77 }, localGrade: true, mask: { shape: 'rect', radius: .25 } })
+    expect(source).not.toHaveProperty('transitionIn')
+    await page.reload()
+    await layer.click()
+    await expect(preset).toHaveValue('bw')
+    await expect.poll(async () => pixelColor(await previewPixel(page))).toBe('gray')
+    const pixels = await gradeFilm(editor, dir)
+    expect(pixels.length).toBe(180 * 160 * 90 * 3)
+    for (const frame of [0, 149, 150, 179]) {
+      for (const x of [40, 80]) expect(pixelColor(gradePixel(pixels, frame, x))).toBe(frame < 150 ? 'gray' : 'red')
+    }
+  } finally {
+    await app.close()
+  }
+})
+
+test('adjustment grades the canvas behind transparent pixels in preview and export', async ({}, info) => {
+  const dir = info.outputPath('transparent')
+  const editor = await launch(dir)
+  const { app, page } = editor
+  try {
+    const file = join(dir, 'half.png')
+    media(['-f', 'lavfi', '-i', 'color=black@0:s=640x360,format=rgba,drawbox=x=320:y=0:w=320:h=360:color=red:t=fill:replace=1',
+      '-frames:v', '1', file])
+    await page.setViewportSize({ width: 1440, height: 900 })
+    await button(page, '项目设置').click()
+    await page.getByLabel('画布背景填充').selectOption('color')
+    await page.getByLabel('背景颜色').fill('#00ff00')
+    await button(page, '保存设置').click()
+    await loadAssets(app, page, [file])
+    await button(page, '添加 half.png').click()
+    await expect.poll(async () => pixelColor(await previewPixel(page, 40))).toBe('green')
+    await expect.poll(async () => pixelColor(await previewPixel(page, 120))).toBe('red')
+    await button(page, '添加调节图层（全局调色）').click()
+    await page.getByLabel('开源滤镜预设').selectOption('bw')
+    await expect.poll(async () => pixelColor(await previewPixel(page, 120))).toBe('gray')
+    await expect.poll(async () => pixelColor(await previewPixel(page, 40))).toBe('gray')
+    const pixels = await gradeFilm(editor, dir)
+    for (const x of [40, 120]) expect(pixelColor(gradePixel(pixels, 0, x))).toBe('gray')
+    expect(gradePixel(pixels, 0, 40)[0]).toBeGreaterThan(gradePixel(pixels, 0, 120)[0])
+  } finally {
+    await app.close()
+  }
+})
+
+test('adjustment LUT survives template reuse in another project without either original file', async ({}, info) => {
+  const dir = info.outputPath('template-lut')
+  const editor = await launch(dir)
+  const { app, page } = editor
+  try {
+    await page.setViewportSize({ width: 1440, height: 900 })
+    const [red, blue] = colorClips(dir, 2)
+    await loadAssets(app, page, [red])
+    await button(page, '添加 red.mp4').click()
+    await button(page, '添加调节图层（全局调色）').click()
+    const file = join(dir, 'green.cube')
+    await writeFile(file, 'LUT_3D_SIZE 2\n' + '0 1 0\n'.repeat(8))
+    await app.evaluate(({ dialog }, path) => {
+      dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [path] })
+    }, file)
+    await button(page, '导入 .cube 3D LUT').click()
+    await expect.poll(async () => pixelColor(await previewPixel(page))).toBe('green')
+    const original = await savedProject(page)
+    const originalLayer = original.tracks.overlay.flatMap((lane) => lane.clips).find((c) => c.kind === 'shape')
+    const source = originalLayer?.filter?.lutPath
+    expect(dirname(source!)).toBe(join(dir, 'lumiacut', 'projects', original.id, 'luts'))
+    await button(page, '创作工作台').click()
+    await page.getByRole('tab', { name: '模板工程' }).click()
+    await page.getByLabel('新模板名称').fill('跨工程调色')
+    const lutBytes = await readFile(source!)
+    await unlink(source!)
+    await button(page, '保存当前场景为模板').click()
+    await expect(page.locator('.modal [role="alert"]')).toContainText('LUT 文件缺失或损坏', { timeout: 3000 })
+    await expect(page.locator('.prod-card')).toHaveCount(0)
+    await writeFile(source!, lutBytes)
+    await button(page, '重新加载模板库').click()
+    await expect(page.getByLabel('新模板名称')).toHaveValue('跨工程调色')
+    await button(page, '保存当前场景为模板').click()
+    await expect(page.locator('.prod-card')).toContainText('跨工程调色')
+    await button(page, '关闭').click()
+    await button(page, '项目草稿箱').click()
+    await page.getByLabel('新工程名').fill('调色目标')
+    await page.getByLabel('新工程画布').selectOption('16:9-1080')
+    await button(page, '新建').click()
+    await expect(page.locator('.modal')).toBeHidden()
+    await unlink(file)
+    await unlink(source!)
+    await loadAssets(app, page, [blue])
+    const next = await savedProject(page)
+    await button(page, '创作工作台').click()
+    await page.getByRole('tab', { name: '智能配音' }).click()
+    await page.getByRole('tab', { name: '数字人与口型' }).click()
+    expect(await readdir(join(dir, 'lumiacut', 'projects', next.id))).not.toContain('luts')
+    await page.getByRole('tab', { name: '模板工程' }).click()
+    await expect(page.getByLabel('替换占位素材 red.mp4').locator('option:checked')).toHaveText('blue.mp4')
+    await page.getByRole('tab', { name: '批量成片' }).click()
+    await expect(page.getByLabel('批量成片模板').locator('option')).toHaveCount(2)
+    expect(await readdir(join(dir, 'lumiacut', 'projects', next.id))).not.toContain('luts')
+    await page.getByRole('tab', { name: '模板工程' }).click()
+    const archive = join(dir, 'lumiacut', 'template-luts')
+    const stored = join(archive, (await readdir(archive))[0])
+    await writeFile(stored, 'LUT_3D_SIZE 2\n' + '1 0 0\n'.repeat(8))
+    await button(page, '套用模板并新建场景').click()
+    await expect(page.locator('.modal [role="alert"]')).toContainText('LUT 文件缺失或损坏')
+    expect(await readdir(join(dir, 'lumiacut', 'projects', next.id))).not.toContain('luts')
+    await writeFile(stored, lutBytes)
+    await button(page, '重新加载模板库').click()
+    await button(page, '套用模板并新建场景').click()
+    await expect(page.locator('.modal')).toBeHidden()
+    const target = await savedProject(page)
+    expect(target.id).not.toBe(original.id)
+    const layer = target.tracks.overlay.flatMap((lane) => lane.clips).find((c) => c.kind === 'shape')
+    expect(dirname(layer?.filter?.lutPath ?? '')).toBe(join(dir, 'lumiacut', 'projects', target.id, 'luts'))
+    await page.reload()
+    await expect.poll(async () => pixelColor(await previewPixel(page))).toBe('green')
+    expect(pixelColor(gradePixel(await gradeFilm(editor, dir)))).toBe('green')
+  } finally {
+    await app.close()
+  }
+})
+
+test('adjustment uses the project copy of a long named UTF-8 LUT in preview and export', async ({}, info) => {
+  const dir = info.outputPath("O'Neil")
+  const editor = await launch(dir)
+  const { app, page } = editor
+  try {
+    await page.setViewportSize({ width: 1440, height: 900 })
+    await loadAssets(app, page, colorClips(dir, 1))
+    await button(page, '添加 red.mp4').click()
+    await button(page, '添加调节图层（全局调色）').click()
+    const name = '电影调色'.repeat(30) + '.cube'
+    const file = info.outputPath(name)
+    await writeFile(file, '\uFEFF  LUT_3D_SIZE 2\n' + '0 1 0\n'.repeat(8))
+    await app.evaluate(({ dialog }, path) => {
+      dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [path] })
+    }, file)
+    await button(page, '导入 .cube 3D LUT').click()
+    const selected = page.getByTitle(name, { exact: true })
+    await expect(selected).toBeVisible()
+    await selected.scrollIntoViewIfNeeded()
+    await expect(selected).toBeInViewport({ ratio: 0.99 })
+    await expect(button(page, '清除')).toBeInViewport({ ratio: 0.99 })
+    await assertCleanLayout(page, info, 'long-lut-name')
+    await expect.poll(async () => pixelColor(await previewPixel(page))).toBe('green')
+    await savedProject(page)
+    await unlink(file)
+    await page.reload()
+    await expect.poll(async () => pixelColor(await previewPixel(page))).toBe('green')
+    const pixels = await gradeFilm(editor, dir)
+    expect(pixelColor(gradePixel(pixels))).toBe('green')
+  } finally {
+    await app.close()
+  }
+})
 
 test('marquee, frame nudge, batch properties, camera motion and effect tracks survive undo and reload', async ({}, info) => {
   const dir = info.outputPath('batch')

@@ -8,7 +8,7 @@ import { pipeline } from 'node:stream/promises'
 import { ZipFile } from 'yazl'
 import { readEvidence, readManifest, sourceUrl, studioCommand, SECOND, skillPath } from '@lumia/core-schema'
 import { Skills, archiveEntry } from './skills'
-import { section, Links, danmakuHeat } from './links'
+import { section, Links, danmakuHeat, linkFailure } from './links'
 import { highlights } from './studioMedia'
 
 const clip = Buffer.from('fixture')
@@ -199,6 +199,26 @@ test('ZIP import rejects duplicate file names and invalid documents atomically',
     expect((await stat(path)).isFile()).toBe(true)
   } finally {
     await rm(root, { recursive: true, force: true, maxRetries: 3 })
+  }
+})
+
+test('link errors use the final reason without leaking raw URLs or confusing cookie hints with login', () => {
+  const messages = [
+    ['Sign in to confirm you’re not a bot. Use --cookies', '人机验证'],
+    ['No supported JavaScript runtime could be found', 'JavaScript 运行环境'],
+    ['Sign in to confirm your age', '需要登录'],
+    ['private video. Sign in if you have been granted access', '权限限制'],
+    ['Video unavailable in your country', '地区不可用'],
+    ['cookies.txt does not look like a Netscape format cookies file', '文件格式'],
+    ['HTTP Error 429: Too Many Requests', '请求过于频繁'],
+    ['HTTP Error 403: Forbidden', '拒绝访问'],
+    ['The read operation timed out', '超时'],
+    ['Unsupported URL', '提取失败'],
+  ]
+  for (const [cause, expected] of messages) {
+    const message = linkFailure('WARNING: try --cookies\nERROR: ' + cause + ' https://example.org/?privateValue\n')
+    expect(message).toContain(expected)
+    expect(message).not.toContain('privateValue')
   }
 })
 

@@ -2,6 +2,7 @@
 import ctypes as ct
 from ctypes import wintypes
 from contextlib import contextmanager
+from dataclasses import dataclass
 import json
 import math
 import os
@@ -9,11 +10,12 @@ from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+from threading import Event, Thread
 import time
 import uuid
 
 import numpy as np
-from PIL import Image, ImageFilter
+from PIL import Image, ImageChops, ImageFilter
 
 from .models import ROOT, pool, prepare
 
@@ -193,15 +195,30 @@ def create_session(folder, device, size):
         raise RuntimeError(f"无法在 {device['name']} 上启动 DirectML，请更新驱动或换用其他显卡。{error}") from error
 
 
+def _stop_on_cancel(proc, cancelled, done):
+    # The worker can be blocked inside a synchronous pipe read/write or flush.
+    while not done.wait(0.1):
+        if cancelled.is_set():
+            if proc.poll() is None:
+                proc.kill()
+            return
+
+
 @contextmanager
-def _ffmpeg(binary, args, directory, **pipes):
+def _ffmpeg(job, binary, args, directory, **pipes):
+    job.check()
+    cancelled = getattr(job, 'cancel', None)
     # File-backed diagnostics prevent a full stderr pipe blocking either transcode stage.
     with tempfile.TemporaryFile(dir=directory) as errors:
         proc = subprocess.Popen(
             [binary, '-nostdin', '-hide_banner', '-loglevel', 'error', '-y', *args],
             stderr=errors, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0), **pipes,
         )
+        done = Event()
+        watcher = Thread(target=_stop_on_cancel, args=(proc, cancelled, done), daemon=True)
         try:
+            if isinstance(cancelled, Event):
+                watcher.start()
             try:
                 yield proc
                 if proc.stdin:
@@ -215,6 +232,9 @@ def _ffmpeg(binary, args, directory, **pipes):
                 errors.seek(max(0, errors.tell() - 1000))
                 raise RuntimeError(errors.read().decode('utf8', 'replace') or '视频编解码失败')
         finally:
+            done.set()
+            if watcher.ident is not None:
+                watcher.join()
             if proc.poll() is None:
                 proc.kill()
             proc.wait()
@@ -225,18 +245,31 @@ def _ffmpeg(binary, args, directory, **pipes):
                     proc.stdin.close()
                 except BrokenPipeError:
                     pass
+            job.check()
 
 
 def _read_frame(stream):
     magic = stream.readline(16)
     if not magic:
         return None
-    if magic.strip() != b'P6':
+    if magic.strip() == b'P7':
+        # FFmpeg's RGBA PAM header is fixed. Bound all reads before allocating.
+        header = dict(stream.readline(64).split() for _ in range(5))
+        if (stream.readline(16).strip() != b'ENDHDR' or header.get(b'DEPTH') != b'4'
+                or header.get(b'MAXVAL') != b'255' or header.get(b'TUPLTYPE') != b'RGB_ALPHA'):
+            raise ValueError('无效的透明视频帧')
+        width, height = int(header.get(b'WIDTH', 0)), int(header.get(b'HEIGHT', 0))
+        mode = 'RGBA'
+    elif magic.strip() == b'P6':
+        width, height = map(int, stream.readline(64).split())
+        if stream.readline(16).strip() != b'255':
+            raise ValueError('无效的视频帧')
+        mode = 'RGB'
+    else:
         raise ValueError('无效的视频帧')
-    width, height = map(int, stream.readline(64).split())
-    if stream.readline(16).strip() != b'255' or not (0 < width <= 1280 and 0 < height <= 1280):
+    if not (0 < width <= 1280 and 0 < height <= 1280):
         raise ValueError('无法读取视频帧尺寸')
-    return Image.frombytes('RGB', (width, height), stream.read(width * height * 3))
+    return Image.frombytes(mode, (width, height), stream.read(width * height * len(mode)))
 
 
 def _contour_support(mask, *, temporal=False):
@@ -285,13 +318,121 @@ def _repair_dropout(mask, rgb, history):
         y, x = np.nonzero((old_mask > 0.85) & (mask < 0.5))
         if not y.size:
             continue
-        delta = np.max(np.abs(rgb[y, x] - old_rgb[y, x]), axis=1)
+        delta = np.max(np.abs(np.subtract(rgb[y, x], old_rgb[y, x], dtype=np.float32)), axis=1)
         if support is None:
             support = _contour_support(mask, temporal=True)
             result = mask.copy()
         confidence = np.clip((14 - delta) / 8, 0, 1) * support[y, x]
         result[y, x] = np.maximum(result[y, x], old_mask[y, x] * confidence)
     return result
+
+
+@dataclass(frozen=True)
+class _Refinement:
+    edge_shift: float = 0
+    feather: float = 0
+    despill: float = 0
+    stability: float = 0
+
+
+def _refinement(values):
+    if not isinstance(values, dict) or values.keys() - {'edgeShift', 'feather', 'despill', 'stability'}:
+        raise ValueError('动态抠像细修参数无效')
+
+    def number(key, low, high):
+        value = values.get(key, 0)
+        if type(value) not in (int, float) or not low <= value <= high:
+            raise ValueError(f'动态抠像细修参数 {key} 无效')
+        return value
+
+    return _Refinement(number('edgeShift', -8, 8), number('feather', 0, 8),
+                       number('despill', 0, 100), number('stability', 0, 100))
+
+
+def _stabilize(prediction, rgb, history, previous_mask, strength):
+    # Only model-resolution predictions enter history. An empty frame also
+    # breaks the two-frame repair chain, even if the background did not move.
+    if prediction.max() < 1 / 255:
+        history.clear()
+        return prediction
+    mask = prediction
+    if history:
+        previous_rgb = history[-1][1]
+        change = np.subtract(rgb[::8, ::8], previous_rgb[::8, ::8], dtype=np.int16)
+        if np.mean(np.abs(change)) > 46:
+            history.clear()
+        else:
+            mask = _repair_dropout(prediction, rgb, history)
+            delta = previous_mask - mask
+            distance = np.abs(delta)
+            weight = 0.22 * np.maximum(0, 1 - 4 * distance)
+            if strength:
+                # Reject local motion even when most of the shot is static.
+                change = np.abs(np.subtract(rgb, previous_rgb, dtype=np.int16)).max(axis=2)
+                still = np.clip((18 - change.astype(np.float32)) / 12, 0, 1)
+                weight += (strength / 200) * np.maximum(0, 1 - 2 * distance)
+                weight *= still
+                weight[(mask <= 0) | (mask >= 1)] = 0
+            mask = mask + weight * delta
+    if len(history) == 2:
+        history.pop(0)
+    history.append((prediction, rgb))
+    return mask
+
+
+def _shift_edge(alpha, shift):
+    if not shift:
+        return alpha
+    combine = np.maximum if shift > 0 else np.minimum
+    radius = abs(shift)
+    pixels = np.asarray(alpha)
+    # Alternate cross and square neighbourhoods for rounded corners. Only
+    # byte planes are needed, independent of the requested radius.
+    for step in range(math.ceil(radius)):
+        previous = pixels
+        pixels = previous.copy()
+        combine(pixels[1:], previous[:-1], out=pixels[1:])
+        combine(pixels[:-1], previous[1:], out=pixels[:-1])
+        rows = pixels.copy() if step % 2 else previous
+        combine(pixels[:, 1:], rows[:, :-1], out=pixels[:, 1:])
+        combine(pixels[:, :-1], rows[:, 1:], out=pixels[:, :-1])
+    shifted = Image.fromarray(pixels)
+    if radius % 1:
+        return Image.blend(Image.fromarray(previous), shifted, radius % 1)
+    return shifted
+
+
+def _despill(image, original, alpha, options):
+    # Blur premultiplied foreground samples, then unpremultiply. Fade out
+    # the correction where there is little support or very little opacity.
+    core = original.point(lambda a: max(0, (a - 192) / 63) ** 2 * 255)
+    image.putalpha(core)
+    radius = 3 + max(0, options.edge_shift) + 2 * options.feather
+    colour = image.convert('RGBa').filter(ImageFilter.BoxBlur(radius)).convert('RGBA')
+    confidence = colour.getchannel('A').point(lambda a: min(255, 4 * a) * options.despill / 100)
+    edge = original.point(lambda a: min(255, 2 * (255 - a)))
+    edge = ImageChops.multiply(edge, alpha.point(lambda a: min(255, 16 * a)))
+    image.paste(colour, mask=ImageChops.multiply(edge, confidence))
+
+
+def _refine_edges(job, image, alpha, options, source_alpha=None):
+    if source_alpha is not None:
+        alpha = ImageChops.darker(alpha, source_alpha)
+    if options.edge_shift or options.feather or options.despill:
+        low, high = alpha.getextrema()
+        if low == high:
+            image.putalpha(alpha)
+            return
+        original = alpha
+        alpha = _shift_edge(alpha, options.edge_shift)
+        if options.feather:
+            alpha = alpha.filter(ImageFilter.GaussianBlur(options.feather))
+        if source_alpha is not None:
+            alpha = ImageChops.darker(alpha, source_alpha)
+        job.check()
+        if options.despill and high > 192 and alpha.getbbox() is not None:
+            _despill(image, original, alpha, options)
+    image.putalpha(alpha)
 
 
 def _check_space(directory, size, frames):
@@ -305,36 +446,49 @@ def _check_space(directory, size, frames):
                          f'可用 {free // 1024 ** 2} MiB，请缩短选区或释放空间')
 
 
-def _encode(job, source, sink, image, session, size, total, label, usage, directory=None):
+def _encode(job, source, sink, image, session, size, total, label, usage, directory=None, refinement=_Refinement()):
     input_name = session.get_inputs()[0].name
-    previous_mask = previous_sample = None
+    output_size = image.size
+    tensor = np.empty((1, 3, size[1], size[0]), dtype=np.float32)
+    previous_mask = None
     history = []
     count = 0
     while image is not None:
+        if count >= total:
+            raise ValueError('动态抠像帧数超出选区')
+        if image.size != output_size:
+            raise ValueError('动态抠像选区内视频帧尺寸发生变化')
         if directory and count and count % 120 == 0:
             _check_space(directory, image.size, min(120, total - count))
         job.report(0.25 + 0.7 * min(count / total, 1), f'{label} · {usage()} · 动态抠像 {count + 1}/{total}')
-        rgb = np.asarray(image.resize(size, Image.Resampling.BILINEAR), dtype=np.float32)
-        tensor = np.ascontiguousarray((rgb / 127.5 - 1).transpose(2, 0, 1)[None])
-        prediction = _portrait_mask(job, session, input_name, tensor)
-        mask = prediction
-        # Ignore history across cuts. Within a shot, fade out the temporal filter
-        # where the silhouette moves so that the old outline cannot trail it.
-        sample = rgb[::8, ::8].copy()
-        if previous_sample is not None and np.mean(np.abs(sample - previous_sample)) <= 46:
-            mask = _repair_dropout(prediction, rgb, history)
-            delta = previous_mask - mask
-            weight = 0.22 * np.maximum(0, 1 - 4 * np.abs(delta))
-            mask = mask + weight * delta
-        else:
+        source_alpha = image.getchannel('A') if image.mode == 'RGBA' else None
+        if source_alpha is not None and source_alpha.getextrema()[0] == 255:
+            source_alpha = None
+        if source_alpha is not None and source_alpha.getbbox() is None:
             history.clear()
-        history = [*history[-1:], (prediction, rgb)]
-        previous_mask, previous_sample = mask, sample
-        alpha = Image.fromarray((np.clip(mask, 0, 1) * 255).astype('uint8'))
-        image.putalpha(alpha.resize(image.size, Image.Resampling.BILINEAR))
+            previous_mask = None
+        else:
+            resized = image.resize(size, Image.Resampling.BILINEAR)
+            rgb = np.asarray(resized.convert('RGB'))
+            if source_alpha is not None:
+                # A same-size resize keeps hidden RGB, which could otherwise
+                # influence MODNet and the motion estimate on adjacent edges.
+                hidden = np.asarray(resized.getchannel('A')) == 0
+                rgb = np.where(hidden[:, :, None], 0, rgb)
+            tensor[0] = rgb.transpose(2, 0, 1)
+            tensor /= 127.5
+            tensor -= 1
+            prediction = _portrait_mask(job, session, input_name, tensor)
+            job.check()
+            if source_alpha is not None:
+                prediction = np.where(hidden, 0, prediction)
+            previous_mask = _stabilize(prediction, rgb, history, previous_mask, refinement.stability)
+            alpha = Image.fromarray((np.clip(previous_mask, 0, 1) * 255).astype('uint8'))
+            _refine_edges(job, image, alpha.resize(image.size, Image.Resampling.BILINEAR), refinement, source_alpha)
         job.check()
         sink.write(image.tobytes())
         count += 1
+        job.check()
         image = _read_frame(source)
     job.report(0.96, '封装透明背景 ProRes 4444 视频')
     return count
@@ -346,12 +500,16 @@ def video_matting(job, payload):
     if not target.is_relative_to((ROOT / 'projects').resolve()) or target.suffix != '.mov' or target == source:
         raise ValueError('动态抠像输出路径无效')
     params = json.loads(payload.get('text') or '{}')
+    if not isinstance(params, dict):
+        raise ValueError('动态抠像参数无效')
+    refinement = _refinement(params.get('refinement', {}))
     start = float(params.get('startSec', 0))
     duration = float(params.get('durationSec', 5))
     fps = float(params.get('fps', 24))
     if not all(map(math.isfinite, (start, duration, fps))) or start < 0 or duration <= 0 or not 1 <= fps <= 60:
         raise ValueError('动态抠像区间或帧率无效')
     total = max(1, int(fps * duration + 0.5))
+    job.check()
     device = select_device(params.get('device', 'auto'))
     label = f"DirectML · {device['name']}"
     pool.unload()
@@ -360,17 +518,23 @@ def video_matting(job, payload):
     target.parent.mkdir(parents=True, exist_ok=True)
     # Keep the staging path shorter than the generated MOV, even in deep Windows profiles.
     temporary = target.with_name(f'.{uuid.uuid4().hex}.tmp.mov')
+    # Native VP8/VP9 decoders discard the WebM alpha plane. Constrain the
+    # libvpx override to tagged streams so ordinary clips use the old decoder.
+    decoder_name = {'vp8': 'libvpx', 'vp9': 'libvpx-vp9'}.get(params.get('webmCodec'))
+    decoder_args = ['-c:v:m:alpha_mode:1', decoder_name] if decoder_name else []
     decode = [
-        '-ss', f'{start:.6f}', '-t', f'{duration:.6f}', '-i', str(source), '-an',
+        '-ss', f'{start:.6f}', '-t', f'{duration:.6f}', '-threads:v', '4', *decoder_args,
+        '-protocol_whitelist', 'file', '-i', str(source), '-map', '0:V:0', '-an', '-filter_threads', '4',
         '-vf', f'fps={fps:.3f}:start_time=0:eof_action=pass,'
                'scale=min(1280\\,iw):min(1280\\,ih):force_original_aspect_ratio=decrease:force_divisible_by=2',
         '-frames:v', str(total),
-        '-f', 'image2pipe', '-c:v', 'ppm', 'pipe:1',
+        '-f', 'image2pipe', '-c:v', 'pam', '-threads:v', '4', '-pix_fmt', 'rgba', 'pipe:1',
     ]
     try:
         job.report(0.21, '启动 ' + label)
-        with _ffmpeg(binary, decode, target.parent, stdout=subprocess.PIPE) as decoder:
+        with _ffmpeg(job, binary, decode, target.parent, stdout=subprocess.PIPE) as decoder:
             first = _read_frame(decoder.stdout)
+            job.check()
             if first is None:
                 raise ValueError('未能提取视频帧')
             _check_space(target.parent, first.size, total)
@@ -379,10 +543,11 @@ def video_matting(job, payload):
             encode = [
                 '-f', 'rawvideo', '-pix_fmt', 'rgba', '-s', f'{first.width}x{first.height}',
                 '-r', f'{fps:.3f}', '-i', 'pipe:0', '-c:v', 'prores_ks', '-profile:v', '4',
-                '-pix_fmt', 'yuva444p10le', str(temporary),
+                '-threads:v', '4', '-filter_threads', '4', '-pix_fmt', 'yuva444p10le', str(temporary),
             ]
-            with gpu_usage(device['luid']) as usage, _ffmpeg(binary, encode, target.parent, stdin=subprocess.PIPE) as encoder:
-                frames = _encode(job, decoder.stdout, encoder.stdin, first, session, size, total, label, usage, target.parent)
+            with gpu_usage(device['luid']) as usage, _ffmpeg(job, binary, encode, target.parent, stdin=subprocess.PIPE) as encoder:
+                frames = _encode(job, decoder.stdout, encoder.stdin, first, session, size, total, label, usage,
+                                 target.parent, refinement)
         job.check()
         if frames != total:
             raise ValueError(f'视频提前结束，只读取了 {frames}/{total} 帧，请检查源素材和抠像选区')

@@ -1,7 +1,56 @@
-import { expect, test } from '@playwright/test'
+import { expect, test, type Page } from '@playwright/test'
 import { mkdir, readdir, writeFile, readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { button, launch, loadAssets, media } from './helpers'
+
+async function stallTitleEncoder(page: Page) {
+  await page.evaluate(() => {
+    const send = Worker.prototype.postMessage
+    Worker.prototype.postMessage = function (data: unknown, options?: StructuredSerializeOptions | Transferable[]) {
+      if (!(data instanceof ImageBitmap) || document.body.dataset.encoderReleased) {
+        return Reflect.apply(send, this, [data, options])
+      }
+      document.body.dataset.encoderStalled = 'true'
+    }
+  })
+}
+
+test('closing during title rendering persists a paused cancellation until explicit retry', async ({}, info) => {
+  const dir = info.outputPath('queue-close')
+  const folder = join(dir, 'exports')
+  await mkdir(folder, { recursive: true })
+  let { app, page } = await launch(dir)
+  try {
+    await app.evaluate(({ dialog }, target) => {
+      dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [target] })
+    }, folder)
+    await button(page, '添加文字').click()
+    await button(page, '导出').click()
+    await page.getByRole('tab', { name: /导出队列/ }).click()
+    await button(page, '全部场景入队').click()
+    await stallTitleEncoder(page)
+    await button(page, '开始队列导出').click()
+    await expect(page.locator('body')).toHaveAttribute('data-encoder-stalled', 'true')
+    const closed = app.waitForEvent('close', { timeout: 15000 })
+    await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].close())
+    await closed
+
+    const root = join(dir, 'lumiacut')
+    const id = (await readFile(join(root, 'current'), 'utf8')).trim()
+    const file = join(root, 'projects', id, 'export-queue.json')
+    expect(JSON.parse(await readFile(file, 'utf8'))).toMatchObject({
+      projectId: id, folder, paused: true, items: [{ status: 'cancelled' }],
+    })
+    ;({ app, page } = await launch(dir))
+    await button(page, '导出').click()
+    await expect(page.locator('.queue-status.cancelled')).toHaveCount(1)
+    await expect(button(page, '重试失败项')).toBeEnabled()
+    await expect(button(page, '继续队列')).toBeDisabled()
+    expect(await readdir(folder)).toEqual([])
+  } finally {
+    if (!page.isClosed()) await app.close()
+  }
+})
 
 test('interrupted queues reopen per project, preserve completed files and wait for explicit retry', async ({}, info) => {
   const dir = info.outputPath('queue-recovery')
@@ -38,13 +87,7 @@ test('interrupted queues reopen per project, preserve completed files and wait f
     await expect(page.locator('.queue-status.succeeded')).toHaveCount(1, { timeout: 60000 })
     const finished = await page.locator('.queue-item strong').first().getAttribute('title')
     const original = await readFile(finished!)
-    await page.evaluate(() => {
-      const send = Worker.prototype.postMessage
-      Worker.prototype.postMessage = function (data: unknown, options?: StructuredSerializeOptions | Transferable[]) {
-        if (!(data instanceof ImageBitmap)) return Reflect.apply(send, this, [data, options])
-        document.body.dataset.encoderStalled = 'true'
-      }
-    })
+    await stallTitleEncoder(page)
     await button(page, '继续队列').click()
     await expect(page.locator('body')).toHaveAttribute('data-encoder-stalled', 'true')
     await button(page, '关闭').click()
@@ -92,6 +135,64 @@ test('interrupted queues reopen per project, preserve completed files and wait f
     ;({ app, page } = await launch(dir))
     await button(page, '导出').click()
     await expect(page.getByRole('tab', { name: /导出队列/ })).toContainText('(0)')
+  } finally {
+    if (!page.isClosed()) await app.close()
+  }
+})
+
+test('open folder follows the latest successful retry across directories and restarts', async ({}, info) => {
+  const dir = info.outputPath('queue-latest')
+  const initial = join(dir, '原目录')
+  const retry = join(dir, '重试目录')
+  await mkdir(initial, { recursive: true })
+  await mkdir(retry)
+  let { app, page } = await launch(dir)
+  const pickFolder = async (folder: string) => {
+    await app.evaluate(({ dialog }, target) => {
+      dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [target] })
+    }, folder)
+    await button(page, '选择目录').click()
+    await expect(page.locator('.disk-estimate .truncate')).toHaveAttribute('title', folder)
+  }
+  const checkReveal = async (file: string) => {
+    await app.evaluate(({ shell }) => {
+      shell.showItemInFolder = (path) => { process.env.LUMIA_REVEALED_FILE = path }
+    })
+    await page.locator('.modal').getByRole('button', { name: '打开目录' }).click()
+    await expect.poll(() => app.evaluate(() => process.env.LUMIA_REVEALED_FILE)).toBe(file)
+  }
+  try {
+    await button(page, '添加文字').click()
+    await page.getByLabel('场景').selectOption('new')
+    await button(page, '添加文字').click()
+    await button(page, '导出').click()
+    await page.getByRole('tab', { name: /导出队列/ }).click()
+    await page.getByLabel('分辨率').selectOption('720')
+    await page.getByLabel('帧率').selectOption('24')
+    await page.getByLabel('硬件加速').uncheck()
+    await button(page, '全部场景入队').click()
+    await pickFolder(initial)
+    await stallTitleEncoder(page)
+    await button(page, '开始队列导出').click()
+    await expect(page.locator('body')).toHaveAttribute('data-encoder-stalled', 'true')
+    await button(page, '取消当前').click()
+    await expect(page.locator('.queue-status.cancelled')).toHaveCount(1)
+    await page.evaluate(() => { document.body.dataset.encoderReleased = 'true' })
+    await button(page, '继续队列').click()
+    await expect(page.locator('.queue-status.succeeded')).toHaveCount(1, { timeout: 60000 })
+    await pickFolder(retry)
+    await button(page, '重试失败项').click()
+    await expect(page.locator('.queue-status.succeeded')).toHaveCount(2, { timeout: 60000 })
+    const files = await readdir(retry)
+    expect(files).toHaveLength(1)
+    const latest = join(retry, files[0])
+    await expect(page.locator('.queue-item strong').first()).toHaveAttribute('title', latest)
+    await checkReveal(latest)
+    await app.close()
+    ;({ app, page } = await launch(dir))
+    await button(page, '导出').click()
+    await expect(page.locator('.queue-status.succeeded')).toHaveCount(2)
+    await checkReveal(latest)
   } finally {
     if (!page.isClosed()) await app.close()
   }

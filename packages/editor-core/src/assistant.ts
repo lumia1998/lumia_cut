@@ -8,8 +8,10 @@ import {
   initialTransform,
   SECOND,
   snapFrame,
+  textGraphemes,
   timecode,
   transitionCatalog,
+  truncateText,
   type Bookmark,
   type Clip,
   type FilterPreset,
@@ -25,6 +27,8 @@ import {
 } from '@lumia/core-schema'
 import { apply, cut, editableTexts, insert, makeTrack, patch, remove, replace, setClipSpeed, subtitleStyle, uid } from './index'
 import { sourceTick, timelineTick, transformAt, updateTransform } from './motion'
+import { changeTextContent, excerptText, sliceTextRuns, textSpans } from './textRuns'
+export { changeTextContent, styleTextRange, textSpans, type RunStyle } from './textRuns'
 
 export function assistantPatch(p: Project, intent: string, ops: Op[]): PatchProposal {
   if (!ops.length) throw Error('当前选区无法执行这个操作')
@@ -49,7 +53,7 @@ export function parseCommand(p: Project, selected: string[], tick: number, text:
     const ops = insert(p, 'text', tick)
     const last = ops.at(-1)
     if (last?.type === 'insert' && last.clip.kind === 'text')
-      last.clip.text = text.replace(/^(插入|添加)(文字|标题)[：: ]*/, '').slice(0, 500)
+      last.clip.text = truncateText(text.replace(/^(插入|添加)(文字|标题)[：: ]*/, ''))
     return assistantPatch(p, '添加文字', ops)
   }
   if (!/删除|删掉|删去|去掉|剪掉|裁掉|分割|切开|静音|放大|缩小|音量|倍速|变速|倒放|转场|滤镜/.test(normalized))
@@ -166,18 +170,20 @@ function speechInterval(p: Project, media: PlaybackClip | undefined, interval: S
   }
 }
 
-function spokenExcerpt(line: { text: string; words: { text: string }[] }, indices: number[], language: string) {
-  if (!indices.length || indices.length === line.words.length) return line.text
+function spokenExcerpt(
+  line: Pick<TextClip, 'text' | 'textRuns'> & { words: { text: string }[] }, indices: number[], language: string,
+): Pick<TextClip, 'text' | 'textRuns'> {
+  if (!indices.length || indices.length === line.words.length) return { text: line.text, textRuns: line.textRuns }
   let cursor = 0
   const boundaries: number[] = []
   for (const word of line.words) {
     const index = line.text.indexOf(word.text, cursor)
-    if (index < 0) return indices.map((n) => line.words[n].text).join(language.startsWith('en') ? ' ' : '')
+    if (index < 0) return { text: indices.map((n) => line.words[n].text).join(language.startsWith('en') ? ' ' : '') }
     boundaries.push(index)
     cursor = index + word.text.length
   }
   boundaries[0] = 0
-  return indices.map((i) => line.text.slice(boundaries[i], boundaries[i + 1])).join('').trim()
+  return excerptText(line, indices.map((i) => ({ from: boundaries[i], to: boundaries[i + 1] ?? line.text.length })))
 }
 
 // Keep the source indices when a sentence appears on both sides of a cut.
@@ -211,7 +217,7 @@ export function transcriptCues(p: Project, t: Transcript, selected: string[]) {
         return { index, text: word.text, start: Math.max(start, time.start), end: Math.min(end, time.end) }
       }).filter((word) => word.end > word.start && word.text.length > 0)
       if (line.words.length && !words.length) continue
-      const text = spokenExcerpt(line, words.map((word) => word.index), t.language)
+      const { text } = spokenExcerpt(line, words.map((word) => word.index), t.language)
       cues.push({ media, segment, start, end, words, text })
       last.set(track, end)
     }
@@ -302,12 +308,13 @@ function removeSpeechRanges(p: Project, trackId: string, gaps: SpeechTime[]) {
           return [{ ...word, start: from, end: to }]
         })
         const language = p.transcripts.find((t) => t.assetId === assetId)?.language ?? 'zh'
-        const text = spokenExcerpt({ text: clip.text, words: clip.karaoke.words }, indices, language)
-        if (!words.length || !text) {
+        const edited = spokenExcerpt({ ...clip, words: clip.karaoke.words }, indices, language)
+        if (!words.length || !edited.text) {
           ops.push({ type: 'remove', id: clip.id })
           continue
         }
-        updated.text = text
+        updated.text = edited.text
+        updated.textRuns = edited.textRuns
         updated.karaoke = { ...clip.karaoke, words }
       }
       ops.push(replace(updated))
@@ -395,7 +402,7 @@ export function captions(
     const relWords = words.map((word) => ({
       start: word.start - start,
       end: word.end - start,
-      text: word.text.slice(0, 80),
+      text: truncateText(word.text, 80),
     }))
     const karaoke =
       options?.karaoke || relWords.length > 0
@@ -419,7 +426,7 @@ export function captions(
         in: 0,
         out: end - start,
         transform: { ...initialTransform, y: 0.35 - [...lanes.keys()].indexOf(source) * 0.09 },
-        text: text.slice(0, 500),
+        text: truncateText(text),
         color: 'white',
         bold: true,
         fontSize: 60,
@@ -432,14 +439,31 @@ export function captions(
 }
 
 export function buildProportionalKaraokeWords(text: string, durationTicks: number, offset = 0) {
-  const line = text.slice(0, 500)
-  const words = line.match(/[a-zA-Z0-9]{1,80}|[\s\S]/gu) ?? []
-  if (!words.length || durationTicks <= 0) return []
-  const parts = words.length > 160 ? Array.from(line) : words
+  if (!text || durationTicks <= 0) return []
+  const letters = Array.from(textGraphemes.segment(truncateText(text)), (g) => g.segment)
+  if (!letters.length || letters.some((letter) => letter.length > 80)) return []
   const tokens: string[] = []
-  const chunkSize = Math.ceil(parts.length / 160)
-  for (let i = 0; i < parts.length; i += chunkSize) {
-    tokens.push(parts.slice(i, i + chunkSize).join(''))
+  for (const letter of letters) {
+    const prev = tokens.at(-1)
+    if (prev && prev.length < 80 && /^[a-zA-Z0-9]+$/.test(prev) && /^[a-zA-Z0-9]$/.test(letter))
+      tokens[tokens.length - 1] += letter
+    else tokens.push(letter)
+  }
+  if (tokens.length > 160) {
+    tokens.length = 0
+    const chunkSize = Math.ceil(letters.length / 160)
+    for (let i = 0; i < letters.length; i += chunkSize) {
+      tokens.push(letters.slice(i, i + chunkSize).join(''))
+    }
+    if (tokens.some((token) => token.length > 80)) {
+      // Rare long clusters need a code-unit bound as well as a grapheme count.
+      tokens.length = 0
+      for (const letter of letters) {
+        const prev = tokens.at(-1)
+        if (prev && prev.length + letter.length <= 7) tokens[tokens.length - 1] += letter
+        else tokens.push(letter)
+      }
+    }
   }
   const totalWeight = tokens.reduce((s, tok) => s + Math.max(1, tok.trim().length), 0)
   let acc = 0
@@ -452,9 +476,10 @@ export function buildProportionalKaraokeWords(text: string, durationTicks: numbe
 }
 
 export function editText(clip: TextClip, text: string): TextClip {
-  if (!clip.karaoke || text === clip.text) return { ...clip, text }
+  const edited = changeTextContent(clip, text)
+  if (!clip.karaoke || text === clip.text) return edited
   const words = buildProportionalKaraokeWords(text, clip.end - clip.start, clip.in)
-  return { ...clip, text, karaoke: { ...clip.karaoke, words } }
+  return { ...edited, karaoke: { ...clip.karaoke, words } }
 }
 
 export function timedCaption(clip: TextClip, mode: WordMode, highlightColor: string): TextClip {
@@ -688,7 +713,7 @@ export function importSubtitlesOps(
         in: 0,
         out: end - start,
         transform: { ...initialTransform, y: style?.y ?? 0.35 },
-        text: entry.text.slice(0, 500),
+        text: truncateText(entry.text),
         color: 'white',
         hexColor: style?.hexColor,
         strokeWidth: style?.strokeWidth,
@@ -705,31 +730,43 @@ export function importSubtitlesOps(
 }
 
 function captionChunks(text: string, maxChars: number) {
-  const chunks: string[] = []
-  for (const sentence of text.split(/(?<=[，。！？；,.!?;])\s*|\n+/)) {
-    let chunk = ''
-    let length = 0
-    for (const token of sentence.trim().match(/[a-zA-Z0-9]+(?:['’-][a-zA-Z0-9]+)*|./gu) ?? []) {
-      if (length && length + Array.from(token).length > maxChars) {
-        if (chunk.trim()) chunks.push(chunk.trim())
-        chunk = ''
-        length = 0
-      }
-      if (!length && !token.trim()) continue
-      chunk += token
-      length += Array.from(token).length
+  const chunks: { text: string; from: number; length: number }[] = []
+  const letters = Array.from(textGraphemes.segment(text))
+  const english = /[a-zA-Z0-9]+(?:['’-][a-zA-Z0-9]+)*/y
+  let first = 0
+  function flush(end: number) {
+    while (end > first && !letters[end - 1].segment.trim()) end--
+    if (end > first) {
+      const from = letters[first].index
+      chunks.push({ text: text.slice(from, letters[end]?.index), from, length: end - first })
     }
-    if (chunk.trim()) chunks.push(chunk.trim())
   }
+  for (let i = 0; i < letters.length;) {
+    const { index, segment } = letters[i]
+    english.lastIndex = index
+    const word = english.exec(text)?.[0]
+    const size = word && (letters[i + word.length]?.index ?? text.length) === index + word.length ? word.length : 1
+    if (i > first && (i - first + size > maxChars || /[\r\n]/.test(segment))) {
+      flush(i)
+      first = i
+    }
+    if (i === first && !segment.trim()) first++
+    i += size
+    if (/^[，。！？；,.!?;]/.test(segment)) {
+      flush(i)
+      first = i
+    }
+  }
+  flush(letters.length)
   return chunks
 }
 
-function timedChunks(clip: TextClip, chunks: string[]) {
+function timedChunks(clip: TextClip, chunks: ReturnType<typeof captionChunks>) {
   const words = clip.karaoke?.words
   if (!words?.length) return
   let index = 0
   const parts = []
-  for (const text of chunks) {
+  for (const chunk of chunks) {
     let cursor = 0
     const group = []
     while (index < words.length) {
@@ -738,14 +775,14 @@ function timedChunks(clip: TextClip, chunks: string[]) {
         index++
         continue
       }
-      const at = text.indexOf(word.text, cursor)
+      const at = chunk.text.indexOf(word.text, cursor)
       if (at < 0) break
       cursor = at + word.text.length
       group.push(word)
       index++
     }
     if (!group.length) return
-    parts.push({ text, words: group, start: Math.min(...group.map((word) => word.start)) })
+    parts.push({ ...chunk, words: group, start: Math.min(...group.map((word) => word.start)) })
   }
   if (index !== words.length) return
   return parts.sort((a, b) => a.start - b.start)
@@ -757,19 +794,19 @@ export function splitShortCaptions(p: Project, maxChars = 14): Op[] {
   const ops: Op[] = []
   for (const c of editableTexts(p)) {
     const raw = c.text.trim()
-    if (Array.from(raw).length <= maxChars) continue
-    const chunks = captionChunks(raw, maxChars)
+    if (Array.from(textGraphemes.segment(raw)).length <= maxChars) continue
+    const chunks = captionChunks(c.text, maxChars)
     if (chunks.length <= 1) continue
     const timed = timedChunks(c, chunks)
-    const totalChars = chunks.reduce((s, t) => s + Array.from(t).length, 0)
+    const totalChars = chunks.reduce((s, t) => s + t.length, 0)
     const totalTicks = c.end - c.start
     if (totalTicks < step * chunks.length) continue
     ops.push({ type: 'remove', id: c.id })
     let cursor = c.start
     let used = 0
     for (let i = 0; i < chunks.length; i++) {
-      const text = timed?.[i].text ?? chunks[i]
-      used += Array.from(text).length
+      const { text, from, length } = timed?.[i] ?? chunks[i]
+      used += length
       const boundary = timed?.[i + 1]
       const offset = boundary ? boundary.start - c.in : totalTicks * used / totalChars
       const nextEnd =
@@ -779,6 +816,7 @@ export function splitShortCaptions(p: Project, maxChars = 14): Op[] {
       const piece = sliceClip(c, cursor, nextEnd)
       if (piece.kind !== 'text') throw Error('字幕片段类型错误')
       const updated = editText(piece, text)
+      if (c.textRuns) updated.textRuns = sliceTextRuns(c, from, from + text.length)
       if (timed && updated.karaoke) {
         const words = timed[i].words.map((word) => ({
           ...word, start: Math.max(piece.in, word.start), end: Math.min(piece.out, word.end),
@@ -837,11 +875,52 @@ function escapeAss(text: string) {
   return text.replace(/[{}]/g, '').replaceAll('\\', '＼').replace(/\r?\n/g, '\\N')
 }
 
-function karaokeAss(clip: TextClip) {
+function assColor(hex: string) {
+  return '&H' + hex.slice(5, 7) + hex.slice(3, 5) + hex.slice(1, 3) + '&'
+}
+
+function assText(clip: TextClip, font: string, timed: boolean) {
+  if (!clip.textRuns?.length) return (from: number, to: number) => escapeAss(clip.text.slice(from, to))
+  // In ASS karaoke the primary channel is the highlight and the secondary
+  // channel is the unsung text. Keep one timing tag across style changes.
+  const channel = timed ? '\\2' : '\\1'
+  const spans = textSpans(clip)
+  const parts = spans.map((span, i) => {
+    const prev = spans[i - 1]
+    let tags = ''
+    if (span.fontSize !== prev?.fontSize) tags += '\\fs' + (span.fontSize ?? clip.fontSize)
+    if (span.bold !== prev?.bold) tags += '\\b' + Number(span.bold ?? clip.bold)
+    if (span.fontFamily !== prev?.fontFamily) {
+      const face = approvedFont.safeParse(span.fontFamily)
+      tags += '\\fn' + (face.success ? face.data : font)
+    }
+    if (span.hexColor !== prev?.hexColor || (!i && clip.hexColor)) {
+      const color = span.hexColor ?? clip.hexColor
+      tags += channel + 'c' + (color ? assColor(color) : '')
+      if (color?.length === 9 || (prev?.hexColor ?? clip.hexColor)?.length === 9) {
+        const opacity = parseInt(color?.slice(7) || 'ff', 16)
+        tags += channel + 'a&H' + (255 - opacity).toString(16).padStart(2, '0') + '&'
+      }
+    }
+    return { ...span, prefix: tags ? '{' + tags + '}' : '' }
+  })
+  return (from: number, to: number) => {
+    let result = ''
+    for (const part of parts) {
+      if (part.from >= to) break
+      if (part.to <= from) continue
+      if (part.from >= from) result += part.prefix
+      result += escapeAss(clip.text.slice(Math.max(from, part.from), Math.min(to, part.to)))
+    }
+    return result
+  }
+}
+
+function karaokeAss(clip: TextClip, font: string) {
   const timing = clip.karaoke
-  if (!timing?.enabled || !timing.words.length) return escapeAss(clip.text)
-  const rgb = timing.highlightColor.slice(1, 7)
-  let result = '{\\1c&H' + rgb.slice(4) + rgb.slice(2, 4) + rgb.slice(0, 2) + '&}'
+  const render = assText(clip, font, Boolean(timing?.enabled && timing.words.length))
+  if (!timing?.enabled || !timing.words.length) return render(0, clip.text.length)
+  let result = '{\\1c' + assColor(timing.highlightColor) + '}'
   let cursor = 0
   let elapsed = 0
   const cs = (at: number) => Math.round((Math.max(clip.in, Math.min(clip.out, at)) - clip.in) * 100 / SECOND)
@@ -851,16 +930,16 @@ function karaokeAss(clip: TextClip) {
     if (index < 0) continue
     const start = cs(word.start)
     const end = cs(word.end)
-    const between = escapeAss(clip.text.slice(cursor, index))
+    const between = render(cursor, index)
     if (start > elapsed) result += '{\\k' + (start - elapsed) + '}'
     result += between
     // Reversed media and overlapping words need an explicit syllable start.
     if (start < elapsed) result += '{\\kt' + start + '}'
-    result += '{\\kf' + Math.max(0, end - start) + '}' + escapeAss(word.text)
     cursor = index + word.text.length
+    result += '{\\kf' + Math.max(0, end - start) + '}' + render(index, cursor)
     elapsed = end
   }
-  return result + escapeAss(clip.text.slice(cursor))
+  return result + render(cursor, clip.text.length)
 }
 
 export function subtitleFile(p: Project, assetId: string, format: 'srt' | 'ass', font: string) {
@@ -900,7 +979,7 @@ export function subtitleFile(p: Project, assetId: string, format: 'srt' | 'ass',
           ? s.fontFamily
           : undefined
       const style = 'fontSize' in s ? '{\\fs' + s.fontSize + '\\b' + Number(s.bold) + (safeFn ? '\\fn' + safeFn : '') + '}' : ''
-      const text = 'kind' in s ? karaokeAss(s) : escapeAss(s.text)
+      const text = 'kind' in s ? karaokeAss(s, safeFn ?? defaultFont) : escapeAss(s.text)
       return 'Dialogue: 0,' + formatTime(s.start, true) + ',' + formatTime(s.end, true) + ',Default,,0,0,0,,' + style + text
     }),
   ].join('\r\n')
@@ -1294,8 +1373,8 @@ function trimCaptionWords(clip: TextClip, language: string): TextClip | undefine
     return [{ ...word, start, end }]
   })
   if (!words.length) return
-  const text = spokenExcerpt({ text: clip.text, words: timing.words }, indices, language)
-  if (text) return { ...clip, text, karaoke: { ...timing, words } }
+  const edited = spokenExcerpt({ ...clip, words: timing.words }, indices, language)
+  if (edited.text) return { ...clip, ...edited, textRuns: edited.textRuns, karaoke: { ...timing, words } }
 }
 
 type CutdownRange = { start: number; end: number }

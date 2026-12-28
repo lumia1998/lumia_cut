@@ -85,6 +85,21 @@ export function pictureLayout(source: Dimensions, canvas: Dimensions, crop?: Cli
   return { width: w * factor, height: h * factor }
 }
 
+export function scaleAxes(clip: Clip, scale: number) {
+  const stretch = 'stretch' in clip ? clip.stretch : undefined
+  return { x: scale * (stretch?.x ?? 1), y: scale * (stretch?.y ?? 1) }
+}
+
+export function updateAxisScale(clip: Clip, at: number, axis: 'x' | 'y', value: number): Clip {
+  if (clip.kind === 'effect' || clip.kind === 'audio' || clip.stretch?.locked !== false) return clip
+  const pose = transformAt(clip, at)
+  const axes = scaleAxes(clip, pose.scale)
+  axes[axis] = Math.max(0.05, Math.min(4, value))
+  const scale = Math.max(axes.x, axes.y)
+  const stretch = { x: Math.max(0.05 / 4, axes.x / scale), y: Math.max(0.05 / 4, axes.y / scale), locked: false }
+  return updateTransform({ ...clip, stretch }, at, { ...pose, scale })
+}
+
 export function frameScale(picture: Dimensions, canvas: Dimensions, rotation: number, mode: 'fit' | 'fill') {
   const radians = rotation * Math.PI / 180
   const cos = Math.abs(Math.cos(radians))
@@ -121,7 +136,7 @@ export function sourceTick(c: Clip, at: number) {
 }
 
 export function remapKeyframes(source: Clip, target: Clip, fps: FrameRate) {
-  return remapTimedKeys(source.keyframes ?? [], source, target, fps)
+  return mergeKeyframes(mapKeyTimes(source.keyframes ?? [], source, target, fps))
 }
 
 // Mask and volume curves follow elapsed edit time, even on reversed sources.
@@ -152,11 +167,11 @@ export function fitLocalCurves<T extends Clip>(clip: T, duration: number, fps: F
   return clip
 }
 
-export function remapTimedKeys<T extends { at: number }>(keys: T[], source: Clip, target: Clip, fps: FrameRate) {
+function mapKeyTimes<T extends { at: number }>(keys: T[], source: Clip, target: Clip, fps: FrameRate) {
   const duration = target.end - target.start
   const step = frame(fps)
   const lastFrame = Math.floor((duration - 1) / step) * step
-  const mapped = new Map<number, T>()
+  const mapped: T[] = []
   for (const key of keys) {
     if (key.at < source.in || key.at >= source.out) continue
     // A reversed sample sits one tick before its playback boundary.
@@ -164,8 +179,13 @@ export function remapTimedKeys<T extends { at: number }>(keys: T[], source: Clip
     const progress = (timelineTick(source, boundary) - source.start) / (source.end - source.start)
     const offset = Math.min(lastFrame, snapFrame(duration * progress, fps))
     const at = sourceTick(target, target.start + offset)
-    mapped.set(at, { ...structuredClone(key), at })
+    mapped.push({ ...structuredClone(key), at })
   }
+  return mapped
+}
+
+export function remapTimedKeys<T extends { at: number }>(keys: T[], source: Clip, target: Clip, fps: FrameRate) {
+  const mapped = new Map(mapKeyTimes(keys, source, target, fps).map((key) => [key.at, key]))
   return [...mapped.values()].sort((a, b) => a.at - b.at)
 }
 
@@ -179,7 +199,10 @@ export function linearKeyValue(keys: { at: number; value: number }[] | undefined
   return a.value + (b.value - a.value) * ((time - a.at) / (b.at - a.at))
 }
 
-export function easedProgress(x: number, key: Pick<Keyframe, 'easing' | 'handles'>) {
+type Curve = Pick<Keyframe, 'easing' | 'handles'>
+type ChannelCurves = NonNullable<Keyframe['channelCurves']>
+
+export function easedProgress(x: number, key: Curve) {
   switch (key.easing) {
     case 'bezier': {
       const [first, second] = key.handles ?? [0, 1]
@@ -203,14 +226,76 @@ export function keyHasChannel(key: Pick<Keyframe, 'channels'>, channel: PoseChan
   return !key.channels || key.channels.includes(channel)
 }
 
-export function channelKeyframes(c: Clip, channel: PoseChannel): Keyframe[] {
-  return (c.keyframes ?? []).filter((key) => keyHasChannel(key, channel))
+function curveFor(key: Keyframe, channel: PoseChannel): Curve {
+  return key.channelCurves?.[channel] ?? key
 }
 
-function normalizeChannels(channels: PoseChannel[] | undefined): PoseChannel[] | undefined {
-  if (!channels?.length) return undefined
-  const ordered = poseChannels.filter((ch) => channels.includes(ch))
-  return ordered.length >= poseChannels.length ? undefined : ordered
+function copyCurve({ easing, handles }: Curve): Curve {
+  return easing === 'bezier' && handles ? { easing, handles: [...handles] } : { easing }
+}
+
+function sameCurve(a: Curve, b: Curve) {
+  if (a.easing !== b.easing) return false
+  if (a.easing !== 'bezier') return true
+  return (a.handles?.[0] ?? 0) === (b.handles?.[0] ?? 0) && (a.handles?.[1] ?? 1) === (b.handles?.[1] ?? 1)
+}
+
+// A mixed point has no single curve to show in the grouped editor.
+export function commonKeyCurve(key: Keyframe): Curve | undefined {
+  const channels = key.channels ?? poseChannels
+  const first = curveFor(key, channels[0])
+  return channels.every((ch) => sameCurve(curveFor(key, ch), first)) ? copyCurve(first) : undefined
+}
+
+export function channelKeyframes(c: Pick<Clip, 'keyframes'>, channel: PoseChannel): Keyframe[] {
+  return (c.keyframes ?? [])
+    .filter((key) => keyHasChannel(key, channel))
+    .map((key) => ({
+      at: key.at, pose: { ...key.pose }, channels: [channel], ...copyCurve(curveFor(key, channel)),
+    }))
+}
+
+function curvesOf(key?: Keyframe): ChannelCurves {
+  const curves: ChannelCurves = {}
+  if (key) {
+    for (const ch of key.channels ?? poseChannels) curves[ch] = curveFor(key, ch)
+  }
+  return curves
+}
+
+// Expand before editing, then keep just one point per source tick and only the differing curves.
+function packKey(at: number, value: Keyframe['pose'], curves: ChannelCurves, previous?: Keyframe): Keyframe {
+  const channels = poseChannels.filter((ch) => curves[ch])
+  const base = previous && channels.some((ch) => sameCurve(curves[ch]!, previous))
+    ? previous
+    : curves[channels[0]]!
+  const key: Keyframe = { at, pose: value, ...copyCurve(base) }
+  if (channels.length < poseChannels.length) key.channels = channels
+  for (const ch of channels) {
+    const curve = curves[ch]!
+    if (!sameCurve(curve, base)) {
+      key.channelCurves ??= {}
+      key.channelCurves[ch] = copyCurve(curve)
+    }
+  }
+  return key
+}
+
+// A paste or a shorter destination can put several different properties on the same tick.
+export function mergeKeyframes(keys: Keyframe[]): Keyframe[] {
+  const merged = new Map<number, Keyframe>()
+  for (const key of keys) {
+    const previous = merged.get(key.at)
+    if (!previous || !key.channels) {
+      merged.set(key.at, key)
+      continue
+    }
+    const value = { ...previous.pose }
+    for (const ch of key.channels) value[ch] = key.pose[ch]
+    const curves = { ...curvesOf(previous), ...curvesOf(key) }
+    merged.set(key.at, packKey(key.at, value, curves, previous))
+  }
+  return [...merged.values()].sort((a, b) => a.at - b.at)
 }
 
 export function transformAt(c: Clip, at: number) {
@@ -228,76 +313,66 @@ export function transformAt(c: Clip, at: number) {
     }
     const a = track[index - 1]
     const b = track[index]
-    const u = easedProgress((t - a.at) / (b.at - a.at), a)
+    const u = easedProgress((t - a.at) / (b.at - a.at), curveFor(a, k))
     result[k] = a.pose[k] + (b.pose[k] - a.pose[k]) * u
   }
   return result
 }
 export function setKey(c: Clip, at: number, value: Clip['transform'], curve?: Keyframe['easing']): Clip {
-  const time = sourceTick(c, at)
-  const old = c.keyframes ?? []
-  const existing = old.find((key) => key.at === time)
-  const next: Keyframe = {
-    ...existing,
-    at: time,
-    pose: pose.strip().parse(value),
-    easing: curve ?? existing?.easing ?? 'ease-out',
-  }
-  delete next.channels
-  return { ...c, keyframes: [...old.filter((k) => k.at !== time), next].sort((a, b) => a.at - b.at) }
+  return setPropertyKey(c, at, poseChannels, value, curve)
 }
 export function setPropertyKey(
   c: Clip,
   at: number,
-  channels: PoseChannel[],
+  channels: readonly PoseChannel[],
   value: Partial<Keyframe['pose']>,
   curve?: Keyframe['easing'],
   handles?: [number, number],
 ): Clip {
-  const targetChannels = normalizeChannels(channels) ?? [...poseChannels]
   const time = sourceTick(c, at)
   const old = c.keyframes ?? []
   const existing = old.find((key) => key.at === time)
+  const curves = curvesOf(existing)
   const sampled = transformAt(c, at)
-  const mergedPose = pose.strip().parse({
-    ...sampled,
-    ...(existing?.pose ?? {}),
-    ...Object.fromEntries(targetChannels.filter((ch) => value[ch] !== undefined).map((ch) => [ch, value[ch]])),
-  })
-  const mergedChannels = existing && !existing.channels
-    ? undefined
-    : normalizeChannels([...(existing?.channels ?? []), ...targetChannels])
-  const next: Keyframe = {
-    ...existing,
-    at: time,
-    pose: mergedPose,
-    easing: curve ?? existing?.easing ?? 'ease-out',
-    ...(handles ? { handles } : {}),
+  const nextPose = { ...(existing?.pose ?? sampled) }
+  for (const ch of channels.length ? channels : poseChannels) {
+    nextPose[ch] = value[ch] ?? sampled[ch]
+    const current = curves[ch]
+    const easing = curve ?? (handles ? 'bezier' : current?.easing ?? 'ease-out')
+    curves[ch] = easing === 'bezier' ? { easing, handles: handles ?? current?.handles } : { easing }
   }
-  if (mergedChannels) next.channels = mergedChannels
-  else delete next.channels
+  const next = packKey(time, pose.strip().parse(nextPose), curves, existing)
   return { ...c, keyframes: [...old.filter((k) => k.at !== time), next].sort((a, b) => a.at - b.at) }
 }
-export function removePropertyKey(c: Clip, at: number, channels: PoseChannel[]): Clip {
+export function removePropertyKey(
+  c: Clip,
+  at: number,
+  channels: readonly PoseChannel[],
+  scope: 'point' | 'track' = 'point',
+): Clip {
   const time = sourceTick(c, at)
   const old = c.keyframes ?? []
-  const existing = old.find((key) => key.at === time)
-  if (!existing) return c
-  const currentChannels = existing.channels ?? [...poseChannels]
-  const remaining = currentChannels.filter((ch) => !channels.includes(ch))
-  if (!remaining.length) {
-    const rest = old.filter((k) => k.at !== time)
-    return {
-      ...c,
-      keyframes: rest.length ? rest : undefined,
-      transform: rest.length ? c.transform : transformAt(c, at),
+  const removed = new Set<PoseChannel>()
+  const keys: Keyframe[] = []
+  for (const key of old) {
+    if ((scope === 'point' && key.at !== time) || !channels.some((ch) => keyHasChannel(key, ch))) {
+      keys.push(key)
+      continue
     }
+    const curves = curvesOf(key)
+    for (const ch of channels) {
+      if (curves[ch]) removed.add(ch)
+      delete curves[ch]
+    }
+    if (Object.keys(curves).length) keys.push(packKey(key.at, key.pose, curves, key))
   }
-  const normalized = normalizeChannels(remaining)
-  const updated: Keyframe = { ...existing }
-  if (normalized) updated.channels = normalized
-  else delete updated.channels
-  return { ...c, keyframes: old.map((k) => (k.at === time ? updated : k)) }
+  if (!removed.size) return c
+  const sampled = transformAt(c, at)
+  const transform = { ...c.transform }
+  for (const ch of removed) {
+    if (!keys.some((key) => keyHasChannel(key, ch))) transform[ch] = sampled[ch]
+  }
+  return { ...c, keyframes: keys.length ? keys : undefined, transform }
 }
 export function updateTransform(c: Clip, at: number, value: Clip['transform']): Clip {
   if (!c.keyframes?.length) return { ...c, transform: value }

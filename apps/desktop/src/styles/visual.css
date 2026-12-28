@@ -98,9 +98,6 @@
   background: #65efd32e;
   border: 1px solid var(--mint-9);
 }
-.compact .clip-name { top: 1px; line-height: 14px; }
-.compact .clip-badges { bottom: 1px; }
-.compact .clip-badge { font-size: 10px; line-height: 12px; }
 .subtitle-preset-box input { color: var(--ink); }
 .decorations {
   display: flex;
@@ -438,7 +435,8 @@
   background: var(--base);
 }
 .dub-row select {
-  max-width: 140px;
+  max-width: 212px;
+  text-overflow: ellipsis;
 }
 .dub-badge,
 .queue-status {

@@ -1,4 +1,5 @@
 import {test,expect} from '@playwright/test'
+import { glob, readFile, readdir, writeFile } from 'node:fs/promises'
 import {join} from 'node:path'
 import {launch,button,fixtures,loadAssets,selectOutput,useInstalledModels,verifyExport,media} from './helpers'
 
@@ -38,6 +39,10 @@ test('opaque HyperFrames title, region, transparent render and timed export',asy
     await page.mouse.move(frame.x+frame.width*.7,frame.y+frame.height*.7,{steps:5})
     await page.mouse.up()
     await expect(page.getByAltText('圈选截图')).toBeVisible()
+    await page.getByLabel('场景', { exact: true }).selectOption('new')
+    await expect(page.getByAltText('圈选截图')).toHaveCount(0)
+    await page.getByLabel('场景', { exact: true }).selectOption({ label: '主场景' })
+    await expect(page.getByAltText('圈选截图')).toHaveCount(0)
     const file=join(dir,'fx.mp4')
     await selectOutput(app,file)
     await button(page,'导出').click()
@@ -46,6 +51,7 @@ test('opaque HyperFrames title, region, transparent render and timed export',asy
     await page.getByLabel('硬件加速').uncheck()
     await button(page,'开始导出').click()
     await verifyExport(page)
+    expect((await readdir(dir)).filter(name => name.startsWith('.lumia-'))).toEqual([])
     const hash=(time:string)=>media(['-ss',time,'-i',file,'-vf','crop=500:140','-frames:v','1','-an','-f','hash','-'])
     expect(hash('0')).not.toBe(hash('1'))
     const brightness=(path:string,at:string)=>Number(media(['-ss',at,'-i',path,'-vf','crop=100:80:4:4,format=yuv420p,signalstats,metadata=print:key=lavfi.signalstats.YAVG:file=-','-frames:v','1','-f','null','-']).match(/YAVG=([0-9.]+)/)?.[1])
@@ -53,6 +59,84 @@ test('opaque HyperFrames title, region, transparent render and timed export',asy
     expect(brightness(preview,'0')).toBeLessThan(25)
   }finally{await app.close()}
 })
+test('manual exports confirm the current file after the picker and reject changes during confirmation', async ({}, info) => {
+  const dir = info.outputPath('replace')
+  const { app, page } = await launch(join(dir, 'profile'))
+  try {
+    await button(page, '添加文字').click()
+    await page.keyboard.press('Control+s')
+    await expect(page.locator('.save')).toContainText('已保存')
+    for (const format of ['mp4', 'png', 'mov'] as const) {
+      const file = join(dir, '旧版.' + format)
+      await writeFile(file, 'first')
+      await app.evaluate(({ dialog }, path) => {
+        const fs = process.getBuiltinModule('node:fs/promises')
+        let confirmations = 0
+        dialog.showSaveDialog = async () => {
+          if (!confirmations) {
+            await fs.rename(path, path + '.before')
+            await fs.writeFile(path, 'other version')
+          }
+          return { canceled: false, filePath: path }
+        }
+        dialog.showMessageBox = async (...args: [Electron.BaseWindow, Electron.MessageBoxOptions] | [Electron.MessageBoxOptions]) => {
+          const prompt = args.length === 1 ? args[0] : args[1]
+          if (!prompt.detail?.includes(path) || !prompt.detail.includes('13 字节') || prompt.cancelId !== 1)
+            throw Error('确认框未展示最新文件')
+          if (++confirmations === 1) return { response: 1, checkboxChecked: false }
+          await fs.writeFile(path, 'changed during confirmation')
+          return { response: 0, checkboxChecked: false }
+        }
+      }, file)
+      const submit = () => page.evaluate(async (ext) => {
+        const { project } = await window.lumia.open()
+        if (ext === 'mp4') return window.lumia.exportVideo(project, {
+          resolution: 720, fps: project.fps, audio: false, hardware: false, bitrate: 12,
+        }, [])
+        const id = project.tracks.overlay[0].clips[0].id
+        const png = new Uint8Array([137, 80])
+        return window.lumia.alpha(project, id, 0, ext, { id, png })
+      }, format)
+      expect(await submit()).toBeNull()
+      expect(await readFile(file + '.before', 'utf8')).toBe('first')
+      expect(await readFile(file, 'utf8')).toBe('other version')
+      await expect(submit()).rejects.toThrow(/文件已更改/)
+      expect(await readFile(file, 'utf8')).toBe('changed during confirmation')
+    }
+    expect((await readdir(dir)).filter((name) => name.startsWith('.lumia-'))).toEqual([])
+  } finally {
+    await app.close()
+  }
+})
+
+test('cancelling a running HyperFrames export clears intermediate files and keeps the original', async ({}, info) => {
+  const dir = info.outputPath('cancel')
+  const { app, page } = await launch(join(dir, 'profile'))
+  try {
+    const output = join(dir, 'previous.mp4')
+    await writeFile(output, 'previous version')
+    await selectOutput(app, output)
+    await app.evaluate(({ dialog }) => {
+      dialog.showMessageBox = async () => ({ response: 0, checkboxChecked: false })
+    })
+    await button(page, '特效与贴纸').click()
+    await button(page, '弹出花字').click()
+    await button(page, '导出').click()
+    await page.getByLabel('硬件加速').uncheck()
+    await button(page, '开始导出').click()
+    await expect.poll(async () => {
+      const files = glob('.lumia-*/hf-*/hf-render-*', { cwd: dir })
+      return (await files.next()).done
+    }, { timeout: 20000, intervals: [100] }).toBe(false)
+    await button(page, '取消').click()
+    await expect(page.locator('.toast').last()).toContainText('已取消', { timeout: 15000 })
+    expect(await readFile(output, 'utf8')).toBe('previous version')
+    expect((await readdir(dir)).sort()).toEqual(['previous.mp4', 'profile'])
+  } finally {
+    await app.close()
+  }
+})
+
 test('BiRefNet returns a transparent PNG from a local frame',async ({},info)=>{
   test.skip(!process.env.LUMIA_MODELS,'Set LUMIA_MODELS to enable model tests')
   const dir=info.outputPath('images')

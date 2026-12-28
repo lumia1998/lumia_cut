@@ -31,7 +31,7 @@ export const Motion = memo(function Motion({ clip }: { clip: Extract<Clip, { kin
   const canvasSize = useEditor((s) => s.project.canvas)
   const { id, text, out, start, in: clipIn } = clip
   const appearance = JSON.stringify([
-    subtitleStyle(clip), clip.effect, clip.karaoke, isSubtitle(clip) && clip.bubble && clip.transform.y,
+    subtitleStyle(clip), clip.textRuns, clip.effect, clip.karaoke, isSubtitle(clip) && clip.bubble && clip.transform.y,
     clip.filter, clip.chromaKey, clip.localGrade, clip.localGrade && clip.mask,
   ])
   useEffect(() => {

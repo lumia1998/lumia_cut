@@ -1,8 +1,10 @@
 import { expect, test } from 'vitest'
-import { allClips, clipMask, frame, initialTransform, keyframes, SECOND, videoEffect, type Keyframe } from '@lumia/core-schema'
+import { allClips, clipMask, frame, initialTransform, keyframes, migrateProject, SECOND, videoEffect, type Keyframe } from '@lumia/core-schema'
 import {
-  apply, createProject, cut, drag, effectSeconds, effectStrength, expression, insert, insertEffect, patch,
-  remapKeyframes, remapTimedKeys, removePropertyKey, replace, resolveMaskAt, setKey, setPropertyKey, sourceTick, transformAt, updateTransform,
+  apply, channelKeyframes, commonKeyCurve, createProject, cut, drag, effectSeconds, effectStrength, expression,
+  insert, insertEffect, mergeKeyframes, patch, poseChannels,
+  remapKeyframes, remapTimedKeys, removePropertyKey, replace, resolveMaskAt, scaleAxes, setKey, setPropertyKey, sourceTick,
+  transformAt, updateAxisScale, updateTransform, clipsBoundsAt,
 } from './index'
 
 const empty = createProject()
@@ -18,6 +20,30 @@ const animatedFx = {
     speedKeys: [{ at: 0, value: 1 }, { at: SECOND * 2, value: 3 }],
   },
 }
+
+test('unlocked axes preserve the opposite dimension, source keys and bounds through save and split', () => {
+  if (clip.kind !== 'shape') throw Error('expected shape')
+  const at = clip.start
+  expect(updateAxisScale(clip, at, 'x', 2)).toBe(clip)
+  expect(scaleAxes(clip, 1.5)).toEqual({ x: 1.5, y: 1.5 })
+  const unlocked = { ...clip, stretch: { locked: false, x: 1, y: 1 } }
+  const narrow = updateAxisScale(unlocked, at, 'x', 0.5)
+  const tall = updateAxisScale(narrow, at, 'y', 2)
+  expect(scaleAxes(tall, transformAt(tall, at).scale)).toEqual({ x: 0.5, y: 2 })
+  const keyed = setPropertyKey(tall, at, ['scale'], { scale: 2 }, 'linear')
+  const animated = setPropertyKey(keyed, at + SECOND, ['scale'], { scale: 1 }, 'linear')
+  const project = apply(base, patch(base, '调整比例', [replace(animated)]))
+  const reopened = migrateProject(JSON.parse(JSON.stringify(project)))
+  const saved = allClips(reopened.tracks)[0]
+  const mid = at + SECOND / 2
+  expect(scaleAxes(saved, transformAt(saved, mid).scale)).toEqual({ x: 0.375, y: 1.5 })
+  const before = clipsBoundsAt(base, at).layers[0].pixels
+  const after = clipsBoundsAt(reopened, at).layers[0].pixels
+  expect(after.width).toBeCloseTo(before.width / 2, 0)
+  expect(after.height).toBeCloseTo(before.height * 2, 0)
+  const split = apply(reopened, patch(reopened, '分割', cut(saved, mid, 'split')))
+  for (const part of allClips(split.tracks)) expect(part).toMatchObject({ stretch: { x: 0.25, y: 1, locked: false } })
+})
 
 test('timeline-local mask and volume keys retain the sampled boundary after split, trim and reverse', () => {
   const mask = clipMask.parse({ shape: 'circle', radius: .2, keys: [
@@ -130,6 +156,10 @@ test('rejects duplicate, fractional, out-of-range or unordered keyframes', () =>
     [{ ...point, at: 1.5 }],
     [{ ...point, pose: { ...point.pose, opacity: 2 } }],
     [{ ...point, at: 6 }, point],
+    [{ ...point, channelCurves: { volume: { easing: 'linear' } } }],
+    [{ ...point, channels: ['x'], channelCurves: { y: { easing: 'hold' } } }],
+    [{ ...point, channelCurves: { x: { easing: 'bezier', handles: [1.01, 0] } } }],
+    [{ ...point, channelCurves: { x: { easing: 'unknown' } } }],
   ]) {
     expect(keyframes.safeParse(invalid).success).toBe(false)
   }
@@ -208,6 +238,127 @@ test('per-property independent keyframes interpolate channels separately and emi
   const cleaned = removePropertyKey(animated, 2 * SECOND, ['scale'])
   expect(transformAt(cleaned, 2 * SECOND).scale).toBeCloseTo(1, 6)
   expect(transformAt(cleaned, 2 * SECOND).opacity).toBeCloseTo(0.5, 6)
+})
+
+test('coincident linear position and held opacity retain separate preview and export curves', () => {
+  let position = setPropertyKey(clip, SECOND, ['x'], { x: 0 }, 'linear')
+  position = setPropertyKey(position, 3 * SECOND, ['x'], { x: 1 })
+  let opacity = setPropertyKey(clip, SECOND, ['opacity'], { opacity: 1 }, 'hold')
+  opacity = setPropertyKey(opacity, 3 * SECOND, ['opacity'], { opacity: 0 })
+  let both = setPropertyKey(position, SECOND, ['opacity'], { opacity: 1 }, 'hold')
+  both = setPropertyKey(both, 3 * SECOND, ['opacity'], { opacity: 0 })
+
+  const times = [1, 1.5, 2, 2.5, 3].map((seconds) => seconds * SECOND)
+  expect(both.keyframes).toHaveLength(2)
+  expect(times.map((at) => transformAt(both, at).x)).toEqual([0, .25, .5, .75, 1])
+  expect(times.map((at) => transformAt(both, at).opacity)).toEqual([1, 1, 1, 1, 0])
+  expect(expression(both, 'x', 't')).toBe(expression(position, 'x', 't'))
+  expect(expression(both, 'opacity', 't')).toBe(expression(opacity, 'opacity', 't'))
+  expect(channelKeyframes(both, 'x')[0].easing).toBe('linear')
+  expect(channelKeyframes(both, 'opacity')[0].easing).toBe('hold')
+})
+
+test('independent Bezier handles survive value edits, project re-opening and source-time cuts', () => {
+  const from = { x: 0, opacity: 0 }
+  const to = { x: 1, opacity: 1 }
+  let both = setPropertyKey(clip, SECOND, ['opacity'], from, 'bezier', [1, 1])
+  both = setPropertyKey(both, SECOND, ['x'], from, 'bezier', [0, 0])
+  both = setPropertyKey(both, 3 * SECOND, ['opacity', 'x'], to)
+  const edited = updateTransform(both, SECOND, { ...transformAt(both, SECOND), opacity: .2 })
+  const project = apply(base, patch(base, '曲线', [replace(edited)]))
+  const reopened = migrateProject(JSON.parse(JSON.stringify(project)))
+  const [saved] = allClips(reopened.tracks)
+  expect(saved.keyframes).toEqual(edited.keyframes)
+  expect(channelKeyframes(saved, 'x')[0].handles).toEqual([0, 0])
+  expect(channelKeyframes(saved, 'opacity')[0].handles).toEqual([1, 1])
+  expect(transformAt(saved, 2 * SECOND).x).toBeCloseTo(.125)
+  expect(transformAt(saved, 2 * SECOND).opacity).toBeCloseTo(.9)
+  expect(commonKeyCurve(saved.keyframes![0])).toBeUndefined()
+  expect(expression(saved, 'x', 't')).toBe(expression(both, 'x', 't'))
+  const xOnly = setPropertyKey(setPropertyKey(clip, SECOND, ['x'], from, 'bezier', [0, 0]), 3 * SECOND, ['x'], to)
+  expect(expression(saved, 'x', 't')).toBe(expression(xOnly, 'x', 't'))
+  const split = apply(reopened, patch(reopened, '切分', cut(saved, 2 * SECOND, 'split')))
+  const [left, right] = allClips(split.tracks)
+  expect(transformAt(left, 1.5 * SECOND)).toEqual(transformAt(saved, 1.5 * SECOND))
+  expect(transformAt(right, 2 * SECOND)).toEqual(transformAt(saved, 2 * SECOND))
+})
+
+test('legacy grouped keys support both editing one curve and explicitly changing the whole group', () => {
+  const legacy = setKey(setKey(clip, SECOND, start, 'linear'), 3 * SECOND, end)
+  const grouped = { ...legacy, keyframes: keyframes.parse(legacy.keyframes) }
+  const mixed = setPropertyKey(grouped, SECOND, ['opacity'], {}, 'hold')
+  expect(mixed.keyframes![0].channels).toBeUndefined()
+  expect(commonKeyCurve(mixed.keyframes![0])).toBeUndefined()
+  expect(commonKeyCurve(grouped.keyframes[0])).toEqual({ easing: 'linear' })
+  expect(transformAt(mixed, 2 * SECOND)).toEqual({ ...transformAt(grouped, 2 * SECOND), opacity: start.opacity })
+
+  const changedPose = setKey(mixed, SECOND, { ...start, scale: 1.5 })
+  expect(channelKeyframes(changedPose, 'opacity')[0].easing).toBe('hold')
+  expect(channelKeyframes(changedPose, 'scale')[0].easing).toBe('linear')
+  const uniform = setKey(changedPose, SECOND, start, 'ease-in')
+  expect(commonKeyCurve(uniform.keyframes![0])).toEqual({ easing: 'ease-in' })
+  expect(uniform.keyframes![0].channelCurves).toBeUndefined()
+  expect(uniform.keyframes![0].channels).toBeUndefined()
+  expect(transformAt(uniform, 2 * SECOND).opacity).toBeCloseTo(.7)
+})
+
+test('deleting a channel removes its curve, freezes the last sample and allows re-keying the current value', () => {
+  let animated = setPropertyKey(clip, SECOND, ['opacity'], { opacity: .2 }, 'bezier', [.2, .5])
+  animated = setPropertyKey(animated, SECOND, ['x'], { x: -.5 }, 'linear')
+  animated = setPropertyKey(animated, 3 * SECOND, ['opacity', 'x'], { opacity: .8, x: .5 })
+  const clearOpacity = removePropertyKey(animated, 2 * SECOND, ['opacity'], 'track')
+  expect(clearOpacity.transform.opacity).toBeCloseTo(transformAt(animated, 2 * SECOND).opacity)
+  expect(clearOpacity.keyframes![0].easing).toBe('linear')
+  expect(clearOpacity.keyframes![0].handles).toBeUndefined()
+  expect(clearOpacity.keyframes![0].channelCurves).toBeUndefined()
+  expect(expression(clearOpacity, 'x', 't')).toBe(expression(animated, 'x', 't'))
+  expect(removePropertyKey(clearOpacity, SECOND, ['opacity'])).toBe(clearOpacity)
+  const keyedAgain = setPropertyKey(clearOpacity, SECOND, ['opacity'], {})
+  expect(transformAt(keyedAgain, SECOND).opacity).toBe(clearOpacity.transform.opacity)
+  expect(channelKeyframes(keyedAgain, 'opacity')[0].easing).toBe('ease-out')
+
+  const clearX = removePropertyKey(animated, SECOND, ['x'])
+  expect(channelKeyframes(clearX, 'opacity')).toEqual(channelKeyframes(animated, 'opacity'))
+  expect(clearX.keyframes![0].channelCurves).toBeUndefined()
+  const lastX = removePropertyKey(clearX, 3 * SECOND, ['x'])
+  expect(lastX.transform.x).toBe(.5)
+  const cleared = removePropertyKey(animated, 2 * SECOND, poseChannels, 'track')
+  expect(cleared.keyframes).toBeUndefined()
+  expect(cleared.transform).toEqual(transformAt(animated, 2 * SECOND))
+})
+
+test('pasting a single property or collapsing onto one frame keeps independent values and Bezier handles', () => {
+  const handles: [number, number] = [.25, .75]
+  const position = setPropertyKey(clip, SECOND, ['x'], { x: .6 }, 'linear')
+  const opacity = setPropertyKey(clip, SECOND, ['opacity'], { opacity: .3 }, 'bezier', handles)
+  handles[0] = 1
+  const pasted = { ...clip, keyframes: mergeKeyframes([...position.keyframes!, ...channelKeyframes(opacity, 'opacity')]) }
+  expect(pasted.keyframes).toHaveLength(1)
+  expect(transformAt(pasted, SECOND)).toMatchObject({ x: .6, opacity: .3 })
+  expect(channelKeyframes(pasted, 'opacity')[0].handles).toEqual([.25, .75])
+  const adjusted = setPropertyKey(pasted, SECOND, ['opacity'], {}, undefined, [.2, .8])
+  expect(channelKeyframes(adjusted, 'x')[0].easing).toBe('linear')
+  expect(channelKeyframes(adjusted, 'opacity')[0].handles).toEqual([.2, .8])
+  expect(channelKeyframes(pasted, 'opacity')[0].handles).toEqual([.25, .75])
+  const separate = setPropertyKey(position, SECOND + frame(base.fps), ['opacity'], { opacity: .3 }, 'bezier', [.25, .75])
+  const oneFrame = { ...clip, end: clip.start + frame(base.fps), out: clip.in + frame(base.fps) }
+  expect(remapKeyframes(separate, oneFrame, base.fps)).toEqual(pasted.keyframes)
+})
+
+test('reversed clips use the same source point and independent curves for preview, trims and export', () => {
+  const reversed = { ...clip, kind: 'video' as const, assetId: 'video', reversed: true }
+  const first = 3 * SECOND
+  const last = SECOND
+  let xOnly = setPropertyKey(reversed, first, ['x'], { x: 1 }, 'linear')
+  xOnly = setPropertyKey(xOnly, last, ['x'], { x: 0 })
+  let animated = setPropertyKey(xOnly, first, ['opacity'], { opacity: 0 }, 'hold')
+  animated = setPropertyKey(animated, last, ['opacity'], { opacity: 1 })
+  expect(transformAt(animated, 2 * SECOND)).toMatchObject({ x: .5, opacity: 0 })
+  const [trimmed] = cut(animated, 2 * SECOND, 'left')
+  if (trimmed.type !== 'replace') throw Error('missing trim')
+  expect(transformAt(trimmed.clip, 2.5 * SECOND)).toEqual(transformAt(animated, 2.5 * SECOND))
+  expect(remapKeyframes(animated, reversed, base.fps)).toEqual(animated.keyframes)
+  expect(expression(animated, 'x', 't')).toBe(expression(xOnly, 'x', 't'))
 })
 
 test('pen mask keyframes interpolate polygon vertices and multi-mask boolean layers survive split', () => {

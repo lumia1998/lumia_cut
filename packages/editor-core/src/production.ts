@@ -39,8 +39,57 @@ export function saveSceneTemplate(p: Project, name: string): SceneTemplate {
   return sceneTemplate.parse({ scene, sources })
 }
 
-export function instantiateTemplate(p: Project, template: SceneTemplate, replacements: Record<string, string>,
-  texts: Record<string, string>, name: string): Scene {
+export function defaultReplacements(
+  template: SceneTemplate, assets: MediaAsset[], row = 0, explicit: Record<string, string> = {},
+) {
+  const required = new Map<string, number>()
+  for (const clip of allClips(template.scene.tracks)) {
+    if ('assetId' in clip && clip.kind !== 'image') {
+      required.set(clip.assetId, Math.max(clip.out, required.get(clip.assetId) ?? 0))
+    }
+  }
+  const result = { ...explicit }
+  const used = new Set(Object.values(explicit))
+  const slots = template.sources.filter((slot) => !Object.hasOwn(explicit, slot.id)).map((slot) => {
+    const minimum = required.get(slot.id) ?? 0
+    const candidates = assets.filter((a) => a.kind === slot.kind && a.durationTicks >= minimum)
+    const match = candidates.findIndex((a) => slot.hash ? a.hash === slot.hash : a.id === slot.id)
+    return { slot, candidates, match }
+  })
+  // Preserve originals on the first row. During rotation a long cut may have only
+  // one eligible source, so reserve it before assigning shorter cuts.
+  slots.sort((a, b) => {
+    const originalFirst = Number(b.match >= 0) - Number(a.match >= 0)
+    const fewestFirst = a.candidates.length - b.candidates.length
+    return row === 0 ? originalFirst || fewestFirst : fewestFirst || originalFirst
+  })
+  for (const { slot, candidates, match } of slots) {
+    if (!candidates.length) continue
+    const start = (Math.max(match, 0) + row) % candidates.length
+    let choice = candidates[start]
+    for (let offset = 1; used.has(choice.id) && offset < candidates.length; offset++) {
+      choice = candidates[(start + offset) % candidates.length]
+    }
+    result[slot.id] = choice.id
+    used.add(choice.id)
+  }
+  return result
+}
+
+export function parseBatchCopy(slots: { id: string }[], line: string) {
+  const cells = line.split('\t').map((value) => value.trim())
+  const title = Array.from(cells.find(Boolean) ?? '').slice(0, 24).join('')
+  if (!slots.length) return { title, texts: {} }
+  if (cells.length > slots.length) throw Error(`文案有 ${cells.length} 列，模板只有 ${slots.length} 个文字变量`)
+  if (cells.some((cell) => cell.length > 500)) throw Error('每个文字变量最多 500 字')
+  const texts = Object.fromEntries(cells.map((value, i) => [slots[i].id, value]))
+  return { title, texts }
+}
+
+export function instantiateTemplate(
+  p: Project, template: SceneTemplate, replacements: Record<string, string>,
+  texts: Record<string, string>, name: string, includeAssetNames = true,
+): Scene {
   const scene = structuredClone(template.scene)
   scene.id = uid()
   scene.name = name.trim() || template.scene.name
@@ -48,7 +97,7 @@ export function instantiateTemplate(p: Project, template: SceneTemplate, replace
   const links = new Map<string, string>()
   for (const slot of template.sources) {
     const asset = p.assets.find((a) => a.id === replacements[slot.id] && a.kind === slot.kind)
-    if (!asset) throw Error('请为「' + slot.name + '」选择同类型素材')
+    if (!asset) throw Error('请为「' + (includeAssetNames ? slot.name : slot.id) + '」选择同类型素材')
     assets.set(slot.id, asset)
   }
   const source = (id: string) => {
@@ -69,7 +118,7 @@ export function instantiateTemplate(p: Project, template: SceneTemplate, replace
       if ('assetId' in clip) {
         const asset = source(clip.assetId)
         if (clip.kind !== 'image' && clip.out > asset.durationTicks)
-          throw Error(asset.name + ' 时长不足，源素材需要至少 ' + (clip.out / SECOND).toFixed(2) + ' 秒')
+          throw Error((includeAssetNames ? asset.name : asset.id) + ' 时长不足，源素材需要至少 ' + (clip.out / SECOND).toFixed(2) + ' 秒')
         if ((clip.kind === 'video' || clip.kind === 'image') &&
             template.sources.find((slot) => slot.id === clip.assetId)?.hash !== asset.hash) delete clip.portrait
         clip.assetId = asset.id

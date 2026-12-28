@@ -22,7 +22,8 @@ import { useStudio } from '../style-skills/client'
 export function TtsPanel() {
   const { status } = useAI()
   const p = useEditor((s) => s.project)
-  const [text, setText] = useState('')
+  const [draft, setDraft] = useState({ text: '' })
+  const { text } = draft
   const [provider, setProvider] = useState<'local' | 'magpie' | 'openai'>(
     status?.settings.provider === 'magpie' && status.magpie?.speechModels?.length ? 'magpie' : 'local',
   )
@@ -46,8 +47,13 @@ export function TtsPanel() {
   }, [])
 
   const runTts = async () => {
-    if (!text.trim()) return
+    if (busy || !text.trim()) return
     const at = state().tick
+    // A round trip to another project or scene also invalidates this request.
+    let switched = false
+    const unsubscribe = useEditor.subscribe(({ project }) => {
+      if (project.id !== p.id || project.sceneId !== p.sceneId) switched = true
+    })
     setBusy(true)
     try {
       const asset = await window.lumia.synthesizeSpeech(
@@ -59,18 +65,19 @@ export function TtsPanel() {
         },
         p.settings.proxy,
       )
-      if (state().project.id !== p.id || state().project.sceneId !== p.sceneId) throw Error('工程或场景已切换，配音已保存在原工程')
+      if (switched) return
       const inserted = insert(state().project, asset, at)
       const last = inserted.at(-1)
       if (last?.type === 'insert') last.clip.transform.volume = volume / 100
       const ops = [{ type: 'addAsset' as const, asset }, ...inserted]
       if (commit('文本朗读配音', ops)) {
         notify('已生成配音并添加到音轨', 'ok')
-        setText('')
+        setDraft((current) => current === draft ? { text: '' } : current)
       }
     } catch (error) {
-      notify(error)
+      if (!switched) notify(error)
     } finally {
+      unsubscribe()
       setBusy(false)
     }
   }
@@ -153,7 +160,7 @@ export function TtsPanel() {
           placeholder="输入要合成为旁白配音的口播文案…"
           value={text}
           maxLength={2000}
-          onChange={(e) => setText(e.target.value)}
+          onChange={(e) => setDraft({ text: e.target.value })}
         />
         <div className="tts-actions">
           <Button className="primary small grow" disabled={busy || !text.trim()} onClick={() => void runTts()}>

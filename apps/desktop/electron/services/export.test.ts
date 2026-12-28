@@ -1,13 +1,14 @@
 import { test, expect, vi } from 'vitest'
-import { copyFile, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { copyFile, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { tmpdir } from 'node:os'
-import { SECOND, request, type MediaAsset, type Transcript } from '@lumia/core-schema'
-import { apply, captions, createProject, insert, patch, replace, subtitleFile, uid } from '@lumia/editor-core'
+import { SECOND, clipFilter, request, type ClipFilter, type ClipMask, type MediaAsset, type Transcript } from '@lumia/core-schema'
+import { addAdjustmentLayer, apply, captions, createProject, insert, patch, replace, subtitleFile, uid } from '@lumia/editor-core'
 import { exportGraph, exportVideo } from './export'
-import { shaderFrameSize } from './gpu'
+import { shaderFrameSize, type RenderHost } from './gpu'
 import { estimateExport } from '../../shared/exportEstimate'
 import { effectPaths } from './effects'
+import { cubeChunks, parseCube } from './lut'
 import { progressReader } from './media'
 import { MediaTools } from './tools'
 
@@ -48,6 +49,137 @@ const asset: MediaAsset = {
 }
 const empty = createProject()
 const options = { resolution: 1080 as const, fps: empty.fps, bitrate: 12, audio: true, hardware: false }
+
+const adjustmentOptions = { ...options, resolution: 720 as const, fps: { num: 24, den: 1 }, audio: false }
+const frameTicks = SECOND / adjustmentOptions.fps.num
+
+function adjustmentProject(filter: Partial<ClipFilter>, start = 0, length = frameTicks, mask?: ClipMask) {
+  const p = createProject('调节图层', { width: 1080, height: 1080 })
+  p.fps = adjustmentOptions.fps
+  p.settings.background = { mode: 'color', color: '#ff0000' }
+  const ops = addAdjustmentLayer(p, start, length)
+  const layer = ops.at(-1)
+  if (layer?.type !== 'insert' || layer.clip.kind !== 'shape') throw Error('adjustment expected')
+  layer.clip.filter = clipFilter.parse(filter)
+  layer.clip.mask = mask
+  return apply(p, patch(p, '调节图层', ops))
+}
+
+async function rgbFrames(tools: MediaTools, args: string[], cwd: string) {
+  const chunks: Buffer[] = []
+  await tools.ffmpeg([
+    '-v', 'error', '-filter_complex_threads', '1', ...args, '-threads', '1', '-pix_fmt', 'rgb24', '-f', 'rawvideo', 'pipe:1',
+  ], { cwd, output: (chunk) => chunks.push(chunk) })
+  return Buffer.concat(chunks)
+}
+
+const greenCube = 'LUT_3D_SIZE 2\r\n' + '0 1 0\r\n'.repeat(8)
+
+test('adjustment graph loads a LUT from a path containing apostrophes', async () => {
+  const dir = await mkdtemp(join(tmpdir(), "lumia-O'Neil-调色-"))
+  try {
+    const lutPath = join(dir, "film''s.cube")
+    await writeFile(lutPath, greenCube)
+    const { graph } = exportGraph(adjustmentProject({ lutPath }), adjustmentOptions, dir)
+    await writeFile(join(dir, 'filter.txt'), graph)
+    const rgb = await rgbFrames(new MediaTools(resolve('vendor/bin')), ['-/filter_complex', 'filter.txt', '-map', '[out]'], dir)
+    expect(rgb[1]).toBeGreaterThan(240)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test.each([
+  { label: 'UTF-8 BOM', prefix: '\uFEFF' },
+  { label: 'leading whitespace', prefix: '  \t' },
+])('adjustment export normalizes a legacy LUT header with $label', async ({ prefix }) => {
+  const tools = new MediaTools(resolve('vendor/bin'))
+  const dir = await mkdtemp(join(tmpdir(), "lumia-O'Neil-"))
+  try {
+    await mkdir(join(dir, 'luts'))
+    const lutPath = join(dir, 'luts', uid() + '.cube')
+    const original = prefix + greenCube
+    await writeFile(lutPath, original)
+    const p = adjustmentProject({ lutPath })
+    const result = await exportVideo(tools, p, adjustmentOptions, [], join(dir, 'out.mp4'),
+      new AbortController().signal, () => {}, effectPaths('apps/desktop', false), { directory: dir } as RenderHost)
+    const rgb = await rgbFrames(tools, ['-i', result.output, '-vf', 'scale=2:2'], dir)
+    expect(rgb[1]).toBeGreaterThan(240)
+    expect(rgb[0]).toBeLessThan(15)
+    expect(await readFile(lutPath, 'utf8')).toBe(original)
+    expect((await readdir(dir)).sort()).toEqual(['luts', 'out.mp4'])
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+}, 15000)
+
+test('adjustment LUT serialization preserves the domain and Float32 samples across chunks', () => {
+  const size = 16
+  const data = Float32Array.from({ length: size ** 3 * 3 }, (_, i) => (i - 25) / 10000)
+  const cube = { size, min: [-1, 0, 0.1], max: [1, 1.5, 2], data }
+  const chunks = [...cubeChunks(cube)]
+  expect(chunks.length).toBeGreaterThan(2)
+  expect(parseCube(chunks.join(''))).toEqual(cube)
+  expect(() => parseCube('LUT_3D_SIZE 129')).toThrow('2 到 128')
+})
+
+test('adjustment export rejects a LUT from another project before replacing the destination', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'lumia-lut-'))
+  try {
+    await mkdir(join(dir, 'luts'))
+    const lutPath = join(dir, 'luts', 'other.cube')
+    const output = join(dir, 'out.mp4')
+    await writeFile(lutPath, greenCube)
+    await writeFile(output, 'previous export')
+    const host = { directory: join(dir, 'current') } as RenderHost
+    await expect(exportVideo(new MediaTools(resolve('vendor/bin')), adjustmentProject({ lutPath }), adjustmentOptions,
+      [], output, new AbortController().signal, () => {}, effectPaths('apps/desktop', false), host))
+      .rejects.toThrow('当前工程')
+    expect(await readFile(output, 'utf8')).toBe('previous export')
+    expect((await readdir(dir)).sort()).toEqual(['luts', 'out.mp4'])
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test.each(['circle', 'pen'] as const)('adjustment export animates a %s mask relative to the layer start', async (shape) => {
+  const dir = await mkdtemp(join(tmpdir(), 'lumia-adjustment-'))
+  try {
+    const key = { centerY: 0.5, angle: 0, radius: 0.3, feather: 0.05, aspect: 1 }
+    const points = (x: number): [number, number][] => [
+      [x - 0.12, 0.35], [x + 0.12, 0.35], [x + 0.12, 0.65], [x - 0.12, 0.65],
+    ]
+    const keys = [{ ...key, at: 0, centerX: 0.25 }, { ...key, at: 2 * frameTicks, centerX: 0.75 }]
+    const mask: ClipMask = shape === 'circle' ? { shape, ...key, keys } : {
+      shape: 'rect', radius: 1, feather: 0,
+      layers: [{
+        shape, ...key, combine: 'intersect', points: points(0.25),
+        keys: keys.map((k) => ({ ...k, points: points(k.centerX) })),
+      }],
+    }
+    const p = adjustmentProject({ saturation: 0 }, 2 * frameTicks, 3 * frameTicks, mask)
+    const { graph } = exportGraph(p, adjustmentOptions, dir)
+    // Keep per-pixel polygon evaluation small, preserving the scene timestamps.
+    await writeFile(join(dir, 'filter.txt'), graph.replace('[base]', ',scale=32:32[base]'))
+    const rgb = await rgbFrames(new MediaTools(resolve('vendor/bin')), ['-/filter_complex', 'filter.txt', '-map', '[out]'], dir)
+    expect(rgb.length).toBe(5 * 32 * 32 * 3)
+    for (const [frame, center] of [-1, -1, 8, 16, 24].entries()) {
+      for (const x of [8, 16, 24]) {
+        const offset = (frame * 32 * 32 + 16 * 32 + x) * 3
+        const [r, g] = rgb.subarray(offset, offset + 2)
+        if (x === center) {
+          expect(g).toBeGreaterThan(50)
+          expect(Math.abs(r - g)).toBeLessThan(8)
+        } else {
+          expect(r).toBeGreaterThan(240)
+          expect(g).toBeLessThan(15)
+        }
+      }
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
 
 test('single-frame titles and animated shape masks keep their alpha and cut at 30000/1001 fps', async () => {
   const tools = new MediaTools(resolve('vendor/bin'))

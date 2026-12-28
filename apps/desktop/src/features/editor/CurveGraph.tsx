@@ -1,4 +1,6 @@
 import { useRef, useState } from 'react'
+import { uid } from '@lumia/editor-core'
+import { trackPointer } from '../../components/pointer'
 
 interface CurveGraphProps {
   values: number[]
@@ -6,7 +8,7 @@ interface CurveGraphProps {
   maximum: number
   color?: string
   height?: number
-  onChange: (next: number[]) => void
+  onChange: (next: number[], group: string) => void
 }
 
 export function CurveGraph({
@@ -42,15 +44,16 @@ export function CurveGraph({
     })
     .join(' ')
 
-  const updatePoint = (index: number, clientY: number) => {
+  const updatePoint = (index: number, clientY: number, group: string) => {
     const svg = svgRef.current
     if (!svg) return
-    const rect = svg.getBoundingClientRect()
-    const relY = (clientY - rect.top) * (height / Math.max(1, rect.height))
+    const matrix = svg.getScreenCTM()
+    if (!matrix) return
+    const relY = (clientY - matrix.f) / matrix.d
     const norm = Math.max(0, Math.min(1, 1 - (relY - pad) / innerH))
     const raw = minimum + norm * (maximum - minimum)
     const rounded = Math.round(raw * 100) / 100
-    onChange(values.map((v, i) => (i === index ? rounded : v)))
+    onChange(values.map((v, i) => (i === index ? rounded : v)), group)
   }
 
   return (
@@ -105,16 +108,12 @@ export function CurveGraph({
           strokeWidth={1.5}
           style={{ cursor: 'ns-resize' }}
           onPointerDown={(e) => {
+            if (e.button !== 0 || !e.isPrimary) return
             e.preventDefault()
             e.stopPropagation()
             setActive(index)
-            const move = (ev: PointerEvent) => updatePoint(index, ev.clientY)
-            const up = () => {
-              setActive(null)
-              window.removeEventListener('pointermove', move)
-            }
-            window.addEventListener('pointermove', move)
-            window.addEventListener('pointerup', up, { once: true })
+            const group = uid()
+            trackPointer(e.pointerId, (ev) => updatePoint(index, ev.clientY, group), () => setActive(null))
           }}
         />
       ))}

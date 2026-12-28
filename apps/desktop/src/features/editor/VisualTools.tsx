@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { Aperture, Camera, Check, ChevronLeft, ChevronRight, Diamond, RotateCcw, ScanFace, Sparkles, Trash2 } from 'lucide-react'
 import {
-  SECOND, allClips, lanes, timecode, videoEffects, videoEffectType,
+  SECOND, allClips, isAdjustmentLayer, lanes, timecode, videoEffects, videoEffectType,
   type Clip, type EffectClip, type PictureClip, type VideoEffect, type VideoEffectType,
 } from '@lumia/core-schema'
 import {
@@ -11,7 +11,7 @@ import { pictureRenderer } from '../../../shared/picture'
 import { Button, Tool } from '../../components/ui'
 import { Control } from './Control'
 import { SmartDecorations } from './SmartDecorations'
-import { commit, notify, nudgeSelection, openPasteDialog, pasteClipAttributes, seek, state, update, useEditor } from './state'
+import { commit, notify, nudgeSelection, openPasteDialog, pasteCategories, pasteClipAttributes, seek, state, update, useEditor } from './state'
 
 function isPicture(clip: Clip): clip is PictureClip {
   return clip.kind === 'video' || clip.kind === 'image'
@@ -272,7 +272,9 @@ export function BatchControls() {
   const copied = useEditor((s) => s.copiedStyle)
   const clips = lanes(project.tracks).filter((track) => !track.locked)
     .flatMap((track) => track.clips).filter((clip) => selected.includes(clip.id))
-  const visuals = clips.filter((clip) => clip.kind !== 'audio' && clip.kind !== 'effect')
+  const gradeTargets = clips.filter((clip) => clip.kind !== 'audio' && clip.kind !== 'effect')
+  const visuals = gradeTargets.filter((clip) => !isAdjustmentLayer(clip))
+  const categories = new Set(clips.flatMap((clip) => pasteCategories(copied, clip)))
   const audio = clips.filter((clip) => clip.kind === 'audio' || clip.kind === 'video')
   const effects = clips.filter((clip) => clip.kind === 'effect')
   function transform(field: 'scale' | 'opacity' | 'volume' | 'rotation', value: number, group?: string) {
@@ -293,24 +295,28 @@ export function BatchControls() {
           <Button disabled={!clips.length} onClick={() => nudgeSelection(-1)}>左移一帧</Button>
           <Button disabled={!clips.length} onClick={() => nudgeSelection(1)}>右移一帧</Button>
         </div>
-        {copied && (
+        {categories.size > 0 && (
           <div className="visual-row">
-            <Button onClick={() => pasteClipAttributes(clips)}>批量粘贴属性</Button>
-            <Button onClick={() => openPasteDialog(clips)}>选择性粘贴…</Button>
+            <Button onClick={() => pasteClipAttributes(clips)}>
+              {categories.size === 1 && categories.has('color') ? '批量粘贴调色' : '批量粘贴属性'}
+            </Button>
+            {categories.size > 1 && <Button onClick={() => openPasteDialog(clips)}>选择性粘贴…</Button>}
           </div>
         )}
       </section>
-      {!!visuals.length && <section>
-        <h3>画面 · {visuals.length}</h3>
-        <Control label="统一缩放" min={5} max={400} defaultValue={100} unit="%" value={visuals[0].transform.scale * 100}
-          onChange={(n,g) => transform('scale', n / 100, g)} />
-        <Control label="统一透明度" min={0} max={100} defaultValue={100} unit="%" value={visuals[0].transform.opacity * 100}
-          onChange={(n,g) => transform('opacity', n / 100, g)} />
-        <Control label="统一旋转" min={-180} max={180} defaultValue={0} unit="°" value={visuals[0].transform.rotation}
-          onChange={(n,g) => transform('rotation', n, g)} />
+      {!!gradeTargets.length && <section>
+        <h3>画面 · {visuals.length}{gradeTargets.length > visuals.length && '　调节图层 · ' + (gradeTargets.length - visuals.length)}</h3>
+        {!!visuals.length && <>
+          <Control label="统一缩放" min={5} max={400} defaultValue={100} unit="%" value={visuals[0].transform.scale * 100}
+            onChange={(n, g) => transform('scale', n / 100, g)} />
+          <Control label="统一透明度" min={0} max={100} defaultValue={100} unit="%" value={visuals[0].transform.opacity * 100}
+            onChange={(n, g) => transform('opacity', n / 100, g)} />
+          <Control label="统一旋转" min={-180} max={180} defaultValue={0} unit="°" value={visuals[0].transform.rotation}
+            onChange={(n, g) => transform('rotation', n, g)} />
+        </>}
         <div className="visual-row">
-          <Button onClick={() => commit('批量水平翻转', visuals.map((c) => replace({ ...c, flipH: !c.flipH })))}>水平翻转</Button>
-          <Button onClick={() => commit('批量清除调色', visuals.map((c) => replace({ ...c, filter: undefined })))}>清除调色</Button>
+          {!!visuals.length && <Button onClick={() => commit('批量水平翻转', visuals.map((c) => replace({ ...c, flipH: !c.flipH })))}>水平翻转</Button>}
+          <Button onClick={() => commit('批量清除调色', gradeTargets.map((c) => replace({ ...c, filter: undefined })))}>清除调色</Button>
         </div>
       </section>}
       {!!audio.length && <section>

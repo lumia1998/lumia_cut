@@ -8,7 +8,7 @@ import {
   type SkillView,
 } from '@lumia/core-schema'
 import { Button, Tool, Modal } from '../../components/ui'
-import { add, commit, importMedia, notify, set, state, useEditor } from '../editor/state'
+import { add, importLink, importMedia, isBusy, notify, set, state, useEditor } from '../editor/state'
 import { TaskLine, soundName } from './Workshop'
 import { addMedia, fileUrl, invokeStudio, studio, useFile, useStudio, failure } from './client'
 
@@ -265,30 +265,26 @@ export function ImportDialog() {
   const [span, length] = useState(10)
   const [cookies, check] = useState(false)
   const task = useStudio((s) => s.task)
+  const busy = useEditor((s) => isBusy(s.job) || s.queueActive || s.restoring)
+  const disabled = !!task || busy
   const [problem, error] = useState('')
-  async function load() {
+  async function load(form: HTMLFormElement) {
     error('')
     try {
       const from = Math.round(at * SECOND)
-      const { media } = await invokeStudio(full ? { action: 'importFull', url: url.trim(), cookies } : {
-        action: 'importRange',
-        url: url.trim(),
-        startTicks: from,
-        endTicks: from + span * SECOND,
-        cookies,
-      })
-      if (media) {
-        if (!state().project.assets.some((a) => a.hash === media.hash))
-          commit(full ? '导入完整视频' : '导入链接片段', [{ type: 'addAsset', asset: media }])
-        set({ modal: null })
-      }
+      const source = { url: url.trim(), cookies }
+      const imported = await importLink(() => invokeStudio(full
+        ? { action: 'importFull', ...source }
+        : { action: 'importRange', ...source, startTicks: from, endTicks: from + span * SECOND },
+      ))
+      if (imported && form.isConnected && state().modal === 'import') set({ modal: null })
     } catch (e) {
       error(e instanceof Error ? e.message : '链接导入失败，请使用本地导入')
     }
   }
   return (
     <Modal title="导入素材">
-      <Button className="local-import" onClick={() => importMedia()}>
+      <Button className="local-import" disabled={busy} onClick={() => importMedia()}>
         <FolderOpen size={24} />
         本地导入
       </Button>
@@ -301,19 +297,19 @@ export function ImportDialog() {
           className="link-form"
           onSubmit={(e) => {
             e.preventDefault()
-            void load()
+            void load(e.currentTarget)
           }}
         >
           <input
             aria-label="视频链接"
-            disabled={!!task}
+            disabled={disabled}
             placeholder="B 站或 YouTube 链接"
             value={url}
             onChange={(e) => edit(e.target.value)}
           />
           <label>
             下载完整视频
-            <input type="checkbox" disabled={!!task} checked={full} onChange={(e) => setFull(e.target.checked)} />
+            <input type="checkbox" disabled={disabled} checked={full} onChange={(e) => setFull(e.target.checked)} />
           </label>
           {full ? <p>取消后保留下载进度。在同一工程再次导入此链接时，支持续传的源会从断点继续。</p> : <>
           <label>
@@ -322,6 +318,7 @@ export function ImportDialog() {
               type="number"
               min={0}
               max={86395}
+              disabled={disabled}
               value={at}
               step={0.1}
               onChange={(e) => seek(+e.target.value)}
@@ -333,6 +330,7 @@ export function ImportDialog() {
               type="number"
               min={1}
               max={600}
+              disabled={disabled}
               step={1}
               value={span}
               onChange={(e) => length(+e.target.value)}
@@ -341,11 +339,11 @@ export function ImportDialog() {
           </>}
           <label>
             使用 cookies.txt
-            <input type="checkbox" checked={cookies} onChange={(e) => check(e.target.checked)} />
+            <input type="checkbox" disabled={disabled} checked={cookies} onChange={(e) => check(e.target.checked)} />
           </label>
           <TaskLine />
           {problem && <p role="alert">{problem}</p>}
-          <Button className="primary" disabled={!!task || !url.trim()}>
+          <Button className="primary" disabled={disabled || !url.trim()}>
             {full ? '导入完整视频' : '导入选定片段'}
           </Button>
         </form>

@@ -709,3 +709,212 @@
     max-width: 126px;
   }
 }
+@media (width < 1090px) {
+  .studio {
+    grid-template-columns: minmax(0, 1fr);
+    grid-auto-rows: max-content;
+    align-content: start;
+    overflow-y: auto;
+  }
+  .studio .skill-rows,
+  .studio .reference,
+  .studio .wall-panel,
+  .studio .evidence-wall,
+  .studio .evidence-index,
+  .studio .copilot,
+  .studio .ai-scroll {
+    flex: none;
+    min-height: 0;
+  }
+  .studio .skill-rows {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(224px, 100%), 1fr));
+    grid-auto-rows: max-content;
+    max-height: 144px;
+  }
+  .studio .skill-foot {
+    flex-flow: row wrap;
+    padding: 8px 12px;
+  }
+  .studio .skill-foot .button {
+    flex: 1 0 auto;
+    width: auto;
+    justify-content: center;
+  }
+  .studio .skill-row .truncate,
+  .studio .studio-task .truncate,
+  .studio .range-line .truncate,
+  .studio .evidence-index .truncate,
+  .studio .evidence-detail button.truncate,
+  .studio .outline-editor .ai-chip {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  .studio .studio-guide {
+    padding-inline: 12px;
+    gap: 4px;
+    white-space: normal;
+  }
+  .studio .reference {
+    padding: 12px;
+    gap: 8px;
+  }
+  .studio .source-bar,
+  .studio .range-line,
+  .studio .candidate-row,
+  .studio .wall-head,
+  .studio .problem,
+  .studio .evidence-detail > .flex:not(.flex-col) {
+    flex-wrap: wrap;
+  }
+  .studio .source-bar .button,
+  .studio .range-line .button,
+  .studio .source-actions .button {
+    flex-shrink: 0;
+  }
+  .studio .ref-player,
+  .studio .evidence-detail video {
+    flex: none;
+    height: clamp(160px, min(50vw, 40dvh), 384px);
+    object-fit: contain;
+  }
+  .studio .ref-player {
+    grid-template: minmax(0, 1fr) / minmax(0, 1fr);
+  }
+  .studio .ref-player:has(> .empty) {
+    max-height: clamp(192px, 32dvh, 384px);
+  }
+  /* Leave room at each end for the 2% minimum selection and its handles. */
+  .studio .range-scrubber {
+    height: 36px;
+    margin-inline: max(12px, 2%);
+    overflow: visible;
+  }
+  .studio .range-window {
+    container: workshop-range / inline-size;
+  }
+  @container workshop-range (width < 52px) {
+    .studio .range-window > span {
+      position: absolute;
+      top: -2px;
+      line-height: 16px;
+      white-space: nowrap;
+      background: var(--teal-4);
+      padding-inline: 2px;
+    }
+    .studio .range-handle {
+      top: 14px;
+    }
+    .studio .range-handle.left {
+      left: -8px;
+    }
+    .studio .range-handle.right {
+      right: -8px;
+    }
+  }
+  .studio .candidate-row {
+    max-height: 128px;
+  }
+  .studio .candidate-row .button,
+  .studio .stem-list .button {
+    flex: none;
+    max-width: 100%;
+    height: auto;
+    min-height: 28px;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  .studio .studio-task progress {
+    min-width: 64px;
+  }
+  .studio .wall-head {
+    padding: 8px 12px;
+  }
+  .studio .wall-head .search-input {
+    width: 224px;
+  }
+  /* The virtual grid measures this scrollport in 160px rows. */
+  .studio .evidence-wall {
+    max-height: 320px;
+    padding-inline: 12px;
+  }
+  .studio .evidence-wall > .empty,
+  .studio > .panel > .empty {
+    height: clamp(96px, 14dvh, 168px);
+  }
+  .studio .evidence-frame .empty span {
+    position: static;
+    background: none;
+    padding: 0;
+  }
+  .studio .outline-editor,
+  .studio .evidence-detail {
+    height: auto;
+    padding: 12px;
+    overflow: visible;
+    overflow-wrap: anywhere;
+  }
+  .studio .outline-editor textarea {
+    flex: none;
+    height: clamp(160px, 24dvh, 288px);
+  }
+  .studio .style-rules form,
+  .studio .style-rule {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .studio .evidence-index {
+    max-height: 192px;
+  }
+  .studio .evidence-detail button.truncate {
+    flex-basis: 0;
+  }
+  .studio .ai-scroll {
+    max-height: 50dvh;
+    overscroll-behavior-y: auto;
+  }
+  .studio ~ .notifications .toast {
+    max-width: min(480px, 100vw - 32px);
+  }
+  @media (width < 760px) {
+    .studio .source-bar .search-input,
+    .studio .source-bar [type='submit'] {
+      order: 1;
+    }
+    .studio .source-bar .search-input {
+      flex-basis: calc(100% - 56px);
+      font-size: 12px;
+    }
+    .studio .source-bar .button[type='button']:not(.icon-only) {
+      flex: 1 0 68px;
+      min-height: 30px;
+      height: auto;
+      white-space: normal;
+    }
+    .studio .source-bar .button:first-child {
+      min-width: max-content;
+    }
+  }
+  @media (width < 540px) {
+    .studio .skill-foot .button:first-child {
+      flex-basis: 100%;
+    }
+    .studio .range-line .truncate {
+      max-width: 100%;
+    }
+    .studio .range-line:has(label) {
+      display: grid;
+      grid-template-columns: 1fr auto;
+    }
+    .studio .range-line input[type='range'] {
+      grid-row: 2;
+      width: 100%;
+    }
+    .studio .source-actions > input {
+      flex-basis: calc(100% - 112px);
+    }
+    .studio .source-actions .button,
+    .studio .wall-head .search-input {
+      flex-grow: 1;
+    }
+  }
+}

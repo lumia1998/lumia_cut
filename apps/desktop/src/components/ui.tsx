@@ -1,8 +1,8 @@
 import * as Dialog from '@radix-ui/react-dialog'
 import { Slot } from '@radix-ui/react-slot'
-import { X, type LucideIcon } from 'lucide-react'
+import { Check, CircleX, X, type LucideIcon } from 'lucide-react'
 import { useLayoutEffect, useRef, type ComponentProps, type ReactNode } from 'react'
-import { set } from '../features/editor/state'
+import { set, useEditor } from '../features/editor/state'
 
 export function Button({
   asChild = false,
@@ -93,20 +93,34 @@ export function ContextMenu({
     </div>
   )
 }
+export function MessageToast() {
+  const message = useEditor((s) => s.message)
+  const tone = useEditor((s) => s.messageTone)
+  if (!message) return null
+  return (
+    <div className="toast" role="status">
+      {tone === 'ok' ? <Check size={16} /> : <CircleX size={16} />}
+      <span>{message}</span>
+      <Tool icon={X} label="忽略" onClick={() => set({ message: undefined, messageTone: undefined })} />
+    </div>
+  )
+}
 export function Modal({
   title,
   className = '',
+  closeDisabled = false,
   children,
 }: {
   title: string
   className?: string
+  closeDisabled?: boolean
   children: ReactNode
 }) {
   return (
     <Dialog.Root
       open
       onOpenChange={(open) => {
-        if (!open) set({ modal: null })
+        if (!open && !closeDisabled) set({ modal: null })
       }}
     >
       <Dialog.Portal>
@@ -115,9 +129,10 @@ export function Modal({
           <div className="flex items-center justify-between">
             <Dialog.Title>{title}</Dialog.Title>
             <Dialog.Close asChild>
-              <Tool label="关闭" icon={X} />
+              <Tool label="关闭" icon={X} disabled={closeDisabled} />
             </Dialog.Close>
           </div>
+          <MessageToast />
           {children}
         </Dialog.Content>
       </Dialog.Portal>

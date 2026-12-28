@@ -7,6 +7,7 @@ import {
   type StudioCommand,
   type StudioResult,
   type StudioEvent,
+  type Job,
   type MediaAsset,
   type Project,
   type SemanticHit,
@@ -21,8 +22,12 @@ import type { MediaTools } from './tools'
 import type { Sidecar } from './sidecar'
 import type { Online } from './online'
 
+type LinkImport = Extract<StudioCommand, { action: 'importFull' | 'importRange' }>
+type PendingTask = { controller: AbortController; done: Promise<void> }
+
 interface Host {
   root: string
+  node: string
   tools: MediaTools
   ai: Sidecar
   online?: Online
@@ -31,12 +36,16 @@ interface Host {
   directory: () => string
   project: () => Project | undefined
   emit: (e: StudioEvent) => void
+  startImport: (
+    run: (task: Task, directory: string) => Promise<MediaAsset | undefined>,
+    onJob: (job: Job) => void,
+  ) => PendingTask
 }
 export class Studio {
   private exchange: Exchange
   readonly skills: Skills
   readonly media: StudioMedia
-  private pending = new Map<string, { controller: AbortController; done: Promise<void> }>()
+  private pending = new Map<string, PendingTask>()
   private authorized = new Map<string, Set<string>>()
   constructor(private host: Host) {
     this.exchange = new Exchange(host)
@@ -49,6 +58,7 @@ export class Studio {
       host.files,
       () => host.project()?.transcripts ?? [],
       host.online,
+      host.node,
     )
   }
   async init() {
@@ -159,6 +169,27 @@ export class Studio {
 
   run(id: string, command: StudioCommand, file?: string, p?: Project) {
     if (this.pending.has(id)) throw Error('重复任务')
+    if (command.action === 'importFull' || command.action === 'importRange') {
+      const proxy = this.host.project()?.settings.proxy ?? 1080
+      // The import job owns the file and its lifetime. Studio mirrors it for the panel's progress and cancel button.
+      const pending = this.host.startImport(async (task, directory) => {
+        const cookie = command.cookies ? await this.pick('选择 cookies.txt', ['txt']) : undefined
+        task.signal.throwIfAborted()
+        if (command.cookies && !cookie) return
+        return command.action === 'importFull'
+          ? this.media.importFull(directory, command.url, cookie, proxy, task)
+          : this.media.importRange(directory, command.url, cookie, command.startTicks, command.endTicks, proxy, task)
+      }, ({ status, progress, stage, message, assets }) => {
+        this.host.emit({
+          id, progress, stage, message,
+          status: status === 'queued' ? 'running' : status,
+          result: status === 'succeeded' ? { media: assets?.[0] } : undefined,
+        })
+      })
+      this.pending.set(id, pending)
+      void pending.done.finally(() => this.pending.delete(id))
+      return
+    }
     const controller = new AbortController()
     const report = (progress: number, stage: string) =>
       this.host.emit({ id, stage, progress, status: 'running' })
@@ -235,7 +266,7 @@ export class Studio {
     }
     return hits
   }
-  private async execute(c: StudioCommand, task: Task, file?: string, p?: Project): Promise<StudioResult> {
+  private async execute(c: Exclude<StudioCommand, LinkImport>, task: Task, file?: string, p?: Project): Promise<StudioResult> {
     const { signal, report } = task
     const skills = this.skills
     switch (c.action) {
@@ -466,17 +497,6 @@ export class Studio {
         const cookie = c.cookies ? await this.pick('选择 cookies.txt', ['txt']) : undefined
         if (c.cookies && !cookie) return {}
         return { reference: await this.media.link(c.url, cookie, c.at, task) }
-      }
-      case 'importFull':
-      case 'importRange': {
-        const cookie = c.cookies ? await this.pick('选择 cookies.txt', ['txt']) : undefined
-        if (c.cookies && !cookie) return {}
-        const proxy = this.host.project()?.settings.proxy ?? 1080
-        const media = c.action === 'importFull'
-          ? await this.media.importFull(c.url, cookie, proxy, task)
-          : await this.media.importRange(c.url, cookie, c.startTicks, c.endTicks, proxy, task)
-        this.host.files.set(media.id, media)
-        return { media }
       }
       case 'recommend':
         return this.media.recommend(c.referenceId, task)

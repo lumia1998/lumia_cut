@@ -14,6 +14,103 @@ async function openModels(page: Page) {
   return devices
 }
 
+async function adjustMatte(page: Page) {
+  const summary = page.locator('summary').filter({ hasText: '抠像边缘细修' })
+  await summary.click()
+  const slider = (name: string) => summary.locator('..').getByRole('slider', { name, exact: true })
+  await slider('边缘偏移').press('ArrowLeft')
+  await slider('边缘羽化').press('ArrowRight')
+  await slider('去色污染').press('Shift+ArrowRight')
+  await slider('边缘稳定').press('End')
+  await expect(summary).toContainText('已启用')
+}
+
+test('matting controls preserve four-argument calls and validate optional edge settings', async ({}, info) => {
+  const profile = info.outputPath('matte-controls')
+  const [movie] = await fixtures(profile, 1, 180)
+  const { app, page } = await launch(profile)
+  try {
+    await loadAssets(app, page, [movie])
+    await button(page, '添加 测试 片段.mp4').click()
+    await page.keyboard.press('Control+s')
+    await expect(page.locator('.save')).toContainText('已保存')
+    const { project } = await page.evaluate(() => window.lumia.open())
+    const asset = project.assets[0]
+    const original = [asset.id, 0, asset.durationTicks, project.settings.proxy]
+    // Capture the real preload's arguments in this isolated app without starting MODNet.
+    const calls = await app.evaluateHandle(({ ipcMain }) => {
+      const recorded: unknown[][] = []
+      ipcMain.removeHandler('lumia:videoMatting')
+      ipcMain.handle('lumia:videoMatting', (_event, ...args) => {
+        recorded.push(args)
+        return 'matte-test'
+      })
+      return recorded
+    })
+    await page.getByText(/^AI 智能视觉/).click()
+    const render = button(page, '视频动态人像抠像（透明 MOV）')
+    await render.click()
+    await adjustMatte(page)
+    await render.click()
+    await button(page, '重置抠像细修').click()
+    await expect(button(page, '重置抠像细修')).toBeDisabled()
+    await render.click()
+    const rejected = await page.evaluate(async () => {
+      for (const invalid of [{ edgeShift: -9 }, { feather: 8.1 }, { despill: -1 }, { stability: NaN },
+        { edgeShift: 0, device: 'cpu' }]) {
+        try {
+          await window.lumia.videoMatting('test', 0, 1, 720, invalid)
+          return false
+        } catch {
+          continue
+        }
+      }
+      return true
+    })
+    expect(rejected).toBe(true)
+    await expect.poll(() => calls.jsonValue()).toEqual([
+      original,
+      [...original, { edgeShift: -0.5, feather: 0.5, despill: 10, stability: 100 }],
+      original,
+    ])
+  } finally {
+    await app.close()
+  }
+})
+
+test('a pending model task stays cancellable across settings tabs and dialog reopen', async ({}, info) => {
+  const { app, page } = await launch(info.outputPath('model-progress'))
+  try {
+    await openModels(page)
+    const releaseFolder = await app.evaluateHandle(({ dialog }, target) => {
+      let release!: () => void
+      const pending = new Promise<void>((resolve) => { release = resolve })
+      dialog.showOpenDialog = async () => {
+        await pending
+        return { canceled: false, filePaths: [target] }
+      }
+      return release
+    }, info.outputPath('cancelled-migration'))
+    const move = button(page, '迁移模型目录')
+    const progress = page.locator('.model-progress')
+    await move.click()
+    await expect(progress).toContainText('准备')
+    await page.getByRole('tab', { name: '生图特效' }).click()
+    await page.getByRole('tab', { name: '全部概览' }).click()
+    await expect(move).toBeDisabled()
+    await button(page, '关闭').click()
+    await button(page, 'AI 设置').click()
+    await expect(move).toBeDisabled()
+    await progress.getByRole('button', { name: '取消' }).click()
+    await releaseFolder.evaluate((release) => release())
+    await expect(move).toBeEnabled()
+    await expect(progress).toHaveCount(0)
+    await expect(readdir(info.outputPath('cancelled-migration'))).rejects.toMatchObject({ code: 'ENOENT' })
+  } finally {
+    await app.close()
+  }
+})
+
 test('cancel a running matte, then retry on the last source frame without extending the selection', async ({}, info) => {
   test.skip(!process.env.LUMIA_MODELS, 'Requires DirectML and the MODNet weights')
   const profile = info.outputPath('short')
@@ -26,6 +123,15 @@ test('cancel a running matte, then retry on the last source frame without extend
     await expect(page.locator('.save')).toContainText('已保存')
     const { project } = await page.evaluate(() => window.lumia.open())
     const asset = project.assets[0]
+    const root = join(profile, 'lumiacut', 'projects', project.id)
+    const folder = join(root, 'media')
+    const files = async () => ({
+      work: (await readdir(root)).filter((name) => name.startsWith('job-')).sort(),
+      media: (await readdir(folder)).sort(),
+      previews: (await readdir(join(root, 'proxy'))).sort(),
+      thumbnails: (await readdir(join(root, 'cache'))).sort(),
+    })
+    const before = await files()
     const run = (start: number, end: number) => page.evaluate(
       ({ id, start, end, proxy }) => window.lumia.videoMatting(id, start, end, proxy),
       { id: asset.id, start, end, proxy: project.settings.proxy },
@@ -35,9 +141,23 @@ test('cancel a running matte, then retry on the last source frame without extend
     await expect(toast).toContainText(/动态抠像 \d+\/96/, { timeout: 30000 })
     await toast.getByRole('button', { name: '取消' }).click()
     await expect(toast).toContainText('已取消', { timeout: 15000 })
-    const folder = join(profile, 'lumiacut', 'projects', project.id, 'media')
-    expect((await readdir(folder)).filter((name) => name.endsWith('.mov'))).toEqual([])
+    expect(await files()).toEqual(before)
     await expect(page.locator('.asset.video')).toHaveCount(1)
+    // Cancel after the thumbnail is complete but before the WebM proxy is published.
+    const status = await page.evaluate(({ id, end, proxy }) => new Promise<string>((resolve, reject) => {
+      const stop = window.lumia.onJob((job) => {
+        if (job.kind !== 'import') return
+        if (job.stage === '创建预览代理') void window.lumia.cancel(job.id)
+        if (['succeeded', 'failed', 'cancelled'].includes(job.status)) {
+          stop()
+          resolve(job.status)
+        }
+      })
+      window.lumia.videoMatting(id, 0, end, proxy, { edgeShift: 1, feather: 1, despill: 50, stability: 80 })
+        .catch(reject)
+    }), { id: asset.id, end: asset.durationTicks / 4, proxy: project.settings.proxy })
+    expect(status).toBe('cancelled')
+    expect(await files()).toEqual(before)
     await run(30000, 30000)
     await expect(toast).toContainText('有效抠像区间')
     await run(asset.durationTicks - 2000, asset.durationTicks)
@@ -132,6 +252,7 @@ test('move and verify MODNet, retain the selected DirectML GPU and render a tran
     await loadAssets(app, page, [movie])
     await button(page, '添加 测试 片段.mp4').click()
     await page.getByText(/^AI 智能视觉/).click()
+    await adjustMatte(page)
     await button(page, '视频动态人像抠像（透明 MOV）').click()
     const progress = page.locator('.toast h3').filter({ hasText: /GPU (\d+%|占用不可用)/ })
     await expect(progress).toContainText('DirectML · ' + name, { timeout: 30000 })

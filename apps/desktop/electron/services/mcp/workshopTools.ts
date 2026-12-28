@@ -10,8 +10,12 @@ import {
   techniqueCategory,
 } from '@lumia/core-schema'
 import { listBuiltinSfx } from '../sfx'
-import { memoryNetwork, memoryTopic } from '../memory'
-import { defineTool, type McpToolDef } from './types'
+import { memoryNetwork, memoryScope, memoryTopic } from '../memory'
+import { defineTool, type McpToolContext, type McpToolDef } from './types'
+
+function scopedMemory({ project, workshop, runtime }: McpToolContext) {
+  return memoryScope(project?.id, workshop, runtime.privacy?.(), runtime.studio?.skills.attached?.id)
+}
 
 export const workshopTools: McpToolDef[] = [
   defineTool({
@@ -28,7 +32,14 @@ export const workshopTools: McpToolDef[] = [
     handler(args, ctx) {
       const key = args.skillId ?? ctx.workshop?.skillId ?? ctx.runtime.studio?.skills.attached?.id
       if (!ctx.runtime.studio || !key) throw Error('请先挂载或选择一个风格技能')
-      return ctx.runtime.studio.skills.search(key, args.query, args.limit)
+      const matches = ctx.runtime.studio.skills.search(key, args.query, args.limit)
+      if (!ctx.runtime.privacy) return matches
+      // The raw analysis markdown also embeds speech, paths and thumbnails.
+      const shareTranscript = ctx.runtime.privacy().shareTranscript
+      return matches.then((items) => items.map(({ id, title, tags, notes, annotations, cuts, visualSummary }) => ({
+        id, title, tags, annotations, cuts, visualSummary,
+        notes: shareTranscript ? notes : { userNote: notes.userNote, updatedAt: notes.updatedAt },
+      })))
     },
   }),
   defineTool({
@@ -46,7 +57,11 @@ export const workshopTools: McpToolDef[] = [
         const items = await Promise.all(
           view.manifest.evidenceIds.map((eid) => ctx.runtime.studio!.skills.get(key, eid)),
         )
-        return buildStyleRecipe(view.manifest, view.markdown, items)
+        const recipe = buildStyleRecipe(view.manifest, view.markdown, items)
+        if (!ctx.runtime.privacy?.()?.shareTranscript) {
+          for (const evidence of recipe.evidences) evidence.aiObservation = ''
+        }
+        return recipe
       })()
     },
   }),
@@ -59,7 +74,14 @@ export const workshopTools: McpToolDef[] = [
     schema: z.strictObject({ query: z.string().trim().min(1).max(180) }),
     handler(args, ctx) {
       if (!ctx.runtime.studio) throw Error('音效库不可用')
-      return ctx.runtime.studio.search(args.query, { signal: AbortSignal.timeout(120000), report: () => {} })
+      const hits = ctx.runtime.studio.search(args.query, { signal: AbortSignal.timeout(120000), report: () => {} })
+      const mounted = ctx.workshop?.skillId ?? ctx.runtime.studio.skills.attached?.id
+      return hits.then((items) => {
+        const active = items.filter((hit) => !hit.skillId || hit.skillId === mounted)
+        if (!ctx.runtime.privacy) return active
+        const shareTranscript = ctx.runtime.privacy().shareTranscript
+        return active.map(({ id, score, skillId, name }) => ({ id, score, skillId, ...(shareTranscript ? { name } : {}) }))
+      })
     },
   }),
   defineTool({
@@ -93,6 +115,7 @@ export const workshopTools: McpToolDef[] = [
     description: '查看风格技能坊中当前载入的参考视频信息、时长和高光候选时间点',
     scopes: ['workshop'],
     readOnly: true,
+    privacy: 'skill',
     schema: z.strictObject({ referenceId: skillId.optional() }),
     handler(args, ctx) {
       const refId = args.referenceId ?? ctx.workshop?.referenceId
@@ -101,10 +124,9 @@ export const workshopTools: McpToolDef[] = [
       if (!ref) throw Error('参考视频已失效，请重新载入')
       return {
         id: ref.id,
-        name: ref.name,
+        ...(ctx.runtime.privacy?.()?.shareTranscript ? { name: ref.name } : {}),
         durationSeconds: Math.round((ref.duration / SECOND) * 100) / 100,
         offsetSeconds: Math.round((ref.offset / SECOND) * 100) / 100,
-        url: ref.url,
         candidates: ref.candidates.map((c) => ({
           atSeconds: Math.round((c.at / SECOND) * 100) / 100,
           reason: c.reason,
@@ -226,14 +248,8 @@ export const workshopTools: McpToolDef[] = [
     }),
     handler(args, ctx) {
       if (!ctx.runtime.memory) throw Error('记忆服务尚未初始化')
-      const projectBank = ctx.project ? 'project:' + ctx.project.id : undefined
-      const workshopBank = ctx.workshop?.skillId ? 'workshop:' + ctx.workshop.skillId : undefined
-      const banks =
-        args.scope === 'creator'
-          ? ['creator']
-          : args.scope === 'project'
-            ? [projectBank ?? workshopBank ?? 'creator']
-            : [projectBank, workshopBank, 'creator'].filter((b): b is string => Boolean(b))
+      const scope = scopedMemory(ctx)
+      const banks = { all: scope.all, creator: scope.creatorBanks, project: scope.projectBanks }[args.scope]
       return ctx.runtime.memory.recall(banks, args.query, {
         limit: args.limit,
         networks: args.networks,
@@ -243,7 +259,7 @@ export const workshopTools: McpToolDef[] = [
   }),
   defineTool({
     name: 'memory_retain',
-    description: '将本轮确认的项目约定、素材实体特征或用户长期审美偏好写入 Hindsight 记忆库，冲突偏好会自动覆盖旧结论',
+    description: '记录当前工程或技能坊的约定与偏好。工具写入仅对当前工程和共享范围生效。',
     scopes: ['editor', 'workshop'],
     readOnly: false,
     schema: z.strictObject({
@@ -252,15 +268,15 @@ export const workshopTools: McpToolDef[] = [
       topic: memoryTopic.optional(),
       polarity: z.enum(['prefer', 'avoid', 'neutral']).optional(),
       entities: z.array(z.string().max(120)).max(12).optional(),
-      scope: z.enum(['project', 'creator']).default('creator'),
+      scope: z.enum(['project', 'creator']).default('project'),
     }),
     handler(args, ctx) {
       if (!ctx.runtime.memory) throw Error('记忆服务尚未初始化')
-      const bank =
-        args.scope === 'project'
-          ? (ctx.project ? 'project:' + ctx.project.id : ctx.workshop?.skillId ? 'workshop:' + ctx.workshop.skillId : 'creator')
-          : 'creator'
-      return ctx.runtime.memory.retain(bank, {
+      // Older clients request creator scope. Only explicit user messages can
+      // create global preferences, so cap all tool writes to this context.
+      const { local } = scopedMemory(ctx)
+      if (!local) throw Error('请先打开工程或选择风格技能')
+      return ctx.runtime.memory.retain(local, {
         network: args.network,
         content: args.content,
         topic: args.topic,
@@ -271,20 +287,18 @@ export const workshopTools: McpToolDef[] = [
   }),
   defineTool({
     name: 'memory_reflect',
-    description: '触发 Hindsight 记忆反思，合并矛盾偏好并从多次接受/拒绝经验中提炼最新创作者偏好模型',
+    description: '整理当前工程或技能坊的偏好，合并矛盾记录。',
     scopes: ['editor', 'workshop'],
     readOnly: false,
     schema: z.strictObject({
       topic: memoryTopic.optional(),
-      scope: z.enum(['project', 'creator']).default('creator'),
+      scope: z.enum(['project', 'creator']).default('project'),
     }),
     handler(args, ctx) {
       if (!ctx.runtime.memory) throw Error('记忆服务尚未初始化')
-      const bank =
-        args.scope === 'project'
-          ? (ctx.project ? 'project:' + ctx.project.id : ctx.workshop?.skillId ? 'workshop:' + ctx.workshop.skillId : 'creator')
-          : 'creator'
-      return ctx.runtime.memory.reflect(bank, args.topic)
+      const { local } = scopedMemory(ctx)
+      if (!local) throw Error('请先打开工程或选择风格技能')
+      return ctx.runtime.memory.reflect(local, args.topic)
     },
   }),
 ]

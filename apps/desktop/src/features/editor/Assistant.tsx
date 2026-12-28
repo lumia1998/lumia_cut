@@ -28,7 +28,11 @@ import {
   type Clip,
   type DiscoveredModel,
   type ImageApiProtocol,
+  type MemoryChange,
+  type MemoryFilter,
+  type MemorySnapshot,
   type OnlineMedia,
+  type ProjectSummary,
   type ProviderProbe,
   type ServiceName,
   type Transcript,
@@ -36,7 +40,6 @@ import {
 } from '@lumia/core-schema'
 import {
   assistantPatch,
-  apply,
   autoSelectBestTakes,
   buildRoughCutProposal,
   captions,
@@ -64,6 +67,8 @@ import {
   applyStyle,
   analyze,
   ask,
+  cancelJob,
+  cancelPlanning,
   changes,
   clearChat,
   decide,
@@ -74,6 +79,9 @@ import {
   recordStyleFeedback,
   refresh,
   revert,
+  savePreferences,
+  selectGroups,
+  togglePreview,
   useAI,
 } from './assistantState'
 
@@ -85,7 +93,7 @@ function Progress({ job }: { job: AiJob }) {
           <p className="truncate">{job.stage}</p>
           <progress value={job.progress} max={1} />
         </div>
-        <Tool icon={Square} label="取消任务" size={13} onClick={() => window.lumia.stopAi(job.id)} />
+        <Tool icon={Square} label="取消任务" size={13} onClick={() => cancelJob(job.id)} />
       </div>
       {job.trace && job.trace.length > 0 && (
         <ul className="ai-trace" aria-label="AI 执行步骤">
@@ -100,6 +108,7 @@ function Progress({ job }: { job: AiJob }) {
 
 function summarizeClipDiff(clip: Clip, prev?: Clip): string[] {
   const tags: string[] = []
+  if (prev && !!clip.unlinked !== !!prev.unlinked) tags.push(clip.unlinked ? '取消主轨联动' : '恢复主轨联动')
   if (clip.kind === 'effect') tags.push(videoEffects[clip.fx.type].label)
   if (clip.kind === 'text') {
     tags.push(`文字「${clip.text.slice(0, 14)}${clip.text.length > 14 ? '…' : ''}」`)
@@ -129,14 +138,19 @@ function summarizeClipDiff(clip: Clip, prev?: Clip): string[] {
 export function Copilot({
   scope = 'editor',
   workshop,
+  draft,
 }: {
   scope?: 'editor' | 'workshop'
   workshop?: WorkshopChatContext
+  draft?: { text: string; onChange: (text: string) => void }
 }) {
-  const { messages, workshopMessages, pending, confirmed, recording, jobs, status, undoRevision, region } =
-    useAI()
+  const { messages, workshopMessages, pending, confirmed, recording, status, undoRevision, region,
+    jobs: tasks, checkedGroups, selection, remaining } = useAI()
+  const jobs = tasks.filter((job) => job.scope === scope)
   const list = scope === 'workshop' ? workshopMessages : messages
-  const [text, edit] = useState('')
+  const [localText, setLocalText] = useState('')
+  const text = draft?.text ?? localText
+  const edit = draft?.onChange ?? setLocalText
   const bottom = useRef<HTMLDivElement>(null)
   const project = useEditor((s) => s.project)
   const selected = useEditor((s) => s.selected)
@@ -145,28 +159,32 @@ export function Copilot({
   const preview = useAI((store) => store.preview)
   const lastDecisions = useAI((store) => store.lastDecisions)
   const [strength, setStrength] = useState(1)
-  const [checkedGroups, setCheckedGroups] = useState<number[]>([])
   const groups = useMemo(() => (pending ? proposalGroups(pending) : []), [pending])
-  useEffect(() => {
-    setCheckedGroups(groups.map((_, i) => i))
-  }, [pending, groups.length])
   const allChecked = groups.length > 0 && checkedGroups.length === groups.length
   const toggleGroup = (idx: number) => {
-    setCheckedGroups((prev) => (prev.includes(idx) ? prev.filter((i) => i !== idx) : [...prev, idx].sort((a, b) => a - b)))
-    aiSet({ preview: undefined, confirmed: undefined })
+    selectGroups(checkedGroups.includes(idx) ? checkedGroups.filter((i) => i !== idx) : [...checkedGroups, idx])
   }
+  const confirming = confirmed === checkedGroups.join()
   const streamingJob = jobs.find((j) => j.kind === 'chat' && j.partial)
   const conflict = scope === 'editor' && pending && pending.baseRevision !== project.revision
+  const reviewing = scope === 'editor' && (!!pending || !!planning)
   useEffect(() => {
+    setLocalText('')
+  }, [project.id, project.sceneId, scope, workshop?.skillId, workshop?.referenceId, workshop?.evidenceId])
+  useEffect(() => {
+    if (scope === 'editor' && pending) {
+      bottom.current?.scrollIntoView({ block: 'end' })
+      return
+    }
     const listElement = bottom.current?.parentElement
-    if (listElement && (list.length || pending || streamingJob)) listElement.scrollTop = listElement.scrollHeight
-  }, [list, pending, streamingJob?.partial])
+    if (listElement && (list.length || streamingJob)) listElement.scrollTop = listElement.scrollHeight
+  }, [scope, list, pending, streamingJob?.partial])
   const action = (index: number) => (
     <div className="review-actions">
       <Button disabled={planning} onClick={() => decide(index, false)}>{index === -1 ? '全部拒绝' : '拒绝'}</Button>
-      <Button disabled={!!conflict || planning} className="primary small" onClick={() => decide(index, true)}>
+      <Button disabled={!!conflict || planning || !selection} className="primary small" onClick={() => decide(index, true)}>
         <Check size={14} />
-        {confirmed === index ? '确认修改' : index === -1 ? '全部接受' : '接受'}
+        {confirming ? '确认修改' : index === -1 ? '全部接受' : '接受'}
       </Button>
     </div>
   )
@@ -215,7 +233,7 @@ export function Copilot({
       ...(nextReasoning ? { reasoningLevel: nextReasoning } : { reasoningLevel: undefined }),
     }
     try {
-      aiSet({ status: await window.lumia.preferences(nextSettings) })
+      await savePreferences(nextSettings)
     } catch (error) {
       notify(error)
     }
@@ -306,7 +324,7 @@ export function Copilot({
           )}
           <Button
             className="secondary small shrink-0"
-            disabled={!project.tracks.main.clips.length || !!planning}
+            disabled={!project.tracks.main.clips.length || reviewing}
             title="同时生成方案 A（知识口播）/ B（高节奏解说）/ C（沉浸式叙事）对比预览，选好再剪全片"
             onClick={() => set({ modal: 'styleCompare', playing: false })}
           >
@@ -452,27 +470,21 @@ export function Copilot({
                 </div>
               </details>
             )}
-            {!conflict && !pending.operations.some((op) => op.type === 'generateSticker') && (
-              <Button className="secondary small" disabled={groups.length > 1 && checkedGroups.length === 0} onClick={() => {
-                try {
-                  if (preview) {
-                    aiSet({ preview: undefined })
-                  } else {
-                    const ops = groups.length > 1 ? checkedGroups.flatMap((idx) => groups[idx] ?? []) : pending.operations
-                    aiSet({ preview: apply(project, { ...pending, operations: ops }) })
-                  }
-                  set({ playing: false })
-                } catch (error) { notify(error) }
-              }}>{preview ? '查看原片' : groups.length > 1 && !allChecked ? `预览已选 (${checkedGroups.length}/${groups.length})` : '预览提案'}</Button>
+            {!conflict && !selection?.operations.some((op) => op.type === 'generateSticker') && (
+              <Button className="secondary small" disabled={!selection || planning} onClick={togglePreview}>
+                {preview ? '查看原片' : groups.length > 1 && !allChecked ? `预览已选 (${checkedGroups.length}/${groups.length})` : '预览提案'}
+              </Button>
             )}
             {conflict && <p className="conflict">工程已更新，请拒绝后重新提交</p>}
+            {remaining && <p>剩余修改尚未应用，勾选后可继续审核。</p>}
             {groups.map((ops, i) => (
               <div className="review-op" key={i}>
-                {groups.length > 1 && (
+                {(groups.length > 1 || remaining) && (
                   <label className="flex items-center gap-1.5 text-xs text-[var(--muted)] mb-1 cursor-pointer">
                     <input
                       type="checkbox"
                       aria-label={`选择修改项 ${i + 1}`}
+                      disabled={planning || !!conflict}
                       checked={checkedGroups.includes(i)}
                       onChange={() => toggleGroup(i)}
                     />
@@ -481,6 +493,18 @@ export function Copilot({
                 )}
                 {ops.map((op, n) => {
                   if (op.type === 'addTrack' || op.type === 'addAsset') return null
+                  if (op.type === 'settings') {
+                    const labels = { magnetic: '主轨磁吸联动', ripple: '波纹删除', snapping: '吸附' }
+                    const updated = (Object.keys(labels) as (keyof typeof labels)[])
+                      .filter((key) => op.settings[key] !== project.settings[key])
+                      .map((key) => (op.settings[key] ? '开启' : '关闭') + labels[key])
+                    return (
+                      <div key={n} className="review-line">
+                        <span className="review-pill">时间线</span>
+                        <span>{updated.join('、') || '沿用当前开关'}</span>
+                      </div>
+                    )
+                  }
                   if (op.type === 'generateSticker')
                     return (
                       <div key={n} className="review-line">
@@ -522,7 +546,7 @@ export function Copilot({
                     </div>
                   )
                 })}
-                {action(i)}
+                {groups.length === 1 && action(i)}
               </div>
             ))}
             {groups.length > 1 && (
@@ -537,7 +561,7 @@ export function Copilot({
                     onClick={() => decideSelected(checkedGroups)}
                   >
                     <Check size={14} />
-                    {confirmed === -2 - checkedGroups.length
+                    {confirming
                       ? `确认应用已选 (${checkedGroups.length}/${groups.length})`
                       : `接受已选 (${checkedGroups.length}/${groups.length})`}
                   </Button>
@@ -545,6 +569,9 @@ export function Copilot({
               )
             )}
           </div>
+        )}
+        {scope === 'editor' && planning && (
+          <Button className="small" onClick={cancelPlanning}>取消提案</Button>
         )}
         {scope === 'editor' && undoRevision === project.revision && (
           <Tool label="撤销本次修改" icon={RotateCcw} onClick={revert}>
@@ -594,6 +621,7 @@ export function Copilot({
         className="chatbox"
         onSubmit={(e) => {
           e.preventDefault()
+          if (reviewing || !text.trim()) return
           ask(text, undefined, scope, workshop)
           edit('')
         }}
@@ -629,6 +657,7 @@ export function Copilot({
             <Tool
               icon={Mic}
               label="按住说话"
+              disabled={reviewing}
               aria-pressed={recording}
               onPointerDown={(e) => {
                 e.currentTarget.setPointerCapture(e.pointerId)
@@ -649,7 +678,7 @@ export function Copilot({
           <Button
             type="submit"
             className="primary small"
-            disabled={!text.trim() || (scope === 'editor' && !!pending)}
+            disabled={!text.trim() || reviewing}
             aria-label="发送"
           >
             <ArrowUp size={16} />
@@ -660,7 +689,7 @@ export function Copilot({
   )
 }
 export function Ghost({ lane, zoom }: { lane: string; zoom: number }) {
-  const pending = useAI((s) => s.pending)
+  const pending = useAI((s) => s.selection)
   if (!pending) return null
   return changes(pending)
     .filter((c) => c.clip.trackId === lane)
@@ -675,7 +704,7 @@ export function Ghost({ lane, zoom }: { lane: string; zoom: number }) {
     ))
 }
 export function GhostLanes({ side, zoom }: { side: 'overlay' | 'audio'; zoom: number }) {
-  const pending = useAI((s) => s.pending)
+  const pending = useAI((s) => s.selection)
   if (!pending) return null
   const added = pending.operations.flatMap((op) =>
     op.type === 'addTrack' && (side === 'audio') === (op.track.kind === 'audio') ? [op.track] : [],
@@ -1199,17 +1228,14 @@ function LocalModels({ config, onChange }: {
   onChange: (change: Partial<AssistantSettings>) => void
 }) {
   const status = useAI((s) => s.status)
-  const [task, setTask] = useState(status?.modelTask)
+  const task = useAI((s) => s.modelTask)
   const devices = status?.devices ?? []
-  useEffect(() => window.lumia.onModelProgress((progress) => setTask(progress ?? undefined)), [])
   async function manage(action: 'prepare-model' | 'verify-model' | 'move-models', name = '') {
-    setTask({ stage: '准备中', progress: 0 })
     try {
       await window.lumia.manageModel(action, name)
     } catch (error) {
       notify(error)
     } finally {
-      setTask(undefined)
       await refresh()
     }
   }
@@ -1249,29 +1275,209 @@ function LocalModels({ config, onChange }: {
           <progress max={1} value={task.progress} />
         </div>
       )}
-      {status.models.map((item) => {
-        const broken = item.integrity === 'corrupt'
-        const partial = !item.ready && !!item.downloaded
-        return (
-          <div key={item.name} className="flex items-center justify-between gap-2">
-            <div className="min-w-0">
-              <div className="truncate" title={item.name}>{modelLabels[item.name] ?? item.name}</div>
-              <p>
-                {broken ? '校验失败' : item.integrity === 'valid' ? '已校验' : item.ready ? '已安装' : partial ? '下载中断' : '按需下载'}
-                {' · '}{partial && formatModelSize(item.downloaded!) + ' / '}{formatModelSize(item.bytes)}
-              </p>
+      <div className="ai-model-list">
+        {status.models.map((item) => {
+          const broken = item.integrity === 'corrupt'
+          const partial = !item.ready && !!item.downloaded
+          return (
+            <div key={item.name} className="flex items-center justify-between gap-2">
+              <div className="min-w-0">
+                <div className="truncate" title={item.name}>{modelLabels[item.name] ?? item.name}</div>
+                <p>
+                  {broken ? '校验失败' : item.integrity === 'valid' ? '已校验' : item.ready ? '已安装' : partial ? '下载中断' : '按需下载'}
+                  {' · '}{partial && formatModelSize(item.downloaded!) + ' / '}{formatModelSize(item.bytes)}
+                </p>
+              </div>
+              <Button
+                className="small"
+                disabled={!!task}
+                onClick={() => void manage(item.ready ? 'verify-model' : 'prepare-model', item.name)}
+              >
+                {item.ready ? '校验' : broken ? '修复' : partial ? '续传' : '下载'}
+              </Button>
             </div>
-            <Button
-              className="small"
-              disabled={!!task}
-              onClick={() => void manage(item.ready ? 'verify-model' : 'prepare-model', item.name)}
-            >
-              {item.ready ? '校验' : broken ? '修复' : partial ? '续传' : '下载'}
-            </Button>
-          </div>
-        )
-      })}
+          )
+        })}
+      </div>
     </>
+  )
+}
+
+declare global {
+  interface Window {
+    lumiaMemory: {
+      inspect(filter?: MemoryFilter, offset?: number): Promise<MemorySnapshot>
+      change(change: MemoryChange): Promise<void>
+      clear(): Promise<void>
+    }
+  }
+}
+
+function LocalMemory() {
+  const projectId = useEditor((s) => s.project?.id)
+  const settings = useAI((s) => s.status?.settings)
+  const key = [projectId, settings?.shareTranscript, settings?.shareSkill, settings?.shareFrames].join(':')
+  return <MemoryList key={key} projectId={projectId} />
+}
+
+function MemoryList({ projectId }: { projectId?: string }) {
+  const [projects, setProjects] = useState<ProjectSummary[]>([])
+  const current: MemoryFilter = projectId ? { scope: 'project', projectId } : { scope: 'creator' }
+  const [filter, setFilter] = useState<MemoryFilter>(current)
+  const [offset, setOffset] = useState(0)
+  const [snapshot, setSnapshot] = useState<MemorySnapshot>()
+  const [busy, setBusy] = useState(false)
+  const [confirmClear, setConfirmClear] = useState(false)
+  const [editing, setEditing] = useState<{ version: string; content: string }>()
+  const [deleting, setDeleting] = useState<string>()
+  const request = useRef(0)
+  useEffect(() => () => { request.current++ }, [])
+
+  function reset() {
+    setConfirmClear(false)
+    setEditing(undefined)
+    setDeleting(undefined)
+  }
+
+  async function refreshMemory(next: MemoryFilter, start = 0, change?: MemoryChange | 'clear') {
+    const id = ++request.current
+    setBusy(true)
+    reset()
+    setSnapshot(undefined)
+    setFilter(next)
+    try {
+      if (change) {
+        if (change === 'clear') await window.lumiaMemory.clear()
+        else await window.lumiaMemory.change(change)
+        if (id !== request.current) return
+        aiSet({ region: undefined, selecting: false })
+      }
+      const result = await window.lumiaMemory.inspect(next, start)
+      if (id !== request.current) return
+      setOffset(start)
+      setSnapshot(result)
+    } catch (error) {
+      if (id === request.current) notify(error)
+    } finally {
+      if (id === request.current) setBusy(false)
+    }
+  }
+
+  const scope = filter.scope === 'project' ? 'project:' + filter.projectId : filter.scope
+  const projectName = (id: string) => projects.find((project) => project.id === id)?.name ?? id
+  const title = filter.scope === 'project' ? projectName(filter.projectId) : filter.scope === 'all' ? '全部工程' : '长期偏好'
+  return (
+    <details
+      className="min-w-0"
+      onToggle={(event) => {
+        if (event.currentTarget.open) {
+          void window.lumia.listProjects().then(setProjects).catch(notify)
+          void refreshMemory(current)
+        } else {
+          request.current++
+          reset()
+          setSnapshot(undefined)
+        }
+      }}
+    >
+      <summary className="cursor-pointer py-1">查看与清除本地 AI 记忆</summary>
+      <p>此处的修改、固定和删除仅在本地生效。外部 Hindsight 服务中的记录需单独管理。</p>
+      <p>模型可按原工程和共享权限召回记忆，固定的记忆优先。三个共享选项全部开启时，长期偏好可跨工程使用。</p>
+      <label>
+        按工程筛选记忆
+        <select disabled={busy} value={scope} onChange={(event) => {
+          const value = event.target.value
+          const next: MemoryFilter = value === 'all' || value === 'creator'
+            ? { scope: value } : { scope: 'project', projectId: value.slice('project:'.length) }
+          void refreshMemory(next)
+        }}>
+          {projectId && <option value={'project:' + projectId}>当前工程 · {projectName(projectId)}</option>}
+          {projects.filter((p) => p.id !== projectId).map((p) =>
+            <option key={p.id} value={'project:' + p.id}>{p.name} · {p.id}</option>,
+          )}
+          <option value="creator">长期偏好</option>
+          <option value="all">全部工程和长期偏好</option>
+        </select>
+      </label>
+      {busy && <p role="status">正在更新记忆…</p>}
+      {snapshot && (
+        <>
+          <p>{title}共 {snapshot.count} 条有效记忆，已隔离 {snapshot.isolated} 个旧版或异常文件。</p>
+          <ul aria-label="本地 AI 记忆" className="max-h-56 overflow-y-auto break-all">
+            {snapshot.entries.map(({ bank, id, version, pinned, updatedAt, content }) => {
+              const target = { filter, bank, id, version }
+              const [, owner, room] = bank.split(':')
+              const feedback = !!owner && !room
+              const label = bank === 'creator' ? '长期偏好' : owner
+                ? projectName(owner) + ' · ' + (feedback ? '剪辑反馈' : room === 'workshop' ? '风格工坊' : '剪辑台')
+                : '风格工坊'
+              return (
+                <li className="py-2" key={version}>
+                  <p>{pinned && '已固定 · '}{label} · {new Date(updatedAt).toLocaleString()}</p>
+                  {editing?.version === version ? (
+                    <>
+                      {feedback && <p>修改后的剪辑反馈仅供本地查看。</p>}
+                      <textarea aria-label="记忆内容" maxLength={2000} value={editing.content}
+                        onChange={(e) => setEditing({ version, content: e.target.value })} />
+                      <div className="flex flex-wrap gap-2">
+                        <Button className="small" onClick={reset}>取消修改</Button>
+                        <Button className="small" disabled={!editing.content.trim() || editing.content.trim() === content}
+                          onClick={() => void refreshMemory(filter, 0, { ...target, action: 'edit', content: editing.content })}>
+                          保存记忆
+                        </Button>
+                      </div>
+                    </>
+                  ) : (
+                    <>
+                      <p className="whitespace-pre-wrap">{content}</p>
+                      <div className="flex flex-wrap gap-2">
+                        {deleting === version ? (
+                          <>
+                            <Button className="small" onClick={reset}>取消删除</Button>
+                            <Button className="small" onClick={() => void refreshMemory(filter,
+                              snapshot.entries.length === 1 ? Math.max(0, offset - 50) : offset,
+                              { ...target, action: 'delete' })}>确认删除这条记忆</Button>
+                          </>
+                        ) : (
+                          <>
+                            <Button className="small" onClick={() => void refreshMemory(filter, 0, { ...target, action: 'pin', pinned: !pinned })}>
+                              {pinned ? '取消固定' : '固定记忆'}
+                            </Button>
+                            <Button className="small" onClick={() => { reset(); setEditing({ version, content }) }}>修改记忆</Button>
+                            <Button className="small" onClick={() => { reset(); setDeleting(version) }}>删除记忆</Button>
+                          </>
+                        )}
+                      </div>
+                    </>
+                  )}
+                </li>
+              )
+            })}
+          </ul>
+          {snapshot.count > 50 && (
+            <div className="flex gap-2">
+              <Button className="small" disabled={!offset} onClick={() => void refreshMemory(filter, offset - 50)}>上一页</Button>
+              <span>{offset + 1}–{offset + snapshot.entries.length} / {snapshot.count}</span>
+              <Button className="small" disabled={offset + 50 >= snapshot.count} onClick={() => void refreshMemory(filter, offset + 50)}>下一页</Button>
+            </div>
+          )}
+        </>
+      )}
+      {confirmClear && <p>将立即删除所有工程的本地记忆、长期偏好和隔离文件。外部服务中的记录需单独清除。</p>}
+      <div className="flex flex-wrap gap-2">
+        {confirmClear ? (
+          <>
+            <Button className="small" onClick={reset}>取消</Button>
+            <Button className="small" onClick={() => void refreshMemory({ scope: 'all' }, 0, 'clear')}>确认清除全部本地记忆</Button>
+          </>
+        ) : (
+          <>
+            <Button className="small" disabled={busy} onClick={() => void refreshMemory(filter)}>刷新记忆</Button>
+            <Button className="small" disabled={busy} onClick={() => { reset(); setConfirmClear(true) }}>清除全部本地记忆</Button>
+          </>
+        )}
+      </div>
+    </details>
   )
 }
 
@@ -1288,6 +1494,7 @@ function Preferences({ initial }: { initial: AssistantSettings }) {
   const [probingImage, setProbingImage] = useState(false)
   const [modelQuery, setModelQuery] = useState('')
   const [aiTab, setAiTab] = useState<'all' | 'chat' | 'image' | 'local'>('all')
+  const settingsPanel = useRef<HTMLDivElement>(null)
   const tabIds = ['all', 'chat', 'image', 'local'] as const
   const tabLabels: Record<(typeof tabIds)[number], string> = {
     all: '全部概览',
@@ -1499,6 +1706,7 @@ function Preferences({ initial }: { initial: AssistantSettings }) {
   const showImage = aiTab === 'all' || aiTab === 'image'
   const showLocal = aiTab === 'all' || aiTab === 'local'
   useEffect(() => {
+    settingsPanel.current?.scrollTo(0, 0)
     if (aiTab === 'local') void refresh(true)
   }, [aiTab])
 
@@ -1537,9 +1745,15 @@ function Preferences({ initial }: { initial: AssistantSettings }) {
           </button>
         ))}
       </div>
-      <div className={'config-list ai-config-grid' + (aiTab === 'all' ? ' two-col' : ' single-col')}>
+      <div
+        ref={settingsPanel}
+        role="tabpanel"
+        aria-label={tabLabels[aiTab]}
+        data-provider={provider}
+        className={'config-list ai-config-grid' + (aiTab === 'all' ? ' two-col' : '')}
+      >
         {showChat && (
-          <div className="ai-config-col" role="tabpanel" aria-label="对话与 Magpie 设置">
+          <section className="ai-config-col ai-chat-settings">
             <h3>对话引擎与网关</h3>
             {provider === 'magpie' && probe?.ok && (
               <p>{probe.speechError ?? (probe.speechModels?.length
@@ -1550,15 +1764,14 @@ function Preferences({ initial }: { initial: AssistantSettings }) {
               <div className="magpie-banner">
                 <div className="grow">
                   <strong>已检测到 Magpie 网关</strong>
+                  <p>{status.magpie.endpoint}</p>
                   <p>
-                    {status.magpie.endpoint} /{' '}
                     {status.magpie.magpieEmpty
-                      ? '已连通但模型目录为空'
-                      : `发现 ${status.magpie.models.length} 个对话模型` +
-                        (status.magpie.imageModels?.length
-                          ? `、${status.magpie.imageModels.length} 个画图模型`
-                          : '') +
-                        '（支持多协议与画图路由）'}
+                      ? '模型目录为空'
+                      : `对话模型 ${status.magpie.models.length} · ` +
+                        (status.magpie.imageError
+                          ? '生图模型检测失败'
+                          : `生图模型 ${status.magpie.imageModels?.length ?? 0}`)}
                   </p>
                 </div>
                 <Button className="primary small" onClick={adoptDetectedMagpie}>
@@ -1621,7 +1834,7 @@ function Preferences({ initial }: { initial: AssistantSettings }) {
                 模型路由 ID
                 <input
                   list="lumia-probe-models"
-                  placeholder="选择下方发现的模型或手动输入完整路由 ID"
+                  placeholder="选择模型或输入路由 ID"
                   value={config.model}
                   onChange={(e) => {
                     const nextModel = e.target.value
@@ -1679,7 +1892,7 @@ function Preferences({ initial }: { initial: AssistantSettings }) {
                     <Search size={13} />
                     <input
                       aria-label="筛选发现的模型"
-                      placeholder="按名称、渠道 (owned_by) 或模型 ID 筛选…"
+                      placeholder="按名称、渠道或模型 ID 筛选"
                       value={modelQuery}
                       onChange={(e) => setModelQuery(e.target.value)}
                     />
@@ -1815,14 +2028,12 @@ function Preferences({ initial }: { initial: AssistantSettings }) {
               </>
           </>
         )}
-          </div>
+          </section>
         )}
 
-        {(showImage || showLocal) && (
-          <div className="ai-config-col" role="tabpanel" aria-label="生图与本地服务设置">
-            {showImage && (
-              <>
-                <h3>生图特效 API（透明背景 PNG / 支持 Magpie 画图模型）</h3>
+        {showImage && (
+          <section className="ai-config-col ai-image-settings">
+            <h3>生图特效 API（透明背景 PNG / 支持 Magpie 画图模型）</h3>
         <label>
           默认绘图接口
           <select
@@ -1847,6 +2058,7 @@ function Preferences({ initial }: { initial: AssistantSettings }) {
         <label>
           生图协议格式
           <select
+            title={imageProtocolLabels[config.imageProtocol ?? 'auto']}
             value={config.imageProtocol ?? 'auto'}
             onChange={(e) => setValue({ imageProtocol: e.target.value as ImageApiProtocol })}
           >
@@ -1860,7 +2072,7 @@ function Preferences({ initial }: { initial: AssistantSettings }) {
         <label>
           自定义生图网关地址（可选，支持本机/局域网 IP/HTTPS）
           <input
-            placeholder="留空使用同一提供商的对话地址或默认地址"
+            placeholder="留空沿用对话地址或默认地址"
             value={config.imageEndpoint ?? ''}
             onChange={(e) => setValue({ imageEndpoint: e.target.value })}
           />
@@ -1870,7 +2082,7 @@ function Preferences({ initial }: { initial: AssistantSettings }) {
             生图模型名
             <input
               list="lumia-image-pref-models"
-              placeholder="选择下方发现的画图模型，或填如 gemini-nano-banana-3 / gpt-image-2"
+              placeholder="选择或输入模型名"
               value={config.imageModel ?? ''}
               onChange={(e) => setValue({ imageModel: e.target.value })}
             />
@@ -1951,12 +2163,12 @@ function Preferences({ initial }: { initial: AssistantSettings }) {
             onChange={(e) => setValue({ imageTransparent: e.target.checked })}
           />
         </label>
-              </>
-            )}
+          </section>
+        )}
 
-            {showLocal && (
-              <>
-                <h3>国内网络与本地模型加速</h3>
+        {showLocal && (
+          <section className="ai-config-col ai-network-settings">
+            <h3>国内网络与本地模型加速</h3>
         <div className="flex items-center gap-2">
           <label className="grow">
             HuggingFace 镜像
@@ -2012,6 +2224,7 @@ function Preferences({ initial }: { initial: AssistantSettings }) {
             onChange={(e) => setValue({ hindsightUrl: e.target.value })}
           />
         </label>
+        <LocalMemory />
         <label>
           本地 MCP 服务
           <input
@@ -2021,11 +2234,12 @@ function Preferences({ initial }: { initial: AssistantSettings }) {
           />
         </label>
         {status?.mcpPort && <p>127.0.0.1:{status.mcpPort} / mcp</p>}
-        <LocalModels config={config} onChange={setValue} />
-
-              </>
-            )}
-          </div>
+          </section>
+        )}
+        {showLocal && (
+          <section className="ai-config-col ai-model-settings">
+            <LocalModels config={config} onChange={setValue} />
+          </section>
         )}
       </div>
       <footer>
@@ -2036,7 +2250,7 @@ function Preferences({ initial }: { initial: AssistantSettings }) {
           className="primary"
           onClick={async () => {
             try {
-              aiSet({ status: await window.lumia.preferences(config) })
+              await savePreferences(config)
               set({ modal: null })
             } catch (error) {
               notify(error)

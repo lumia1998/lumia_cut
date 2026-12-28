@@ -46,6 +46,24 @@ test('negative camera sync and a fixed camera soundtrack survive switching, undo
     await scrub.blur()
     await page.keyboard.press('2')
     await expect(monitors.nth(1)).toHaveJSProperty('muted', false)
+    const failExtraction = await app.evaluateHandle(({ BrowserWindow }) => {
+      const ipc = BrowserWindow.getAllWindows()[0].webContents.ipc
+      let release!: () => void
+      const wait = new Promise<void>((resolve) => { release = resolve })
+      ipc.handleOnce('lumia:studio', async () => {
+        await wait
+        throw Error('模拟原声提取失败')
+      })
+      return release
+    })
+    await button(page, '生成可编辑多机位时间线').click()
+    await expect(page.getByRole('tab', { name: '智能配音' })).toBeDisabled()
+    await expect(button(page, '关闭')).toBeDisabled()
+    await page.keyboard.press('Escape')
+    await failExtraction.evaluate((release) => release())
+    await expect(page.locator('.modal .toast')).toContainText('模拟原声提取失败')
+    await expect(page.locator('.prod-chip')).toContainText('机位 2')
+    await expect(button(page, '关闭')).toBeEnabled()
     await button(page, '生成可编辑多机位时间线').click()
     await expect(page.locator('.clip.audio')).toHaveCount(1)
     await page.keyboard.press('Control+z')
@@ -100,6 +118,26 @@ test('multicam workflow: multi-angle preview, sync offset, master audio, keyboar
     await page.keyboard.press('2')
     await expect(page.locator('.prod-chip')).toHaveCount(1)
     await expect(page.locator('.prod-chip')).toContainText('机位 2')
+
+    const savedOffset = await offsetInput.inputValue()
+    const masterAudio = page.locator('.prod-transport audio')
+    const oldAudio = await masterAudio.evaluateHandle((audio: HTMLAudioElement) => audio)
+    await button(page, '同步播放').click()
+    await expect(masterAudio).toHaveJSProperty('paused', false)
+    await page.getByRole('tab', { name: '模板工程' }).click()
+    await expect(page.locator('.multicam-monitor video, .prod-transport audio')).toHaveCount(0)
+    await expect.poll(() => oldAudio.evaluate((audio) => audio.paused)).toBe(true)
+    await oldAudio.dispose()
+    await page.keyboard.press('1')
+    await page.getByRole('tab', { name: '多机位剪辑' }).click()
+    await expect(button(page, '同步播放')).toBeVisible()
+    await expect(page.locator('.prod-chip')).toHaveCount(1)
+    await expect(page.locator('.prod-chip')).toContainText('机位 2')
+    await expect(offsetInput).toHaveValue(savedOffset)
+    await expect(masterAudio).toHaveJSProperty('paused', true)
+    const position = Number(await scrubber.inputValue()) / SECOND
+    expect(position).toBeGreaterThanOrEqual(2)
+    await expect.poll(() => masterAudio.evaluate((audio: HTMLAudioElement) => audio.currentTime)).toBeCloseTo(position, 2)
 
     // Generate editable multicam timeline scene
     await button(page, '生成可编辑多机位时间线').click()

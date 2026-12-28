@@ -186,6 +186,7 @@ function AssetCard({ asset }: { asset: MediaAsset }) {
 }
 import { TranscriptPanel } from './Assistant'
 import { TtsPanel } from './CreatorTools'
+import { Voiceover } from './Voiceover'
 import { EffectTools } from './Effects'
 import { VideoEffects } from './VisualTools'
 import { FiltersPanel, SubtitleStylesStrip, TransitionsPanel } from './Presets'
@@ -257,6 +258,7 @@ export function Library() {
             <h2>{index === 0 ? '素材库' : pages[index].label}</h2>
           )}
           <div className="grow" />
+          {index === 2 && <Voiceover />}
           {browsing && (
             <>
               <Tool
@@ -276,7 +278,7 @@ export function Library() {
           )}
         </div>
         {index===1&&<TranscriptPanel/>}
-        {index===2&&<><TtsPanel/><SemanticAudio/></>}
+        {index === 2 && <><TtsPanel key={p.id + ':' + p.sceneId} /><SemanticAudio /></>}
         {browsing&&<Button className="secondary mx-3 mb-3" onClick={()=>set({modal:'online'})}>在线素材</Button>}
         {browsing && (
           <div className={'shelf ' + (over ? 'over' : '')}>

@@ -6,6 +6,30 @@ import { SECOND, sourceUrl, type PlaylistEntry } from '@lumia/core-schema'
 import { seconds, type Progress } from './media'
 import lock from '../../../../vendor/yt-dlp.json'
 
+function isYouTube(url: string) {
+  return /(^|\.)(youtube\.com|youtu\.be|youtube-nocookie\.com)$/i.test(new URL(url).hostname)
+}
+
+export function linkFailure(stderr: string) {
+  // An earlier warning may suggest cookies even when the actual failure is unrelated.
+  const lines = stderr.split(/\r?\n/).map((line) => line.trim()).filter(Boolean)
+  const reason = lines.findLast((line) => /^ERROR:/i.test(line)) ?? lines.at(-1) ?? ''
+  if (/confirm.*(?:bot|robot)|captcha|human verification|人机验证/i.test(reason)) return '站点要求人机验证，请在浏览器中查看该视频'
+  if (/no supported javascript runtime|javascript runtime (?:unavailable|not found)|no javascript runtime/i.test(reason))
+    return '缺少可用的 JavaScript 运行环境，请检查应用安装文件'
+  if (/netscape|invalid cookie|cookie.*(?:format|parse)|failed to load cookies/i.test(reason)) return '无法读取 cookies.txt，请检查文件格式'
+  if (/429|too many requests|rate.limit/i.test(reason)) return '站点请求过于频繁，请稍后重试'
+  if (/timed? out|timeout|connection (?:reset|refused|aborted)|unable to connect|name resolution|failed to resolve|network is unreachable/i.test(reason))
+    return '链接访问超时或网络不可达'
+  if (/geo.restricted|not available in (?:your|this)|country|地区限制/i.test(reason)) return '该视频在当前地区不可用'
+  if (/private video|members.only|premium.only|permission|付费|会员专享/i.test(reason)) return '该视频有访问权限限制'
+  if (/403|forbidden/i.test(reason)) return '站点拒绝访问（HTTP 403）'
+  if (/sign in|log[ -]?in required|requires? (?:a )?log[ -]?in|please log[ -]?in|authentication required|需要登录/i.test(reason))
+    return '该链接需要登录（可勾选 cookies.txt）'
+  if (/unavailable|removed|deleted|not available|404/i.test(reason)) return '视频不可用'
+  return '链接提取失败'
+}
+
 export function danmakuHeat(xml: string, duration: number) {
   const bins = new Map<number, number>()
   for (const match of xml.matchAll(/<d\s+p="(\d+(?:\.\d+)?),/g)) {
@@ -59,6 +83,7 @@ export class Links {
     private python: () => string,
     private ffmpeg: string,
     private proxy?: () => string | undefined,
+    private node = 'node',
   ) {}
 
   private async run(
@@ -92,6 +117,7 @@ export class Links {
         runner,
         lock.version,
         '--ignore-config',
+        ...(isYouTube(link) ? ['--js-runtimes', this.node === 'node' ? 'node' : 'node:' + this.node] : []),
         ...(allowPlaylist ? [] : ['--no-playlist']),
         '--no-warnings',
         ...(downloadProgress
@@ -182,12 +208,7 @@ export class Links {
           signal.removeEventListener('abort', stop)
           if (signal.aborted) return rej(Error('已取消'))
           if (code === 0 && !failure) return res(out)
-          const reason = /sign in|login|cookie/i.test(stderr)
-            ? '该链接需要登录（可勾选 cookies.txt）'
-            : /private|unavailable/i.test(stderr)
-              ? '视频不可用'
-              : '链接提取失败'
-          rej(Error((failure || reason) + '，请检查链接或使用本地导入'))
+          rej(Error((failure || linkFailure(stderr)) + '，也可使用本地导入'))
         })
       })
     } finally {
@@ -291,11 +312,10 @@ export class Links {
   async downloadFull(dir: string, url: string, cookie: string | undefined, signal: AbortSignal, report: Progress) {
     // YouTube may advertise an unavailable HLS rendition above working direct streams.
     // Check the selected streams and prefer resumable HTTPS at the same size and fps.
-    const youtube = /(^|\.)(youtube\.com|youtu\.be|youtube-nocookie\.com)$/i.test(new URL(url).hostname)
     const result = await this.run(dir, url, cookie, [
       '--no-simulate', '--quiet', '--continue', '--part', '--abort-on-unavailable-fragments',
       '--match-filter', '!is_live', '--print', 'after_move:RESULT %(.{title,duration})j',
-      ...(youtube ? ['--check-formats', '-S', 'lang,res,fps,hdr:12,proto,vcodec:h264'] : []),
+      ...(isYouTube(url) ? ['--check-formats', '-S', 'lang,res,fps,hdr:12,proto,vcodec:h264'] : []),
       '-f', 'bv[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/bv+ba/b',
       '--merge-output-format', 'mp4', '--remux-video', 'mp4', '-o', 'video.%(ext)s',
     ], signal, false, report)

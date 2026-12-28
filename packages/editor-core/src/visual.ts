@@ -1,6 +1,6 @@
 import {
   SECOND, frame, isGpuTransition, lanes, pose,
-  type EffectClip, type FacePoint, type PictureClip, type Project,
+  type Clip, type ClipTransition, type EffectClip, type FacePoint, type PictureClip, type Project,
   type TimelineOperation, type Track, type VideoEffectType,
 } from '@lumia/core-schema'
 import { insert, replace, type DropSpot } from './index'
@@ -28,6 +28,63 @@ export function needsShader(clip: PictureClip, effects: EffectClip[]) {
   return Boolean(effects.length || clip.portrait || clip.filter || clip.chromaKey?.enabled ||
     (clip.mask && clip.mask.shape !== 'none') || isGpuTransition(clip.transitionIn?.type) ||
     isGpuTransition(clip.transitionOut?.type))
+}
+
+export function transitionPreview(clip: Clip, tick: number): {
+  opacityFactor: number
+  offsetXPercent: number
+  scaleFactor: number
+  wipe?: string
+  flashColor?: string
+  flashOpacity?: number
+} {
+  let opacityFactor = 1
+  let offsetXPercent = 0
+  let scaleFactor = 1
+  let wipe: string | undefined
+  let flashColor: string | undefined
+  let flashOpacity = 0
+  const applyTr = (tr: ClipTransition, progress: number) => {
+    const p = Math.max(0, Math.min(1, progress))
+    switch (tr.type) {
+      case 'crossfade':
+        opacityFactor *= p
+        break
+      case 'fade-black':
+        flashColor = '#000'
+        flashOpacity = Math.max(flashOpacity, 1 - p)
+        break
+      case 'fade-white':
+        flashColor = '#fff'
+        flashOpacity = Math.max(flashOpacity, 1 - p)
+        break
+      case 'slide-left':
+        offsetXPercent += (1 - p) * 100
+        opacityFactor *= p
+        break
+      case 'wipe-left':
+        wipe = 'inset(0 0 0 ' + (1 - p) * 100 + '%)'
+        break
+      case 'wipe-right':
+        wipe = 'inset(0 ' + (1 - p) * 100 + '% 0 0)'
+        break
+      case 'zoom':
+        scaleFactor *= 1 + (1 - p) * 0.35
+        opacityFactor *= p
+        break
+      case 'glitch':
+        opacityFactor *= p
+        offsetXPercent += Math.sin(p * 42) * (1 - p) * 3
+        break
+    }
+  }
+  if ('transitionIn' in clip && clip.transitionIn && tick - clip.start < clip.transitionIn.durationTicks) {
+    applyTr(clip.transitionIn, (tick - clip.start) / Math.min((clip.end - clip.start) * 0.48, clip.transitionIn.durationTicks))
+  }
+  if ('transitionOut' in clip && clip.transitionOut && clip.end - tick < clip.transitionOut.durationTicks) {
+    applyTr(clip.transitionOut, (clip.end - tick) / Math.min((clip.end - clip.start) * 0.48, clip.transitionOut.durationTicks))
+  }
+  return { opacityFactor, offsetXPercent, scaleFactor, flashColor, flashOpacity, wipe }
 }
 
 // Hold the outgoing picture under an adjacent entrance. Audio and timeline edits stay on the cut.

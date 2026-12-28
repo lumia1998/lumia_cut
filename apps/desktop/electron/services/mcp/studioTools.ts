@@ -8,15 +8,16 @@ import {
   snapFrame,
   styleTuning,
   ticks,
-  type MediaAsset,
   type SceneTemplate,
 } from '@lumia/core-schema'
 import {
   assistantPatch,
   decorationMoments,
+  defaultReplacements,
   evaluateStyleFidelity,
   instantiateTemplate,
   multicamScene,
+  parseBatchCopy,
   planDecorations,
   planStyle,
   saveSceneTemplate,
@@ -24,33 +25,6 @@ import {
   type Angle,
 } from '@lumia/editor-core'
 import { defineTool, requireProject, type McpToolDef } from './types'
-
-function fillTemplateReplacements(
-  template: SceneTemplate,
-  assets: MediaAsset[],
-  row = 0,
-  explicit: Record<string, string> = {},
-) {
-  const result: Record<string, string> = { ...explicit }
-  const used = new Set<string>(Object.values(result))
-  for (const slot of template.sources) {
-    if (result[slot.id]) continue
-    const same = assets.find((a) => a.kind === slot.kind && (slot.hash ? a.hash === slot.hash : a.id === slot.id))
-    if (same) {
-      result[slot.id] = same.id
-      used.add(same.id)
-    }
-  }
-  for (const slot of template.sources) {
-    if (result[slot.id]) continue
-    const candidates = assets.filter((a) => a.kind === slot.kind)
-    if (!candidates.length) continue
-    const base = candidates.find((a) => !used.has(a.id)) ?? candidates[0]
-    used.add(base.id)
-    result[slot.id] = candidates[(candidates.indexOf(base) + row) % candidates.length].id
-  }
-  return result
-}
 
 export const studioTools: McpToolDef[] = [
   defineTool({
@@ -77,7 +51,7 @@ export const studioTools: McpToolDef[] = [
   }),
   defineTool({
     name: 'evaluate_style_fidelity',
-    description: '量化评估当前时间线（含暂存提案）与风格技能的还原度（0-100 分、五维指标与具体差距诊断）',
+    description: '评估时间线与暂存修改的风格还原度。overallScore 为 0–100 分，无有效评分维度时为 null。音效只统计已落轨且可识别的音效片段',
     scopes: ['editor'],
     readOnly: true,
     privacy: 'skill',
@@ -170,15 +144,16 @@ export const studioTools: McpToolDef[] = [
       if (!ctx.runtime.loadTemplates) return []
       return (async () => {
         const items = await ctx.runtime.loadTemplates!()
+        const shareText = ctx.runtime.privacy?.()?.shareTranscript === true
         return items.map((item) => ({
           id: item.id,
-          name: item.template.scene.name,
+          ...(shareText ? { name: item.template.scene.name } : {}),
           savedAt: item.savedAt,
           durationTicks: duration(item.template.scene.tracks),
-          sources: item.template.sources,
+          sources: shareText ? item.template.sources : item.template.sources.map(({ id, kind }) => ({ id, kind })),
           textSlots: allClips(item.template.scene.tracks)
             .filter((c) => c.kind === 'text')
-            .map((c) => ({ id: c.id, text: c.text })),
+            .map((c) => shareText ? { id: c.id, text: c.text } : { id: c.id }),
         }))
       })()
     },
@@ -198,16 +173,17 @@ export const studioTools: McpToolDef[] = [
       const p = requireProject(ctx)
       if (!ctx.runtime.loadTemplates) throw Error('模板库不可用')
       return (async () => {
-        const items = await ctx.runtime.loadTemplates!()
+        const items = await ctx.runtime.loadTemplates!({ templateId: args.templateId, projectId: p.id })
         const found = items.find((item) => item.id === args.templateId)
         if (!found) throw Error('未找到指定模板')
-        const replacements = fillTemplateReplacements(found.template, p.assets, 0, args.replacements)
+        const replacements = defaultReplacements(found.template, p.assets, 0, args.replacements)
         const built = instantiateTemplate(
           p,
           found.template,
           replacements,
           args.texts ?? {},
           args.sceneName ?? found.template.scene.name + ' · 实例',
+          ctx.runtime.privacy?.()?.shareTranscript === true,
         )
         return { ...assistantPatch(p, '套用模板生成场景 ' + built.name, [{ type: 'addScene', scene: built }]), atomic: true }
       })()
@@ -215,12 +191,12 @@ export const studioTools: McpToolDef[] = [
   }),
   defineTool({
     name: 'propose_batch_scenes',
-    description: '按文案列表（基于当前场景或指定模板）批量生成多个独立可编辑成片场景，自动轮换同类型素材',
+    description: '基于当前场景或模板轮换同类素材。copies 每项生成独立场景，用 Tab 分列按文字变量顺序填充，省略的列保留原文。没有文字变量时文案用于场景命名',
     scopes: ['editor'],
     requiresProject: true,
     schema: z.strictObject({
       templateId: id.optional(),
-      copies: z.array(z.string().trim().min(1).max(500)).min(1).max(20),
+      copies: z.array(z.string().max(10000).refine((line) => !!line.trim(), '请填写文案')).min(1).max(20),
       namePrefix: z.string().trim().min(1).max(80).default('成片'),
     }),
     handler(args, ctx) {
@@ -229,17 +205,21 @@ export const studioTools: McpToolDef[] = [
         let tpl: SceneTemplate
         if (args.templateId) {
           if (!ctx.runtime.loadTemplates) throw Error('模板库不可用')
-          const found = (await ctx.runtime.loadTemplates()).find((item) => item.id === args.templateId)
+          const items = await ctx.runtime.loadTemplates({ templateId: args.templateId, projectId: p.id })
+          const found = items.find((item) => item.id === args.templateId)
           if (!found) throw Error('未找到指定模板')
           tpl = found.template
         } else {
           tpl = saveSceneTemplate(p, p.sceneName)
         }
-        const textIds = allClips(tpl.scene.tracks).filter((c) => c.kind === 'text').map((c) => c.id)
+        const slots = allClips(tpl.scene.tracks).filter((c) => c.kind === 'text')
         const ops = args.copies.map((copy, row) => {
-          const replacements = fillTemplateReplacements(tpl, p.assets, row)
-          const texts = textIds.length ? { [textIds[0]]: copy } : {}
-          const built = instantiateTemplate(p, tpl, replacements, texts, `${args.namePrefix} ${row + 1} · ${copy.slice(0, 24)}`)
+          const replacements = defaultReplacements(tpl, p.assets, row)
+          const { title, texts } = parseBatchCopy(slots, copy)
+          const built = instantiateTemplate(
+            p, tpl, replacements, texts, `${args.namePrefix} ${row + 1} · ${title}`,
+            ctx.runtime.privacy?.()?.shareTranscript === true,
+          )
           return { type: 'addScene' as const, scene: built }
         })
         return { ...assistantPatch(p, `批量生成 ${ops.length} 个独立场景`, ops), atomic: true }

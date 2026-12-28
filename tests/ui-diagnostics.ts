@@ -154,7 +154,7 @@ export async function auditPageLayout(
 
     // 3. Top-layer menus and dialogs must fit even near the window edges.
     const modal = document.querySelector('.modal')
-    const menu = document.querySelector('.context-menu:popover-open')
+    const menu = document.querySelector('.context-menu:popover-open, .project-tools:popover-open')
     for (const surface of [modal, menu]) {
       if (!surface || !isVisible(surface)) continue
       const mr = surface.getBoundingClientRect()
@@ -172,8 +172,10 @@ export async function auditPageLayout(
       '.topbar',
       '.topbar-left',
       '.topbar-right',
+      '.compact-panels',
       '.workspace',
       '.timeline-tools',
+      '.timeline-zoom-controls',
       '.panel-title',
       '.transport',
       '.asset-actions',
@@ -229,6 +231,19 @@ export async function auditPageLayout(
       }
     }
 
+    for (const badges of document.querySelectorAll<HTMLElement>('.clip-badges')) {
+      const name = badges.parentElement?.querySelector<HTMLElement>('.clip-name')
+      if (!name || !isVisible(badges) || !isVisible(name)) continue
+      if (name.getBoundingClientRect().bottom > badges.getBoundingClientRect().top + tolerance) {
+        violations.push({
+          rule: 'sibling-overlap',
+          message: '时间线片段名称与状态标签重叠',
+          rect: describe(name),
+          other: describe(badges),
+        })
+      }
+    }
+
     // 5. Text clipping check on visible non-ellipsis buttons
     for (const btn of document.querySelectorAll<HTMLElement>('button.button, button.ai-tab, button.asset-delete')) {
       if (!isVisible(btn)) continue
@@ -247,7 +262,7 @@ export async function auditPageLayout(
 
     // 6. CSS hit area and actual pointer target inside the active surface.
     if (checkHitTargets !== false) {
-      const targetContainers = '.topbar .button, .timeline-tools .button, .panel-title .button, .lane-name .button, .transport .button, .asset-delete, .prod-body .button'
+      const targetContainers = '.topbar .button, .timeline-tools .button, .panel-title .button, .lane-name .button, .transport .button, .asset-delete, .dropzone .button, .prod-body .button'
       for (const el of document.querySelectorAll<HTMLElement>(targetContainers)) {
         if (!isVisible(el)) continue
         const r = el.getBoundingClientRect()
@@ -265,7 +280,16 @@ export async function auditPageLayout(
         controls.push(describe(el))
         if (el.matches(':disabled, [aria-disabled="true"]') || el.closest('[inert], .toast')) continue
         const r = el.getBoundingClientRect()
-        const x = r.left + r.width / 2
+        let x = r.left + r.width / 2
+        // Probe the visible portion of long clips, excluding the sticky lane name and scrollbar.
+        if (el.matches('.clip')) {
+          const scroll = el.closest('.track-scroll')!
+          const gutter = el.closest('.lane')!.querySelector('.lane-name')!
+          const left = Math.max(r.left, gutter.getBoundingClientRect().right)
+          const right = Math.min(r.right, scroll.getBoundingClientRect().left + scroll.clientWidth)
+          if (right <= left) continue
+          x = (left + right) / 2
+        }
         const y = r.top + r.height / 2
         if (outsideScrollArea(el, x, y)) continue
         const hit = document.elementsFromPoint(x, y).find((item) => !item.closest('.toast, [role="tooltip"]'))

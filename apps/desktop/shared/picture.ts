@@ -2,13 +2,18 @@ import {
   SECOND, gpuTransitions, videoEffectType, type Clip, type CubeLut, type EffectClip, type PictureClip,
 } from '@lumia/core-schema'
 import { cropWindow, effectSeconds, effectStrength, faceAt, resolveMaskAt, sourceTick } from '@lumia/editor-core'
-import { fragmentShader, vertexShader } from './shader'
+import { fragmentShader, maxMaskLayers, maxPenPoints, vertexShader } from './shader'
 
 type VisualClip = Exclude<Clip, { kind: 'audio' | 'effect' }>
 export interface PicturePlan<T extends VisualClip = PictureClip> {
   clip: T
   effects: EffectClip[]
   lut?: CubeLut
+  compositeBackground?: string
+}
+
+function rgbComponents(hex: string) {
+  return [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16) / 255)
 }
 
 function programFor(gl: WebGL2RenderingContext) {
@@ -32,12 +37,28 @@ const channels = ['master', 'red', 'green', 'blue'] as const
 const colors = ['all', 'red', 'yellow', 'green', 'cyan', 'blue', 'magenta']
 const masks = ['none', 'circle', 'rounded', 'diamond', 'linear', 'mirror', 'pen', 'rect']
 const combines = ['add', 'subtract', 'intersect']
+const defaultPoly: [number, number][] = [[.25, .25], [.75, .25], [.75, .75], [.25, .75]]
 
 export function pictureRenderer(canvas: HTMLCanvasElement) {
   const context = canvas.getContext('webgl2', { alpha: true, premultipliedAlpha: false, antialias: false, preserveDrawingBuffer: true })
   if (!context) throw Error('WebGL 2 初始化失败，请检查图形驱动')
   const gl = context
   const program = programFor(gl)
+  const maskInfo = new Int32Array(maxMaskLayers * 3)
+  const maskBoxes = new Float32Array(maxMaskLayers * 4)
+  const maskEdges = new Float32Array(maxMaskLayers * 3)
+  // Each std140 vec4 holds both endpoints of one edge. All five paths fit
+  // in a 5 KiB uniform block without consuming the fragment uniform array budget.
+  const penSegments = new Float32Array(maxMaskLayers * maxPenPoints * 4)
+  const penBuffer = gl.createBuffer()
+  if (!penBuffer) {
+    gl.deleteProgram(program)
+    throw Error('无法创建钢笔蒙版缓冲区')
+  }
+  gl.bindBuffer(gl.UNIFORM_BUFFER, penBuffer)
+  gl.bufferData(gl.UNIFORM_BUFFER, penSegments.byteLength, gl.DYNAMIC_DRAW)
+  gl.uniformBlockBinding(program, gl.getUniformBlockIndex(program, 'PenPaths'), 0)
+  gl.bindBufferBase(gl.UNIFORM_BUFFER, 0, penBuffer)
   const locations = new Map<string, WebGLUniformLocation | null>()
   const loc = (name: string) => {
     if (!locations.has(name)) locations.set(name, gl.getUniformLocation(program, name))
@@ -65,7 +86,32 @@ export function pictureRenderer(canvas: HTMLCanvasElement) {
   let lastWidth = 0
   let lastHeight = 0
 
-  function configure({ clip, lut }: PicturePlan<VisualClip>, tick: number) {
+  function writePenPath(layer: number, points: [number, number][]) {
+    if (points.length > maxPenPoints) throw Error('钢笔蒙版顶点数量超出范围')
+    let previous = points[points.length - 1]
+    let [minX, minY] = previous
+    let [maxX, maxY] = previous
+    let offset = layer * maxPenPoints * 4
+    for (const point of points) {
+      penSegments[offset++] = previous[0]
+      penSegments[offset++] = previous[1]
+      penSegments[offset++] = point[0]
+      penSegments[offset++] = point[1]
+      minX = Math.min(minX, point[0])
+      minY = Math.min(minY, point[1])
+      maxX = Math.max(maxX, point[0])
+      maxY = Math.max(maxY, point[1])
+      previous = point
+    }
+    // Pen feathering extends inward only, so pixels outside can skip the edge loop.
+    maskBoxes.set([minX, minY, maxX, maxY], layer * 4)
+    return offset
+  }
+
+  function configure({ clip, lut, compositeBackground }: PicturePlan<VisualClip>, tick: number) {
+    if (compositeBackground) {
+      gl.uniform4fv(loc('compositeBackground'), [...rgbComponents(compositeBackground), 1])
+    } else gl.uniform4f(loc('compositeBackground'), 0, 0, 0, 0)
     const color = clip.filter
     gl.uniform4f(loc('balance'), color?.brightness ?? 0, color?.contrast ?? 1, color?.saturation ?? 1, color?.temperature ?? 0)
     gl.uniform4f(loc('tone'), color?.highlights ?? 0, color?.shadows ?? 0, color?.tint ?? 0, color?.fade ?? 0)
@@ -86,10 +132,9 @@ export function pictureRenderer(canvas: HTMLCanvasElement) {
       gl.activeTexture(gl.TEXTURE0)
     }
     const picture = clip.kind === 'image' || clip.kind === 'video'
-    const localGrade = !!(clip.localGrade && color)
+    const localGrade = !!(clip.localGrade && clip.mask && clip.mask.shape !== 'none')
     const mask = picture || localGrade ? resolveMaskAt(clip.mask, tick - clip.start) : undefined
     gl.uniform1i(loc('localGrade'), localGrade ? 1 : 0)
-    gl.uniform1i(loc('maskType'), mask ? masks.indexOf(mask.shape) : 0)
     if (mask) {
       // The shader runs on the full source before crop and flip. Mask positions
       // are expressed relative to the visible rectangle after both operations.
@@ -98,47 +143,26 @@ export function pictureRenderer(canvas: HTMLCanvasElement) {
         (clip.flipH ? -1 : 1) / region.width, (clip.flipV ? -1 : 1) / region.height,
         ((clip.flipH ? 1 : 0) - region.left) / region.width,
         ((clip.flipV ? 1 : 0) - region.top) / region.height)
-      gl.uniform4f(loc('maskBox'), mask.centerX ?? .5, mask.centerY ?? .5, mask.radius, mask.aspect ?? 1)
-      gl.uniform3f(loc('maskEdge'), (mask.angle ?? 0) * Math.PI / 180, mask.feather, mask.invert ? 1 : 0)
-      const defaultPoly: [number, number][] = [[.25, .25], [.75, .25], [.75, .75], [.25, .75]]
-      const polyBuf: number[] = []
-      const pushPoly = (pts?: [number, number][]) => {
-        const list = pts && pts.length >= 3 ? pts : defaultPoly
-        const start = polyBuf.length / 2
-        const maxTake = Math.min(list.length, Math.max(0, 128 - start))
-        for (let i = 0; i < maxTake; i++) polyBuf.push(list[i][0], list[i][1])
-        return { start, count: maxTake }
-      }
-      const basePoly = mask.shape === 'pen' ? pushPoly(mask.points) : { start: 0, count: 0 }
-      gl.uniform1i(loc('vertices'), basePoly.count)
-      const layers = (mask.layers ?? []).filter((l) => l.shape !== 'none').slice(0, 4)
-      gl.uniform1i(loc('maskLayerCount'), layers.length)
-      const layerTypes = [0, 0, 0, 0]
-      const layerCombines = [0, 0, 0, 0]
-      const layerBoxes: number[] = []
-      const layerEdges: number[] = []
-      const layerPolys: number[] = []
-      for (let i = 0; i < 4; i++) {
-        const layer = layers[i]
-        if (!layer) {
-          layerBoxes.push(.5, .5, .85, 1)
-          layerEdges.push(0, .05, 0)
-          layerPolys.push(0, 0)
-          continue
+      const layers = [{ ...mask, combine: 'add' }, ...(mask.layers ?? [])]
+      if (layers.length > maxMaskLayers) throw Error('蒙版图层数量超出范围')
+      let usedFloats = 0
+      for (const [i, layer] of layers.entries()) {
+        let count = 0
+        if (layer.shape === 'pen') {
+          const points = layer.points && layer.points.length >= 3 ? layer.points : defaultPoly
+          usedFloats = writePenPath(i, points)
+          count = points.length
+        } else {
+          maskBoxes.set([layer.centerX ?? .5, layer.centerY ?? .5, layer.radius, layer.aspect ?? 1], i * 4)
         }
-        layerTypes[i] = Math.max(0, masks.indexOf(layer.shape))
-        layerCombines[i] = Math.max(0, combines.indexOf(layer.combine))
-        layerBoxes.push(layer.centerX ?? .5, layer.centerY ?? .5, layer.radius, layer.aspect ?? 1)
-        layerEdges.push((layer.angle ?? 0) * Math.PI / 180, layer.feather, layer.invert ? 1 : 0)
-        const lp = layer.shape === 'pen' ? pushPoly(layer.points) : { start: 0, count: 0 }
-        layerPolys.push(lp.start, lp.count)
+        maskInfo.set([masks.indexOf(layer.shape), combines.indexOf(layer.combine), count], i * 3)
+        maskEdges.set([(layer.angle ?? 0) * Math.PI / 180, layer.feather, layer.invert ? 1 : 0], i * 3)
       }
-      gl.uniform1iv(loc('maskLayerType[0]'), layerTypes)
-      gl.uniform1iv(loc('maskLayerCombine[0]'), layerCombines)
-      gl.uniform4fv(loc('maskLayerBox[0]'), layerBoxes)
-      gl.uniform3fv(loc('maskLayerEdge[0]'), layerEdges)
-      gl.uniform2iv(loc('maskLayerPoly[0]'), layerPolys)
-      if (polyBuf.length) gl.uniform2fv(loc('polygon[0]'), polyBuf)
+      if (usedFloats) gl.bufferSubData(gl.UNIFORM_BUFFER, 0, penSegments, 0, usedFloats)
+      gl.uniform1i(loc('maskLayerCount'), layers.length)
+      gl.uniform3iv(loc('maskInfo[0]'), maskInfo)
+      gl.uniform4fv(loc('maskBox[0]'), maskBoxes)
+      gl.uniform3fv(loc('maskEdge[0]'), maskEdges)
     } else {
       gl.uniform1i(loc('maskLayerCount'), 0)
     }
@@ -150,8 +174,7 @@ export function pictureRenderer(canvas: HTMLCanvasElement) {
     } else gl.uniform4f(loc('face'), 0, 0, 0, 0)
     const key = clip.chromaKey
     if (key?.enabled) {
-      const rgb = [1,3,5].map((i) => parseInt(key.color.slice(i, i+2), 16)/255)
-      gl.uniform3fv(loc('keyColor'), rgb)
+      gl.uniform3fv(loc('keyColor'), rgbComponents(key.color))
       gl.uniform2f(loc('keyRange'), key.similarity * Math.sqrt(3), key.blend * Math.sqrt(3))
     } else gl.uniform2f(loc('keyRange'), 0, 0)
     return !!mask && !localGrade
@@ -217,6 +240,7 @@ export function pictureRenderer(canvas: HTMLCanvasElement) {
     isLost: () => gl.isContextLost(),
     releaseContext,
     dispose(discardCanvas = false) {
+      gl.deleteBuffer(penBuffer)
       for (const tex of [...textures, cube]) gl.deleteTexture(tex)
       gl.deleteFramebuffer(frame)
       gl.deleteProgram(program)

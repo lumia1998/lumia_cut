@@ -2,7 +2,6 @@ import { z } from 'zod'
 import {
   allClips,
   duration,
-  frame,
   hexColor,
   id,
   lanes,
@@ -12,20 +11,22 @@ import {
   SECOND,
   snapFrame,
   ticks,
+  trackKind,
+  type TimelineOperation as Op,
 } from '@lumia/core-schema'
 import {
-  apply,
   assistantPatch,
   autoSelectBestTakes,
   clipsBoundsAt,
   cut,
+  drag,
   dropClip,
   generateCutdownVersions,
   insert,
   magneticRemove,
   makeTrack,
-  patch,
   proposeInsertBroll,
+  replace,
   rollEdit,
   setClipSpeed,
   setClipUnlinked,
@@ -45,30 +46,42 @@ export const timelineTools: McpToolDef[] = [
     schema: z.strictObject({}),
     handler(_args, ctx) {
       const p = requireProject(ctx)
+      const includeText = ctx.runtime.privacy?.()?.shareTranscript === true
       return {
-        name: p.name,
+        ...(includeText ? { name: p.name } : {}),
         revision: p.revision,
         canvas: p.canvas,
         fps: p.fps,
         settings: p.settings,
         duration: duration(p.tracks),
         tracks: lanes(p.tracks).map((t) => ({ id: t.id, kind: t.kind, locked: t.locked, hidden: t.hidden, muted: t.muted, count: t.clips.length })),
-        assets: p.assets.map(({ id, kind, name, durationTicks, width, height }) => ({ id, kind, name, durationTicks, width, height })),
-        clips: allClips(p.tracks),
+        assets: p.assets.map(({ id, kind, name, durationTicks, width, height }) => ({
+          id, kind, durationTicks, width, height, ...(includeText ? { name } : {}),
+        })),
+        clips: allClips(p.tracks).map((clip) => {
+          if (!includeText && clip.kind === 'text') {
+            const { id, kind, trackId, start, end, in: sourceIn, out, transform } = clip
+            return { id, kind, trackId, start, end, in: sourceIn, out, transform }
+          }
+          if (!('filter' in clip) || !clip.filter) return clip
+          const filter = { ...clip.filter }
+          delete filter.lutPath
+          if (!includeText) delete filter.lutName
+          return { ...clip, filter }
+        }),
       }
     },
   }),
   defineTool({
     name: 'get_clips_bounds',
-    description: '计算指定时间刻度 at 处所有可见图层的精确归一化/像素包围框、越界状态和前景重叠关系（用于核验排版不遮挡）',
+    description: '计算时间刻度 at 处可见图层的归一化及像素包围框、越界和重叠关系。文字尺寸为估算值，精细排版可配合 preview_frame 核对',
     scopes: ['editor'],
     readOnly: true,
     requiresProject: true,
     schema: z.strictObject({ at: ticks }),
     handler(args, ctx) {
       const p = requireProject(ctx)
-      const prefs = ctx.runtime.privacy?.()
-      return clipsBoundsAt(p, args.at, { includeText: prefs ? prefs.shareTranscript : true })
+      return clipsBoundsAt(p, args.at, { includeText: ctx.runtime.privacy?.()?.shareTranscript === true })
     },
   }),
   defineTool({
@@ -89,7 +102,14 @@ export const timelineTools: McpToolDef[] = [
         throw Error('已在 AI 隐私设置中关闭画面共享，请先开启「允许发送圈选画面和风格分析关键帧」')
       }
       if (!ctx.runtime.captureFrame) throw Error('当前环境不支持合成预览帧截取')
-      return ctx.runtime.captureFrame(args.at, p, args.maxWidth)
+      if (prefs?.shareTranscript) return ctx.runtime.captureFrame(args.at, p, args.maxWidth)
+      // Hide editable text before rendering. The working project can be shared
+      // with an in-progress proposal and must keep its original text layers.
+      const preview = structuredClone(p)
+      for (const track of lanes(preview.tracks)) {
+        track.clips = track.clips.filter((clip) => clip.kind !== 'text')
+      }
+      return ctx.runtime.captureFrame(args.at, preview, args.maxWidth)
     },
   }),
   defineTool({
@@ -113,7 +133,8 @@ export const timelineTools: McpToolDef[] = [
     requiresProject: true,
     schema: z.strictObject({}),
     handler(_args, ctx) {
-      return ctx.runtime.selection
+      const { selected, tick } = ctx.runtime.selection
+      return { selected: [...selected], tick }
     },
   }),
   defineTool({
@@ -155,7 +176,7 @@ export const timelineTools: McpToolDef[] = [
   }),
   defineTool({
     name: 'propose_move',
-    description: '移动一个或多个时间线片段到新的起点 start、按 deltaTicks 偏移，或移动到指定轨道/新建轨道',
+    description: '按 start 或 deltaTicks 移动片段，关联片段和开启磁吸的主轨附属片段同步移动。trackId 仅用于所选片段，newTrack 为所选片段的每个来源轨道各建一轨',
     scopes: ['editor'],
     requiresProject: true,
     schema: z.strictObject({
@@ -171,22 +192,36 @@ export const timelineTools: McpToolDef[] = [
       const p = requireProject(ctx)
       const clips = allClips(p.tracks)
       const targets = clips.filter((c) => args.clipIds.includes(c.id))
-      if (!targets.length) throw Error('未找到需要移动的片段')
-      const lockedIds = new Set(lanes(p.tracks).filter((l) => l.locked).map((l) => l.id))
-      if (targets.some((c) => lockedIds.has(c.trackId))) throw Error('所选片段所在轨道已锁定')
-      const step = frame(p.fps)
+      if (targets.length !== new Set(args.clipIds).size) throw Error('未找到需要移动的片段')
+      const tracks = new Map(lanes(p.tracks).map((lane) => [lane.id, lane]))
+      if (targets.some((c) => tracks.get(c.trackId)?.locked)) throw Error('所选片段所在轨道已锁定')
+      if (args.trackId) {
+        if (args.newTrack) throw Error('请在现有轨道和新建轨道中选择一个目标')
+        const target = tracks.get(args.trackId)
+        if (!target) throw Error('未找到目标轨道')
+        if (target.locked) throw Error('目标轨道已锁定')
+        if (targets.some((c) => trackKind(c.kind) !== target.kind)) throw Error('片段与目标轨道类型不匹配')
+      }
       const minStart = Math.min(...targets.map((c) => c.start))
       const rawDelta = args.start !== undefined ? snapFrame(args.start, p.fps) - minStart : (args.deltaTicks ?? 0)
-      const delta = Math.max(-minStart, Math.round(rawDelta / step) * step)
-      const ordered = [...targets].sort((a, b) => (delta > 0 ? b.start - a.start : a.start - b.start))
-      const ops: ReturnType<typeof dropClip> = []
-      let working = p
-      for (const clip of ordered) {
-        const moved = { ...clip, start: clip.start + delta, end: clip.end + delta }
-        const spot = args.newTrack ? { boundary: 0 } : { trackId: args.trackId ?? clip.trackId }
-        const stepOps = dropClip(working, moved, spot)
-        ops.push(...stepOps)
-        working = apply(working, patch(working, '移动片段', stepOps))
+      const moved = drag(p, args.clipIds, targets[0], 'move', rawDelta, 0, 0, undefined, undefined, true)
+      if (moved.length === 1 && !args.trackId && !args.newTrack) {
+        const ops = dropClip(p, moved[0], { trackId: moved[0].trackId })
+        return { ...assistantPatch(p, '移动片段', ops), atomic: true }
+      }
+      // Validate the final arrangement once. An intermediate move can temporarily
+      // overlap the next selected clip or remove its destination track.
+      const ops: Op[] = []
+      const newTracks = new Map<string, string>()
+      for (const clip of moved) {
+        const selected = args.clipIds.includes(clip.id)
+        if (selected && args.newTrack && !newTracks.has(clip.trackId)) {
+          const track = makeTrack(clip.kind)
+          newTracks.set(clip.trackId, track.id)
+          ops.push({ type: 'addTrack', track })
+        }
+        const destination = selected ? args.trackId ?? newTracks.get(clip.trackId) : undefined
+        ops.push(replace({ ...clip, trackId: destination ?? clip.trackId }))
       }
       return { ...assistantPatch(p, '移动片段', ops), atomic: true }
     },

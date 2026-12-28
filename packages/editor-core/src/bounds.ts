@@ -5,8 +5,8 @@ import {
   type Project,
   type TextClip,
 } from '@lumia/core-schema'
-import { pictureLayout, transformAt } from './motion'
-import { activeLayers, visualLayers } from './visual'
+import { pictureLayout, scaleAxes, transformAt } from './motion'
+import { activeLayers, transitionPreview, visualLayers } from './visual'
 
 export interface ClipBoundsEntry {
   clipId: string
@@ -78,17 +78,19 @@ function estimateTextDimensions(clip: TextClip, canvas: CanvasSize) {
   return { width, height }
 }
 
-function unscaledLayerDimensions(clip: Exclude<Clip, { kind: 'audio' | 'effect' }>, project: Project) {
+type VisualClip = Exclude<Clip, { kind: 'audio' | 'effect' }>
+
+function unscaledLayerDimensions(clip: VisualClip, project: Project) {
   const canvas = project.canvas
   const k = Math.min(canvas.width, canvas.height) / 1080
   if (clip.kind === 'video' || clip.kind === 'image') {
     const asset = project.assets.find((a) => a.id === clip.assetId)
-    const source = { width: asset?.width ?? canvas.width, height: asset?.height ?? canvas.height }
-    return pictureLayout(source, canvas, clip.crop)
+    if (!asset?.width || !asset.height) return canvas
+    return pictureLayout({ width: asset.width, height: asset.height }, canvas, clip.crop)
   }
   if (clip.kind === 'shape') {
     if (clip.adjustment) return { width: canvas.width, height: canvas.height }
-    if (clip.presenter) return { width: 520 * k, height: 560 * k }
+    if (clip.presenter) return { width: 520 * k, height: 640 * k }
     return clip.shape === 'rectangle'
       ? { width: 600 * k, height: 340 * k }
       : { width: 500 * k, height: 500 * k }
@@ -113,14 +115,18 @@ export function clipsBoundsAt(
       if (clip.kind === 'shape' && clip.adjustment) continue
       const t = transformAt(clip, at)
       const base = unscaledLayerDimensions(clip, project)
-      const wPx = base.width * t.scale
-      const hPx = base.height * t.scale
+      const transition = transitionPreview(clip, at)
+      const scale = t.scale * transition.scaleFactor
+      const axes = scaleAxes(clip, scale)
+      const wPx = base.width * axes.x
+      const hPx = base.height * axes.y
       const rad = (t.rotation * Math.PI) / 180
       const cos = Math.abs(Math.cos(rad))
       const sin = Math.abs(Math.sin(rad))
       const aabbW = wPx * cos + hPx * sin
       const aabbH = wPx * sin + hPx * cos
-      const cxPx = canvas.width * (0.5 + t.x)
+      const centerX = 0.5 + t.x + transition.offsetXPercent / 100
+      const cxPx = canvas.width * centerX
       const cyPx = canvas.height * (0.5 + t.y)
       const leftPx = cxPx - aabbW / 2
       const rightPx = cxPx + aabbW / 2
@@ -137,7 +143,7 @@ export function clipsBoundsAt(
         zIndex: zIndex++,
         start: clip.start,
         end: clip.end,
-        center: { x: round4(0.5 + t.x), y: round4(0.5 + t.y) },
+        center: { x: round4(centerX), y: round4(0.5 + t.y) },
         size: { width: round4(wPx / canvas.width), height: round4(hPx / canvas.height) },
         box: { left: round4(left), top: round4(top), right: round4(right), bottom: round4(bottom) },
         pixels: {
@@ -149,8 +155,8 @@ export function clipsBoundsAt(
           height: Math.round(aabbH),
         },
         rotation: t.rotation,
-        scale: round4(t.scale),
-        opacity: round4(t.opacity),
+        scale: round4(scale),
+        opacity: round4(t.opacity * transition.opacityFactor),
         outOfCanvas: left < -0.001 || top < -0.001 || right > 1.001 || bottom > 1.001,
         ...(clip.kind === 'text' && includeText ? { text: clip.text.slice(0, 120) } : {}),
       })

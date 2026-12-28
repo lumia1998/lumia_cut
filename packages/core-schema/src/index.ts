@@ -10,6 +10,8 @@ export * from './studio'
 export * from './recipe'
 import { portrait, videoEffect, type FacePoint, type CubeLut, type StickerHint } from './visual'
 export * from './visual'
+import { validTextRanges } from './textRanges'
+export * from './textRanges'
 
 export const id = z.string().regex(/^[a-zA-Z0-9_-]{1,80}$/)
 const title = z.string().trim().min(1).max(260)
@@ -291,13 +293,22 @@ export const pose = transform.omit({ volume: true })
 export const poseChannel = pose.keyof()
 export type PoseChannel = z.infer<typeof poseChannel>
 const unit = z.number().min(0).max(1)
+const keyframeCurve = z.strictObject({
+  easing,
+  handles: z.tuple([unit, unit]).optional(),
+})
 export const keyframe = z.strictObject({
   at: ticks,
   pose,
-  easing,
-  handles: z.tuple([unit, unit]).optional(),
+  ...keyframeCurve.shape,
   channels: z.array(poseChannel).min(1).max(5).optional(),
-})
+  // Legacy and grouped points use the shared curve. Each override is a complete curve.
+  channelCurves: z.partialRecord(poseChannel, keyframeCurve).optional(),
+}).refine(
+  ({ channels, channelCurves }) =>
+    !channels || !channelCurves || poseChannel.options.every((ch) => !channelCurves[ch] || channels.includes(ch)),
+  '关键帧曲线必须属于已打点的属性',
+)
 export const keyframes = z
   .array(keyframe)
   .max(128)
@@ -368,7 +379,7 @@ export const clipFilter = z.strictObject({
   fade: z.number().min(0).max(1).optional(),
   grain: z.number().min(0).max(1).optional(),
   lutPath: path.optional(),
-  lutName: z.string().max(120).optional(),
+  lutName: z.string().max(255).optional(),
 })
 export type ClipFilter = z.infer<typeof clipFilter>
 export function presetFilter(preset: FilterPreset): ClipFilter | undefined {
@@ -550,6 +561,12 @@ const base = z.strictObject({
   keyframes: keyframes.optional(),
 })
 const visualExtra = {
+  // The larger axis follows the existing scale channel, including its keyframes.
+  stretch: z.strictObject({
+    x: z.number().min(0.05 / 4).max(1),
+    y: z.number().min(0.05 / 4).max(1),
+    locked: z.boolean(),
+  }).refine(({ x, y }) => Math.max(x, y) === 1).optional(),
   localGrade: z.boolean().optional(),
   transitionIn: clipTransition.optional(),
   transitionOut: clipTransition.optional(),
@@ -651,6 +668,13 @@ export const textStyle = z.strictObject({
   align: z.enum(['left', 'center', 'right']),
 })
 export type TextStyle = z.infer<typeof textStyle>
+
+// Ranges belong to the actual text, never to a reusable style preset.
+export const textRun = textStyle.pick({ fontFamily: true, fontSize: true, bold: true, hexColor: true })
+  .partial().extend({ from: z.int().nonnegative(), to: z.int().positive() })
+  .refine((run) => [run.fontFamily, run.fontSize, run.bold, run.hexColor].some((value) => value !== undefined))
+export type TextRun = z.infer<typeof textRun>
+
 export const savedTextStyle = z.strictObject({
   id,
   label: z.string().trim().min(1).max(40),
@@ -678,7 +702,7 @@ export function mouthAt(clip: Extract<Clip, { kind: 'shape' }>, tick: number) {
 export const clip = z.discriminatedUnion('kind', [
   base.extend({ kind: z.literal('effect'), fx: videoEffect }),
   base.extend({ kind: z.literal('video'), assetId: id, portrait: portrait.optional(), ...visualExtra, ...playbackExtra }),
-  base.extend({ kind: z.literal('audio'), assetId: id, ...playbackExtra }),
+  base.extend({ kind: z.literal('audio'), assetId: id, sfx: z.boolean().optional(), ...playbackExtra }),
   base.extend({ kind: z.literal('image'), assetId: id, portrait: portrait.optional(), ...visualExtra }),
   base.extend({
     kind: z.literal('text'),
@@ -688,9 +712,10 @@ export const clip = z.discriminatedUnion('kind', [
     karaoke: clipKaraoke.optional(),
     version: z.literal(1),
     text: z.string().max(500),
+    textRuns: z.array(textRun).max(500).optional(),
     ...textStyle.shape,
     ...visualExtra,
-  }),
+  }).refine(validTextRanges, { path: ['textRuns'], message: '文字样式范围必须有序且位于完整字符边界' }),
   base.extend({
     kind: z.literal('shape'),
     presenter: presenter.optional(),
@@ -706,6 +731,9 @@ export type Clip = z.infer<typeof clip>
 export type PictureClip = Extract<Clip, { kind: 'image' | 'video' }>
 export type EffectClip = Extract<Clip, { kind: 'effect' }>
 export type TextClip = Extract<Clip, { kind: 'text' }>
+export function isAdjustmentLayer(clip: Clip) {
+  return clip.kind === 'shape' && clip.adjustment === true
+}
 export function isSubtitle(clip: Clip) {
   return clip.kind === 'text' && Boolean(clip.caption || clip.subtitle)
 }
@@ -770,6 +798,8 @@ export const storedTemplate = z.strictObject({
   template: sceneTemplate,
 })
 export type StoredTemplate = z.infer<typeof storedTemplate>
+const templateSelection = z.strictObject({ templateId: id, projectId: id })
+export type TemplateSelection = z.infer<typeof templateSelection>
 export const exchangeFormat = z.enum(['otio', 'fcpxml', 'jianying'])
 export type ExchangeFormat = z.infer<typeof exchangeFormat>
 export const timelinePreview = z.strictObject({
@@ -1036,6 +1066,7 @@ const queueEntry = z.strictObject({
   sceneId: id,
   sceneName: title,
   status: job.shape.status,
+  startedAt: z.int().nonnegative().optional(),
   output: path.optional(),
   error: z.string().optional(),
 })
@@ -1072,6 +1103,46 @@ export interface RecoveryInfo {
 const serviceName = z.enum(['openai', 'anthropic', 'gemini', 'magpie', 'freesound', 'pixabay', 'pexels'])
 export type ServiceName = z.infer<typeof serviceName>
 
+const videoMattingOptions = z.strictObject({
+  edgeShift: z.number().min(-8).max(8).optional(),
+  feather: z.number().min(0).max(8).optional(),
+  despill: z.number().min(0).max(100).optional(),
+  stability: z.number().min(0).max(100).optional(),
+})
+export type VideoMattingOptions = z.infer<typeof videoMattingOptions>
+
+export const memoryFilter = z.discriminatedUnion('scope', [
+  z.strictObject({ scope: z.literal('project'), projectId: id }),
+  z.strictObject({ scope: z.literal('creator') }),
+  z.strictObject({ scope: z.literal('all') }),
+])
+export type MemoryFilter = z.infer<typeof memoryFilter>
+const memoryTarget = {
+  filter: memoryFilter,
+  bank: z.string().min(1).max(512),
+  id: z.string().min(1).max(80),
+  version: z.string().regex(/^[0-9a-f]{64}$/),
+}
+export const memoryChange = z.discriminatedUnion('action', [
+  z.strictObject({ ...memoryTarget, action: z.literal('edit'), content: z.string().trim().min(1).max(2000) }),
+  z.strictObject({ ...memoryTarget, action: z.literal('pin'), pinned: z.boolean() }),
+  z.strictObject({ ...memoryTarget, action: z.literal('delete') }),
+])
+export type MemoryChange = z.infer<typeof memoryChange>
+export interface MemorySnapshot {
+  count: number
+  isolated: number
+  entries: {
+    id: string
+    bank: string
+    version: string
+    content: string
+    updatedAt: string
+    pinned: boolean
+  }[]
+}
+
+export const maxVoiceoverSeconds = 30 * 60
 export const request = {
   localVoices: z.tuple([]),
   speechMouths: z.tuple([id]),
@@ -1081,13 +1152,13 @@ export const request = {
   restoreRecovery: z.tuple([id, z.int().nonnegative()]),
   discardRecovery: z.tuple([]),
   snapshots: z.tuple([]),
-  restoreSnapshot: z.tuple([z.string().regex(/^[0-9]{16}\.json$/)]),
+  restoreSnapshot: z.tuple([z.string().regex(/^[0-9]{16}\.json$/), project.optional()]),
   diskSpace: z.tuple([path.optional()]),
   exportFolder: z.tuple([]),
   exportScene: z.tuple([path, project, exportOptions, z.array(still)]),
   saveExportQueue: z.tuple([exportQueue]),
-  loadTemplates: z.tuple([]),
-  saveTemplates: z.tuple([z.array(storedTemplate).max(40)]),
+  loadTemplates: z.tuple([z.union([z.literal('catalog'), templateSelection]).optional()]),
+  saveTemplates: z.tuple([z.array(storedTemplate).max(40), z.literal('migrate').optional()]),
   revealExport: z.tuple([id.optional()]),
   compound: z.tuple([project, z.array(still)]),
   planStyle: z.tuple([project, id, z.array(id), z.number().min(0.5).max(1.5), styleTuning.optional()]),
@@ -1100,6 +1171,9 @@ export const request = {
   ai: z.tuple([aiInput]),
   stopAi: z.tuple([id]),
   aiStatus: z.tuple([z.boolean()]),
+  memoryInspect: z.tuple([memoryFilter.optional(), z.int().nonnegative().optional()]),
+  memoryChange: z.tuple([memoryChange]),
+  memoryClear: z.tuple([]),
   memoryFeedback: z.tuple([
     z.strictObject({
       projectId: id.optional(),
@@ -1114,6 +1188,7 @@ export const request = {
   subtitles: z.tuple([z.enum(['srt', 'ass']), project, id]),
   preferences: z.tuple([assistantSettings]),
   context: z.tuple([project, editorContext]),
+  mcpPlayhead: z.tuple([id, z.int().nonnegative(), ticks]),
   serviceKey: z.tuple([serviceName]),
   setServiceKey: z.tuple([serviceName, z.string().max(4096)]),
   probeProvider: z.tuple([z.enum(['magpie', 'ollama', 'openai', 'gemini', 'anthropic']), z.string().max(500).optional()]),
@@ -1160,10 +1235,21 @@ export const request = {
   stabilizeAsset: z.tuple([id, z.enum(['low', 'medium', 'high']), proxySize]),
   translateSubtitles: z.tuple([z.array(z.string().max(600)).min(1).max(300), z.string().trim().min(1).max(40)]),
   smartRoughCut: z.tuple([transcript]),
+  saveVoiceover: z.tuple([
+    id,
+    z.uuid(),
+    z.instanceof(Uint8Array).refine((data) =>
+      data.byteLength <= 48 * 1024 * 1024 &&
+      data[0] === 0x1a && data[1] === 0x45 && data[2] === 0xdf && data[3] === 0xa3,
+    ),
+    proxySize,
+  ]),
+  finishVoiceover: z.tuple([z.uuid(), z.boolean()]),
   synthesizeSpeech: z.tuple([
     z.string().trim().min(1).max(4000),
     z.strictObject({
       provider: z.enum(['local', 'magpie', 'openai']),
+      sourceClipId: id.optional(),
       voice: z.string().max(120).optional(),
       model: z.string().max(200).optional(),
       speed: z.number().min(0.5).max(2).optional(),
@@ -1183,7 +1269,7 @@ export const request = {
       h: z.number().min(0.02).max(1),
     }),
   ]),
-  videoMatting: z.tuple([id, ticks, ticks, proxySize]),
+  videoMatting: z.tuple([id, ticks, ticks, proxySize, videoMattingOptions.optional()]),
   upscaleAsset: z.tuple([id, z.enum(['2x']), proxySize]),
   interpolateAsset: z.tuple([id, z.enum(['2x']), proxySize]),
   fonts: z.tuple([]),
@@ -1232,6 +1318,7 @@ export interface Desktop {
   preferences(settings: AssistantSettings): Promise<AiStatus>
   subtitles(format: 'srt' | 'ass', project: Project, assetId: string): Promise<boolean>
   context(project: Project, context: z.infer<typeof editorContext>): Promise<void>
+  mcpPlayhead(projectId: string, revision: number, tick: number): Promise<void>
   serviceKey(provider: ServiceName): Promise<void>
   setServiceKey(provider: ServiceName, key: string): Promise<AiStatus>
   probeProvider(
@@ -1275,9 +1362,11 @@ export interface Desktop {
   stabilizeAsset(assetId: string, level: 'low' | 'medium' | 'high', height: ProxySize): Promise<string>
   translateSubtitles(lines: string[], targetLanguage: string): Promise<string[]>
   smartRoughCut(transcript: Transcript): Promise<{ removeIndices: number[]; summary: string }>
+  saveVoiceover(projectId: string, takeId: string, webm: Uint8Array, height: ProxySize): Promise<MediaAsset>
+  finishVoiceover(takeId: string, committed: boolean): Promise<void>
   synthesizeSpeech(
     text: string,
-    options: { provider: 'local' | 'magpie' | 'openai'; voice?: string; model?: string; speed?: number },
+    options: { provider: 'local' | 'magpie' | 'openai'; sourceClipId?: string; voice?: string; model?: string; speed?: number },
     height: ProxySize,
   ): Promise<MediaAsset>
   generateStoryboard(
@@ -1293,7 +1382,13 @@ export interface Desktop {
     endTick: number,
     box: { x: number; y: number; w: number; h: number },
   ): Promise<{ keyframes: Keyframe[] }>
-  videoMatting(assetId: string, startTick: number, endTick: number, height: ProxySize): Promise<string>
+  videoMatting(
+    assetId: string,
+    startTick: number,
+    endTick: number,
+    height: ProxySize,
+    refinement?: VideoMattingOptions,
+  ): Promise<string>
   upscaleAsset(assetId: string, scale: '2x', height: ProxySize): Promise<string>
   interpolateAsset(assetId: string, factor: '2x', height: ProxySize): Promise<string>
   fonts(): Promise<FontInfo[]>
@@ -1307,13 +1402,13 @@ export interface Desktop {
   restoreRecovery(projectId: string, revision: number): Promise<OpenedProject>
   discardRecovery(): Promise<void>
   snapshots(): Promise<SnapshotInfo[]>
-  restoreSnapshot(name: string): Promise<OpenedProject>
+  restoreSnapshot(name: string, draft?: Project): Promise<OpenedProject>
   diskSpace(folder?: string): Promise<{ freeBytes: number; path: string }>
   exportFolder(): Promise<string | null>
   exportScene(folder: string, project: Project, options: ExportOptions, layers: Still[]): Promise<string>
   saveExportQueue(queue: ExportQueue): Promise<void>
-  loadTemplates(): Promise<StoredTemplate[]>
-  saveTemplates(templates: StoredTemplate[]): Promise<void>
+  loadTemplates(mode?: 'catalog' | TemplateSelection): Promise<StoredTemplate[]>
+  saveTemplates(templates: StoredTemplate[], mode?: 'migrate'): Promise<{ catalog: StoredTemplate[]; missingLuts: number }>
   revealExport(itemId?: string): Promise<void>
   save(p: Project, important: boolean): Promise<void>
   importMedia(files: File[], height: ProxySize): Promise<string | null>

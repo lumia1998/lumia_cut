@@ -1,5 +1,5 @@
 import type { z } from 'zod'
-import type { Project, StoredTemplate, WorkshopChatContext } from '@lumia/core-schema'
+import type { Project, StoredTemplate, TemplateSelection, WorkshopChatContext } from '@lumia/core-schema'
 import type { Studio } from '../studio'
 import type { HindsightMemory } from '../memory'
 
@@ -21,7 +21,7 @@ export interface PrivacyFlags {
 export interface McpRuntime {
   studio?: Studio
   memory?: HindsightMemory
-  loadTemplates?: () => Promise<StoredTemplate[]>
+  loadTemplates?: (selection?: TemplateSelection) => Promise<StoredTemplate[]>
   captureFrame?: (at: number, project: Project, maxWidth?: number) => Promise<CapturedFrame>
   privacy?: () => PrivacyFlags
   selection: { selected: string[]; tick: number }

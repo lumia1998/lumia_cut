@@ -26,9 +26,9 @@ import {
   mouthRate,
   presenterExpression,
   presenterStyle,
-  sceneTemplate,
   SECOND,
   snapFrame,
+  storedTemplate,
   timecode,
   type Clip,
   type MediaAsset,
@@ -42,11 +42,13 @@ import {
 } from '@lumia/core-schema'
 import {
   commonRange,
+  defaultReplacements,
   insert,
   instantiateTemplate,
   makeTrack,
   mouthsForClip,
   multicamScene,
+  parseBatchCopy,
   replace,
   saveSceneTemplate,
   uid,
@@ -63,63 +65,61 @@ import { useAI } from './assistantState'
 
 const TEMPLATE_KEY = 'lumiacut.templates.v1'
 
-function loadLegacyTemplates(): StoredTemplate[] {
+async function loadStudioTemplates(): Promise<StoredTemplate[]> {
+  const disk = await window.lumia.loadTemplates('catalog')
+  if (disk.length) return disk
+  const source = localStorage.getItem(TEMPLATE_KEY)
+  if (source === null) return disk
+  let raw: unknown
   try {
-    const raw = JSON.parse(localStorage.getItem(TEMPLATE_KEY) || '[]')
-    if (!Array.isArray(raw)) return []
-    const out: StoredTemplate[] = []
-    for (const item of raw) {
-      if (!item || typeof item !== 'object') continue
-      const parsed = sceneTemplate.safeParse(item.template)
-      if (parsed.success && typeof item.id === 'string') {
-        out.push({ id: item.id, savedAt: String(item.savedAt ?? ''), template: parsed.data })
+    raw = JSON.parse(source)
+  } catch {
+    throw Error('旧版模板库 JSON 损坏，原始数据已保留')
+  }
+  if (!Array.isArray(raw)) throw Error('旧版模板库格式异常，原始数据已保留')
+  if (!raw.length) return disk
+  const legacy: StoredTemplate[] = []
+  const ids = new Set<string>()
+  for (const item of raw) {
+    const parsed = storedTemplate.safeParse({
+      id: item?.id, savedAt: String(item?.savedAt ?? ''), template: item?.template,
+    })
+    if (!parsed.success || ids.has(parsed.data.id)) continue
+    legacy.push(parsed.data)
+    ids.add(parsed.data.id)
+  }
+  if (!legacy.length) throw Error('旧版模板库缺少有效模板，原始数据已保留')
+  if (legacy.length > 40) throw Error('旧版模板库超过 40 个模板，原始数据已保留')
+  const { catalog: migrated, missingLuts } = await window.lumia.saveTemplates(legacy, 'migrate')
+  try {
+    if (localStorage.getItem(TEMPLATE_KEY) === source) {
+      if (legacy.length !== raw.length || missingLuts > 0) {
+        localStorage.setItem(TEMPLATE_KEY + '.damaged.' + uid(), source)
+        const reason = missingLuts > 0 ? `${missingLuts} 处 LUT 缺失或损坏` : '旧版模板库含异常记录'
+        notify(`已迁移 ${legacy.length} 个模板，${reason}，原始数据已备份`)
       }
-      if (out.length >= 40) break
+      localStorage.removeItem(TEMPLATE_KEY)
     }
-    return out
   } catch {
-    return []
+    notify('模板已迁移，旧版原始数据仍保留在本地')
   }
-}
-
-function clearLegacyTemplates() {
-  try {
-    localStorage.removeItem(TEMPLATE_KEY)
-  } catch {
-    // ignore storage cleanup errors
-  }
+  return migrated
 }
 
 function templateTexts(tpl: SceneTemplate): TextClip[] {
   return allClips(tpl.scene.tracks).filter((c): c is TextClip => c.kind === 'text')
 }
 
-function defaultReplacements(template: SceneTemplate, assets: MediaAsset[], row = 0) {
-  const result: Record<string, string> = {}
-  const used = new Set<string>()
-  // Reserve exact matches before assigning alternatives to missing slots.
-  for (const slot of template.sources) {
-    const same = assets.find((a) => a.kind === slot.kind && (slot.hash ? a.hash === slot.hash : a.id === slot.id))
-    if (same) {
-      result[slot.id] = same.id
-      used.add(same.id)
-    }
-  }
-  for (const slot of template.sources) {
-    const candidates = assets.filter((a) => a.kind === slot.kind)
-    if (!candidates.length) continue
-    const base = candidates.find((a) => a.id === result[slot.id])
-      ?? candidates.find((a) => !used.has(a.id)) ?? candidates[0]
-    used.add(base.id)
-    result[slot.id] = candidates[(candidates.indexOf(base) + row) % candidates.length].id
-  }
-  return result
+interface StudioTaskProps {
+  visible: boolean
+  busy: boolean
+  setBusy: (busy: boolean) => void
 }
 
 /* ===========================
  * 1. Multicam Editing Tab
  * =========================== */
-function MulticamTab() {
+function MulticamTab({ visible, busy: building, setBusy: setBuilding }: StudioTaskProps) {
   const p = useEditor((s) => s.project)
   const videos = useMemo(() => p.assets.filter((a) => a.kind === 'video'), [p.assets])
   const audios = useMemo(() => p.assets.filter((a) => a.kind === 'audio'), [p.assets])
@@ -129,7 +129,6 @@ function MulticamTab() {
   const [points, setPoints] = useState<SwitchPoint[]>([])
   const [soundId, setSoundId] = useState<string>('')
   const masterCamera = angles.find((angle) => angle.media.id === soundId)
-  const [building, setBuilding] = useState(false)
   const [offsetDraft, setOffsetDraft] = useState<{ id: string; value: string }>()
   const [playing, setPlaying] = useState(false)
   const [position, setCursor] = useState(0)
@@ -156,27 +155,28 @@ function MulticamTab() {
 
   // Synchronized multi-angle playback loop
   useEffect(() => {
-    if (!playing || range.length <= 0) {
-      for (const el of videoRefs.current) el?.pause()
-      masterAudioRef.current?.pause()
+    if (!visible || range.length <= 0) {
+      setPlaying(false)
       return
     }
+    if (!playing) return
+    // React clears refs before the effect cleanup when the monitors are detached.
+    const monitors = videoRefs.current.slice()
+    const master = masterAudioRef.current
     const startedAt = performance.now()
     const baseTick = cursor >= range.length ? 0 : cursor
     let raf = 0
     for (let i = 0; i < angles.length; i++) {
-      const el = videoRefs.current[i]
+      const el = monitors[i]
       if (!el) continue
       const targetSec = Math.max(0, (range.start + angles[i].offset + baseTick) / SECOND)
       if (Math.abs(el.currentTime - targetSec) > 0.12) el.currentTime = targetSec
       void el.play().catch(() => {})
     }
-    if (soundId && masterAudioRef.current) {
+    if (master) {
       const targetSec = Math.max(0, (range.start + baseTick) / SECOND)
-      if (Math.abs(masterAudioRef.current.currentTime - targetSec) > 0.12) {
-        masterAudioRef.current.currentTime = targetSec
-      }
-      void masterAudioRef.current.play().catch(() => {})
+      if (Math.abs(master.currentTime - targetSec) > 0.12) master.currentTime = targetSec
+      void master.play().catch(() => {})
     }
     const tick = () => {
       const elapsedTicks = Math.round(((performance.now() - startedAt) / 1000) * SECOND)
@@ -192,14 +192,14 @@ function MulticamTab() {
     raf = requestAnimationFrame(tick)
     return () => {
       cancelAnimationFrame(raf)
-      for (const el of videoRefs.current) el?.pause()
-      masterAudioRef.current?.pause()
+      for (const el of monitors) el?.pause()
+      master?.pause()
     }
-  }, [playing, angles, range.length, range.start, p.fps, soundId])
+  }, [visible, playing, angles, range.length, range.start, p.fps, soundId])
 
   // Seek video previews when scrubbing paused
   useEffect(() => {
-    if (playing) return
+    if (!visible || playing) return
     for (let i = 0; i < angles.length; i++) {
       const el = videoRefs.current[i]
       if (!el) continue
@@ -210,7 +210,7 @@ function MulticamTab() {
       const targetSec = Math.max(0, (range.start + cursor) / SECOND)
       if (Number.isFinite(targetSec)) masterAudioRef.current.currentTime = targetSec
     }
-  }, [cursor, playing, angles, range.start, soundId])
+  }, [visible, cursor, playing, angles, range.start, soundId])
 
   // Keep angle metadata aligned when assets are relinked or removed while the modal is open.
   useEffect(() => {
@@ -240,6 +240,7 @@ function MulticamTab() {
 
   // Hotkeys 1-4 for instant camera switching
   useEffect(() => {
+    if (!visible) return
     const onKey = (e: KeyboardEvent) => {
       const { building: isBuilding, hasRange, angles: currentAngles, recordSwitch: applySwitch } = hotkeyState.current
       if (isBuilding || !hasRange || e.repeat || e.ctrlKey || e.altKey || e.metaKey) return
@@ -257,7 +258,9 @@ function MulticamTab() {
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [])
+  }, [visible])
+
+  if (!visible) return null
 
   const autoSync = () => {
     if (angles.length < 2) return
@@ -292,7 +295,8 @@ function MulticamTab() {
       let masterAudio = audios.find((a) => a.id === soundId)
       if (masterCamera) {
         const result = await invokeStudio({ action: 'useSound', assetId: masterCamera.media.id })
-        if (!panel.current || state().project !== p) return
+        if (!panel.current) return
+        if (state().project !== p) throw Error('工程已变化，请确认机位和切点后重试')
         if (!result.media) throw Error('未能提取机位原声')
         masterAudio = result.media
         ops.push({ type: 'addAsset', asset: masterAudio })
@@ -510,12 +514,21 @@ function MulticamTab() {
 /* ===========================
  * 2. Template Projects Tab
  * =========================== */
+interface TemplateTabProps {
+  visible: boolean
+  templates: StoredTemplate[]
+  busy: boolean
+  resolveTemplate: (templateId: string) => Promise<StoredTemplate | undefined>
+}
+
 function TemplatesTab({
+  visible,
   templates,
+  busy,
+  resolveTemplate,
   saving,
   onSaveTemplates,
-}: {
-  templates: StoredTemplate[]
+}: TemplateTabProps & {
   saving: boolean
   onSaveTemplates: (transform: (current: StoredTemplate[]) => StoredTemplate[]) => Promise<boolean>
 }) {
@@ -539,7 +552,9 @@ function TemplatesTab({
     for (const t of templateTexts(active.template)) nextTxt[t.id] = t.text
     setTexts(nextTxt)
     setSceneName(active.template.scene.name + ' · 实例')
-  }, [active?.id, p.assets])
+  }, [active?.id])
+
+  if (!visible) return null
 
   const saveCurrent = async () => {
     try {
@@ -553,10 +568,12 @@ function TemplatesTab({
     }
   }
 
-  const applyTemplate = () => {
+  const applyTemplate = async () => {
     if (!active) return
     try {
-      const built = instantiateTemplate(p, active.template, replacements, texts, sceneName)
+      const entry = await resolveTemplate(active.id)
+      if (!entry) return
+      const built = instantiateTemplate(p, entry.template, replacements, texts, sceneName)
       if (commit('套用模板工程', [{ type: 'importScene', scene: built }], [])) {
         notify(`已按模板生成新场景「${built.name}」`, 'ok')
         set({ modal: null })
@@ -567,7 +584,7 @@ function TemplatesTab({
   }
 
   return (
-    <div className="prod-body">
+    <div className="prod-body" inert={busy}>
       <div className="prod-toolbar">
         <input
           aria-label="新模板名称"
@@ -599,9 +616,13 @@ function TemplatesTab({
                     <button
                       type="button"
                       className="prod-card-main"
+                      aria-pressed={isSelected}
                       onClick={() => setSelectedId(item.id)}
                     >
-                      <strong className="truncate">{item.template.scene.name}</strong>
+                      <div className="flex items-center gap-1">
+                        {isSelected && <Check size={14} className="shrink-0" />}
+                        <strong className="truncate" title={item.template.scene.name}>{item.template.scene.name}</strong>
+                      </div>
                       <span>
                         {timecode(duration(item.template.scene.tracks), p.fps)} ·{' '}
                         {item.template.sources.length} 占位素材 · {tCount} 文字变量
@@ -689,7 +710,7 @@ function TemplatesTab({
 
               <div className="prod-footer">
                 <span className="text-xs text-[var(--muted)]">套用后将作为新场景加入当前工程，不影响原场景。</span>
-                <Button className="primary" onClick={applyTemplate}>
+                <Button className="primary" disabled={saving} onClick={applyTemplate}>
                   <Wand2 size={14} />
                   套用模板并新建场景
                 </Button>
@@ -717,10 +738,10 @@ interface BatchRow {
   texts: Record<string, string>
 }
 
-function BatchTab({ templates }: { templates: StoredTemplate[] }) {
+function BatchTab({ templates, visible, busy, resolveTemplate }: TemplateTabProps) {
   const p = useEditor((s) => s.project)
   const queueActive = useEditor((s) => s.queueActive)
-  const [sourceKey, setSourceKey] = useState<string>('current')
+  const [selectedTemplate, setSelectedTemplate] = useState<StoredTemplate>()
   const [rows, changeRows] = useState<BatchRow[]>([])
   const [generatedIds, setGeneratedIds] = useState<string[]>([])
   const [bulkLines, setBulkLines] = useState('')
@@ -730,15 +751,13 @@ function BatchTab({ templates }: { templates: StoredTemplate[] }) {
   }
 
   const activeTemplate = useMemo<SceneTemplate | null>(() => {
-    if (sourceKey !== 'current') {
-      return templates.find((t) => t.id === sourceKey)?.template ?? null
-    }
+    if (selectedTemplate) return selectedTemplate.template
     try {
       return saveSceneTemplate(p, p.sceneName)
     } catch {
       return null
     }
-  }, [sourceKey, templates, p])
+  }, [selectedTemplate, p])
 
   const textSlots = useMemo(() => (activeTemplate ? templateTexts(activeTemplate) : []), [activeTemplate])
 
@@ -755,24 +774,38 @@ function BatchTab({ templates }: { templates: StoredTemplate[] }) {
       return
     }
     setRows([createDefaultRow(0, activeTemplate), createDefaultRow(1, activeTemplate)])
-  }, [sourceKey, activeTemplate?.scene.id])
+  }, [selectedTemplate, activeTemplate?.scene.id])
+
+  if (!visible) return null
+
+  const chooseTemplate = async (templateId: string) => {
+    if (templateId === 'current') {
+      setSelectedTemplate(undefined)
+      return
+    }
+    // Keep the resolved draft usable if its library entry is subsequently deleted.
+    const entry = await resolveTemplate(templateId)
+    if (entry) setSelectedTemplate(entry)
+  }
 
   const applyBulkCopy = () => {
-    if (!activeTemplate || !textSlots.length) return
+    if (!activeTemplate) return
     const lines = bulkLines
       .split(/\r?\n/)
-      .map((l) => l.trim())
-      .filter(Boolean)
+      .filter((line) => line.trim())
     if (!lines.length) return
-    const firstTextId = textSlots[0].id
-    setRows(
-      lines.map((line, idx) => {
+    try {
+      setRows(lines.map((line, idx) => {
         const base = createDefaultRow(idx, activeTemplate)
-        base.texts[firstTextId] = line
-        base.name = `成片 ${idx + 1} · ${line.slice(0, 12)}`
+        const { title, texts } = parseBatchCopy(textSlots, line)
+        Object.assign(base.texts, texts)
+        base.name = `成片 ${idx + 1} · ${title}`
         return base
-      }),
-    )
+      }))
+    } catch (error) {
+      notify(error)
+      return
+    }
     setBulkLines('')
     notify(`已按文案快速生成 ${lines.length} 条待成片方案`, 'ok')
   }
@@ -800,12 +833,19 @@ function BatchTab({ templates }: { templates: StoredTemplate[] }) {
   }
 
   return (
-    <div className="prod-body">
+    <div className="prod-body" inert={busy}>
       <div className="prod-toolbar">
         <label className="prod-inline-field grow">
           基础模板
-          <select aria-label="批量成片模板" value={sourceKey} onChange={(e) => setSourceKey(e.target.value)}>
+          <select
+            aria-label="批量成片模板"
+            value={selectedTemplate?.id ?? 'current'}
+            onChange={(e) => void chooseTemplate(e.target.value)}
+          >
             <option value="current">使用当前场景 ({p.sceneName})</option>
+            {selectedTemplate && !templates.some((t) => t.id === selectedTemplate.id) && (
+              <option value={selectedTemplate.id}>已移除模板的草稿：{selectedTemplate.template.scene.name}</option>
+            )}
             {templates.map((t) => (
               <option key={t.id} value={t.id}>
                 模板：{t.template.scene.name}
@@ -830,20 +870,20 @@ function BatchTab({ templates }: { templates: StoredTemplate[] }) {
         </div>
       ) : (
         <>
-          {textSlots.length > 0 && (
-            <div className="prod-bulk-paste">
-              <textarea
-                aria-label="批量文案列表"
-                rows={2}
-                placeholder="可选：每行粘贴一条标题/口播文案，点击右侧一键生成多条成片配置…"
-                value={bulkLines}
-                onChange={(e) => setBulkLines(e.target.value)}
-              />
-              <Button className="secondary small" disabled={!bulkLines.trim()} onClick={applyBulkCopy}>
-                按行填充方案
-              </Button>
-            </div>
-          )}
+          <div className="prod-bulk-paste">
+            <textarea
+              aria-label={textSlots.length ? '批量文案列表' : '批量场景名称'}
+              rows={2}
+              placeholder={textSlots.length
+                ? `每行一条方案，可从表格粘贴。用 Tab 分隔最多 ${textSlots.length} 列文案`
+                : '每行一个场景名称，按行轮换素材'}
+              value={bulkLines}
+              onChange={(e) => setBulkLines(e.target.value)}
+            />
+            <Button className="secondary small" disabled={!bulkLines.trim()} onClick={applyBulkCopy}>
+              按行填充方案
+            </Button>
+          </div>
 
           <div className="batch-list">
             {rows.map((row, idx) => (
@@ -898,6 +938,7 @@ function BatchTab({ templates }: { templates: StoredTemplate[] }) {
                             )
                           }
                         >
+                          <option value="">请选择同类型素材</option>
                           {candidates.map((a) => (
                             <option key={a.id} value={a.id}>
                               {a.name}
@@ -967,7 +1008,7 @@ interface DubLine {
   error?: string
 }
 
-function DubbingTab() {
+function DubbingTab({ visible, busy, setBusy }: StudioTaskProps) {
   const p = useEditor((s) => s.project)
   const { status } = useAI()
   const [provider, setProvider] = useState<'local' | 'magpie' | 'openai'>(
@@ -977,8 +1018,10 @@ function DubbingTab() {
   const [speed, setSpeed] = useState(1)
   const [volume, setVolume] = useState(100)
   const [durationMode, setDurationMode] = useState<'fit' | 'extend' | 'keep'>('fit')
-  const [busy, setBusy] = useState(false)
+  const stopAfterLine = useRef(false)
+  const [stopping, setStopping] = useState(false)
   const [laneId] = useState(uid)
+  const removedSubtitles = useRef(new Map<string, DubLine>())
   const mounted = useRef(false)
 
   useEffect(() => {
@@ -1026,24 +1069,39 @@ function DubbingTab() {
     )
   }, [provider, localVoices.join('|')])
 
+  if (!visible) return null
+
   const invalidate = () => {
     setLines((prev) => prev.map((line) => ({ ...line, status: 'idle', error: undefined })))
   }
 
+  const removeLine = (line: DubLine) => {
+    // Removing a row leaves its committed audio on the timeline. Re-sync must
+    // update that clip and may reuse its speech if the text and voice match.
+    if (line.clipId && (line.audioId || line.speech)) removedSubtitles.current.set(line.clipId, line)
+    setLines((prev) => prev.filter((l) => l.id !== line.id))
+  }
+
   const reloadSubtitles = () => {
     const previous = new Map(lines.map((line) => [line.id, line]))
-    setLines(sceneSubtitles.map((c, i) => {
-      const line = previous.get(c.id)
-      if (line && line.text === c.text && line.start === c.start && line.end === c.end) return line
+    const synced: DubLine[] = sceneSubtitles.map((c, i) => {
+      const current = previous.get(c.id)
+      if (current && current.text === c.text && current.start === c.start && current.end === c.end) return current
+      const line = current ?? removedSubtitles.current.get(c.id)
+      removedSubtitles.current.delete(c.id)
       return {
         ...line, id: c.id, clipId: c.id, start: c.start, end: c.end, text: c.text,
-        voice: line?.voice ?? voiceList[i % voiceList.length], status: 'idle', error: undefined,
+        voice: line && voiceList.includes(line.voice) ? line.voice : voiceList[i % voiceList.length],
+        status: 'idle', error: undefined,
       }
-    }))
+    })
+    const manual = lines.filter((line) => !line.clipId)
+    setLines([...synced, ...manual].sort((a, b) => a.start - b.start))
   }
 
   const addCustomLine = () => {
-    const lastEnd = lines.reduce((m, l) => Math.max(m, l.end), state().tick)
+    const lane = p.tracks.audio.find((track) => track.id === laneId)
+    const lastEnd = lines.reduce((m, l) => Math.max(m, l.end), Math.max(state().tick, lane?.clips.at(-1)?.end ?? 0))
     setLines((prev) => [
       ...prev,
       {
@@ -1061,10 +1119,14 @@ function DubbingTab() {
   const pending = targets.some((line) => line.status !== 'done')
   const synthesizeAll = async () => {
     if (!pending || busy) return
+    stopAfterLine.current = false
+    setStopping(false)
     setBusy(true)
     const ops: Op[] = []
     const lane = p.tracks.audio.find((track) => track.id === laneId)
     if (!lane) ops.push({ type: 'addTrack', track: { ...makeTrack('audio'), id: laneId } })
+    const replacedIds = new Set(targets.map((line) => line.audioId))
+    const reserved = lane?.clips.filter((clip) => !replacedIds.has(clip.id)) ?? []
     const clips = new Map(allClips(p.tracks).map((clip) => [clip.id, clip]))
     const fps = p.fps
     const step = frame(fps)
@@ -1073,14 +1135,38 @@ function DubbingTab() {
     const updatedSubById = new Map<string, TextClip>()
     const trackCursors = new Map<string, number>()
 
+    const availableStart = (earliest: number, length: number) => {
+      let start = Math.max(earliest, cursor)
+      for (const kept of reserved) {
+        if (kept.start >= start + length) break
+        if (kept.end > start) start = kept.end
+      }
+      return start
+    }
+    // A longer take may run into an earlier recording of a failed or stopped
+    // line. Keep its audio and timing relative to the preceding voice.
+    const keepRecording = (line: DubLine) => {
+      const previous = line.audioId && clips.get(line.audioId)
+      if (!previous || previous.trackId !== laneId) return
+      const length = previous.end - previous.start
+      const start = availableStart(previous.start, length)
+      cursor = start + length
+      if (start !== previous.start) ops.push(replace({ ...previous, start, end: cursor }))
+    }
+
     const checkProject = () => {
       if (!mounted.current || state().project !== p) throw Error('工程已变化，已停止本批配音')
     }
     try {
       if (lane?.locked) throw Error('配音轨已锁定')
-      let stoppedReason = ''
+      let failed = 0
+      let onlineError = ''
       for (const line of targets) {
         checkProject()
+        if (stopAfterLine.current || onlineError) {
+          keepRecording(line)
+          continue
+        }
         const key = JSON.stringify([line.text.trim(), provider, line.voice, speed])
         let speech = line.speech
         try {
@@ -1090,12 +1176,18 @@ function DubbingTab() {
             )
             const asset = await window.lumia.synthesizeSpeech(line.text.trim(), {
               provider,
+              sourceClipId: line.clipId,
               voice: line.voice === '默认系统语音' ? undefined : line.voice,
               speed,
             }, p.settings.proxy)
-            checkProject()
             if (asset.durationTicks < step) throw Error('配音时长短于一帧')
             speech = { key, asset }
+            // An unrelated edit can invalidate the timeline transaction after a paid request.
+            if (mounted.current) {
+              const result = speech
+              setLines((prev) => prev.map((l) => l.id === line.id ? { ...l, speech: result } : l))
+            }
+            checkProject()
           }
           const { asset } = speech
           if (!p.assets.some((a) => a.id === asset.id)) ops.push({ type: 'addAsset', asset })
@@ -1103,27 +1195,29 @@ function DubbingTab() {
           const source = line.clipId ? clips.get(line.clipId) : undefined
           const subClip = source?.kind === 'text' ? source : undefined
           const trackMin = subClip ? (trackCursors.get(subClip.trackId) ?? 0) : 0
-          const start = snapFrame(Math.max(line.start, cursor, durationMode === 'extend' ? trackMin : 0), fps)
+          const earliest = snapFrame(Math.max(line.start, durationMode === 'extend' ? trackMin : 0), fps)
           const targetSlot = Math.max(step, line.end - line.start)
           let clipSpeed: number | undefined
-          let clipEnd = start + rawDur
+          let clipDuration = rawDur
 
           if (durationMode === 'fit' && line.clipId && rawDur > targetSlot) {
             const ratio = Math.min(2, Math.max(0.5, rawDur / targetSlot))
             const candidateSpeed = Math.round(ratio * 100) / 100
             if (rawDur / candidateSpeed >= step) {
               clipSpeed = candidateSpeed
-              clipEnd = start + Math.max(step, snapFrame(Math.round(rawDur / clipSpeed), fps))
+              clipDuration = Math.max(step, snapFrame(Math.round(rawDur / clipSpeed), fps))
             }
-          } else if (durationMode === 'extend' && subClip) {
-            const nextEnd = start + rawDur
+          }
+          const start = availableStart(earliest, clipDuration)
+          const clipEnd = start + clipDuration
+          if (durationMode === 'extend' && subClip) {
             updatedSubById.set(subClip.id, {
               ...subClip,
               start,
-              end: nextEnd,
-              out: subClip.in + (nextEnd - start),
+              end: clipEnd,
+              out: subClip.in + clipDuration,
             })
-            trackCursors.set(subClip.trackId, nextEnd)
+            trackCursors.set(subClip.trackId, clipEnd)
           }
 
           const existing = line.audioId && clips.get(line.audioId)
@@ -1146,14 +1240,11 @@ function DubbingTab() {
           prepared.set(line.id, { ...line, speech, audioId: audio.id, status: 'done', error: undefined })
         } catch (err) {
           checkProject()
+          failed++
           const msg = err instanceof Error ? err.message : String(err)
-          const previous = line.audioId && clips.get(line.audioId)
-          if (previous) cursor = Math.max(cursor, previous.end)
+          keepRecording(line)
           setLines((prev) => prev.map((l) => (l.id === line.id ? { ...l, status: 'failed', error: msg } : l)))
-          if (provider !== 'local') {
-            stoppedReason = '已停止本批在线配音，' + msg
-            break
-          }
+          if (provider !== 'local') onlineError = '已停止本批在线配音，' + msg
         }
       }
 
@@ -1177,7 +1268,7 @@ function DubbingTab() {
         }
       }
 
-      if (!prepared.size) return notify(stoppedReason || '配音全部失败，请检查语音引擎设置')
+      if (!prepared.size) return notify(onlineError || '配音失败，请检查语音引擎设置')
       const applied = !ops.length || commit('字幕批量智能配音', ops)
       setLines((prev) => prev.map((line) => {
         const ready = prepared.get(line.id)
@@ -1185,8 +1276,11 @@ function DubbingTab() {
         if (applied) return ready
         return { ...line, speech: ready.speech, status: 'failed', error: '配音未入轨，可重试入轨' }
       }))
-      if (applied && stoppedReason) notify(stoppedReason)
-      else if (applied) notify(`已完成 ${prepared.size}/${targets.length} 条字幕配音并对齐入轨`, 'ok')
+      if (!applied) return
+      if (onlineError) return notify(onlineError)
+      const completed = `已完成 ${prepared.size}/${targets.length} 条字幕配音并对齐入轨`
+      if (failed) return notify(`${completed}，${failed} 条失败，可重试`)
+      notify(prepared.size < targets.length ? '已停止批量配音，' + completed : completed, 'ok')
     } catch (error) {
       if (mounted.current) {
         setLines((prev) => prev.map((line) => line.status === 'running' ? { ...line, status: 'idle' } : line))
@@ -1283,6 +1377,7 @@ function DubbingTab() {
               <span className="time">{timecode(line.start, p.fps)}</span>
               <select
                 aria-label={`第 ${i + 1} 句配音角色`}
+                title={line.voice}
                 disabled={busy}
                 value={line.voice}
                 onChange={(e) =>
@@ -1318,7 +1413,7 @@ function DubbingTab() {
                 label={`删除配音行 ${i + 1}`}
                 disabled={busy}
                 size={13}
-                onClick={() => setLines((prev) => prev.filter((l) => l.id !== line.id))}
+                onClick={() => removeLine(line)}
               />
             </div>
           ))
@@ -1329,6 +1424,14 @@ function DubbingTab() {
         <span className="text-xs text-[var(--muted)]">
           共 {lines.length} 条台词 · 支持本机离线多角色分配，生成后自动加入独立配音轨。
         </span>
+        {busy && (
+          <Button className="secondary" disabled={stopping} onClick={() => {
+            stopAfterLine.current = true
+            setStopping(true)
+          }}>
+            {stopping ? '正在等待本句完成…' : '本句完成后停止'}
+          </Button>
+        )}
         <Button className="primary" disabled={busy || !pending} onClick={() => void synthesizeAll()}>
           {busy ? <LoaderCircle size={14} className="animate-spin" /> : <Mic size={14} />}
           {busy ? '正在批量合成…' : '批量合成配音并入轨'}
@@ -1343,7 +1446,7 @@ function DubbingTab() {
  * =========================== */
 const sampleMouths = '001234321000123321000012432100'
 
-function PresenterTab() {
+function PresenterTab({ visible, busy: analyzing, setBusy: setAnalyzing }: StudioTaskProps) {
   const p = useEditor((s) => s.project)
   const selected = useEditor((s) => s.selected)
   const tick = useEditor((s) => s.tick)
@@ -1359,7 +1462,6 @@ function PresenterTab() {
     const first = p.assets.find((a) => a.kind === 'audio' || (a.kind === 'video' && a.hasAudio))
     return first?.id ?? ''
   })
-  const [analyzing, setAnalyzing] = useState(false)
   const canvasRef = useRef<HTMLCanvasElement>(null)
 
   const imageAssets = useMemo(() => p.assets.filter((a) => a.kind === 'image'), [p.assets])
@@ -1411,7 +1513,7 @@ function PresenterTab() {
       if (!controller.signal.aborted) notify(error)
     })
     return () => controller.abort()
-  }, [style, expression, customAssetId, previewMouth, mouths])
+  }, [visible, style, expression, customAssetId, previewMouth, mouths])
 
   const analyzeAudio = async () => {
     if (!sourceAssetId) return notify('请先选择一个带声音的音频或视频素材')
@@ -1479,6 +1581,8 @@ function PresenterTab() {
     }
     return list
   }, [mouths, sampleStep])
+
+  if (!visible) return null
 
   return (
     <div className="prod-body">
@@ -1625,47 +1729,70 @@ type ProductionTab = 'multicam' | 'templates' | 'batch' | 'dubbing' | 'presenter
 export function ProductionStudioModal() {
   const initialTab = useEditor((s) => s.productionTab) ?? 'multicam'
   const [tab, setTab] = useState<ProductionTab>(initialTab)
-  const [templates, setTemplates] = useState<StoredTemplate[]>([])
-  const [savingTemplates, setSavingTemplates] = useState(false)
-  const loadPromise = useRef<Promise<StoredTemplate[]> | undefined>(undefined)
+  // Keep drafts for this dialog only. Inactive tabs release their DOM and media.
+  const [opened, setOpened] = useState(() => new Set<ProductionTab>([initialTab]))
+  const [busy, setBusy] = useState(false)
+  const [templates, setTemplates] = useState<StoredTemplate[]>()
+  const [templateError, setTemplateError] = useState('')
+  const [loadAttempt, setLoadAttempt] = useState(0)
+  const [loadingTemplates, setLoadingTemplates] = useState(true)
+  const needsTemplates = opened.has('templates') || opened.has('batch')
 
   useEffect(() => {
+    if (!needsTemplates) return
     let active = true
-    const run = (async () => {
-      const disk = await window.lumia.loadTemplates()
-      if (disk.length) return disk
-      const legacy = loadLegacyTemplates()
-      if (!legacy.length) return disk
-      await window.lumia.saveTemplates(legacy)
-      clearLegacyTemplates()
-      return legacy
-    })()
-    loadPromise.current = run
-    void run
+    void loadStudioTemplates()
       .then((loaded) => {
         if (active) setTemplates(loaded)
       })
       .catch((error) => {
-        if (active) notify(error)
+        if (active) setTemplateError('模板库读取失败。' + (error instanceof Error ? error.message : String(error)))
+      })
+      .finally(() => {
+        if (active) setLoadingTemplates(false)
       })
     return () => { active = false }
-  }, [])
+  }, [needsTemplates, loadAttempt])
+
+  const reloadTemplates = () => {
+    setTemplateError('')
+    setLoadingTemplates(true)
+    setLoadAttempt((value) => value + 1)
+  }
+
+  const resolveTemplate = async (templateId: string) => {
+    if (busy || loadingTemplates) return
+    const project = state().project
+    setBusy(true)
+    try {
+      const [entry] = await window.lumia.loadTemplates({ templateId, projectId: project.id })
+      if (state().project !== project) throw Error('工程已变化，请重新选择模板')
+      if (!entry) throw Error('模板已移除，请重新加载模板库')
+      return entry
+    } catch (error) {
+      setTemplateError('模板读取失败。' + (error instanceof Error ? error.message : String(error)))
+    } finally {
+      setBusy(false)
+    }
+  }
 
   const updateTemplates = async (transform: (current: StoredTemplate[]) => StoredTemplate[]) => {
-    setSavingTemplates(true)
+    if (!templates || templateError || loadingTemplates || busy) return false
+    const next = transform(templates)
+    if (next.length > 40) {
+      notify('模板库已满，请先删除不再使用的模板')
+      return false
+    }
+    setBusy(true)
     try {
-      const base = await (loadPromise.current ?? Promise.resolve(templates))
-      const next = transform(base)
-      if (next.length > 40) throw Error('模板库已满，请先删除不再使用的模板')
-      await window.lumia.saveTemplates(next)
-      loadPromise.current = Promise.resolve(next)
-      setTemplates(next)
+      const { catalog } = await window.lumia.saveTemplates(next)
+      setTemplates(catalog)
       return true
     } catch (error) {
-      notify(error)
+      setTemplateError('模板库保存失败。' + (error instanceof Error ? error.message : String(error)))
       return false
     } finally {
-      setSavingTemplates(false)
+      setBusy(false)
     }
   }
 
@@ -1678,7 +1805,7 @@ export function ProductionStudioModal() {
   ]
 
   return (
-    <Modal title="专业创作工作台" className="modal-ai">
+    <Modal title="专业创作工作台" className="modal-ai" closeDisabled={busy}>
       <div className="ai-tabs" role="tablist" aria-label="专业创作模块">
         {tabs.map(({ id, label, icon: Icon }) => (
           <button
@@ -1687,20 +1814,49 @@ export function ProductionStudioModal() {
             role="tab"
             aria-selected={tab === id}
             className="ai-tab flex items-center gap-1.5"
-            onClick={() => setTab(id)}
+            disabled={busy && id !== tab}
+            onClick={() => {
+              if (!opened.has(id)) setOpened(new Set(opened).add(id))
+              setTab(id)
+            }}
           >
             <Icon size={14} />
             {label}
           </button>
         ))}
       </div>
-      {tab === 'multicam' && <MulticamTab />}
-      {tab === 'templates' && (
-        <TemplatesTab templates={templates} saving={savingTemplates} onSaveTemplates={updateTemplates} />
+      {opened.has('multicam') && (
+        <MulticamTab visible={tab === 'multicam'} busy={busy} setBusy={setBusy} />
       )}
-      {tab === 'batch' && <BatchTab templates={templates} />}
-      {tab === 'dubbing' && <DubbingTab />}
-      {tab === 'presenter' && <PresenterTab />}
+      {(tab === 'templates' || tab === 'batch') && templateError && (
+        <div className="prod-toolbar" role="alert">
+          <p className="min-w-0 flex-1 break-all text-xs">{templateError}</p>
+          <Button className="small" onClick={reloadTemplates}>
+            <RefreshCw size={14} />
+            重新加载模板库
+          </Button>
+        </div>
+      )}
+      {tab === 'templates' && loadingTemplates && <p role="status">正在读取模板库…</p>}
+      {opened.has('templates') && templates && (
+        <TemplatesTab
+          visible={tab === 'templates'}
+          templates={templates}
+          busy={busy}
+          resolveTemplate={resolveTemplate}
+          saving={busy || loadingTemplates || !!templateError}
+          onSaveTemplates={updateTemplates}
+        />
+      )}
+      {opened.has('batch') && (
+        <BatchTab visible={tab === 'batch'} templates={templates ?? []} busy={busy} resolveTemplate={resolveTemplate} />
+      )}
+      {opened.has('dubbing') && (
+        <DubbingTab visible={tab === 'dubbing'} busy={busy} setBusy={setBusy} />
+      )}
+      {opened.has('presenter') && (
+        <PresenterTab visible={tab === 'presenter'} busy={busy} setBusy={setBusy} />
+      )}
     </Modal>
   )
 }

@@ -59,6 +59,7 @@ import {
   duration,
   filterCatalog,
   frame,
+  isAdjustmentLayer,
   timecode,
   transitionCatalog,
   videoEffects,
@@ -66,6 +67,7 @@ import {
   type Project,
   type Track,
 } from '@lumia/core-schema'
+import { trackPointer } from '../../components/pointer'
 import { ContextMenu, Tool, Waveform } from '../../components/ui'
 import { swatches } from './graphics'
 import { Ghost, GhostLanes } from './Assistant'
@@ -83,6 +85,7 @@ import {
   edit,
   freezeFrame,
   openPasteDialog,
+  pasteCategories,
   pasteClipAttributes,
   scene,
   seek,
@@ -158,7 +161,6 @@ function Toolbar({
           const ops = addAdjustmentLayer(state().project, state().tick)
           const inserted = ops.at(-1)
           commit('添加调节图层', ops, inserted?.type === 'insert' ? [inserted.clip.id] : undefined)
-          notify('已添加调节图层，可在右侧属性中统一调色/应用 LUT', 'ok')
         }}
       />
       <Tool icon={BookmarkPlus} label="添加书签 M" onClick={() => bookmark()} />
@@ -204,17 +206,19 @@ function Toolbar({
       />
       <span className="divider" />
       <Tool icon={Maximize2} label="适配全片视野" onClick={onFit} />
-      <Tool icon={ZoomOut} label="缩小时间线" onClick={() => set({ zoom: Math.max(4, zoom / 1.5) })} />
-      <input
-        className="timeline-zoom"
-        type="range"
-        min={4}
-        max={420}
-        value={zoom}
-        aria-label="时间线缩放"
-        onChange={(e) => set({ zoom: +e.target.value })}
-      />
-      <Tool icon={ZoomIn} label="放大时间线" onClick={() => set({ zoom: Math.min(420, zoom * 1.5) })} />
+      <div className="timeline-zoom-controls">
+        <Tool icon={ZoomOut} label="缩小时间线" onClick={() => set({ zoom: Math.max(4, zoom / 1.5) })} />
+        <input
+          className="timeline-zoom"
+          type="range"
+          min={4}
+          max={420}
+          value={zoom}
+          aria-label="时间线缩放"
+          onChange={(e) => set({ zoom: +e.target.value })}
+        />
+        <Tool icon={ZoomIn} label="放大时间线" onClick={() => set({ zoom: Math.min(420, zoom * 1.5) })} />
+      </div>
     </div>
   )
 }
@@ -260,7 +264,6 @@ const TrackName = memo(function TrackName({ lane, number }: { lane: Track; numbe
 })
 function scrub(event: PointerEvent, scroll: HTMLDivElement) {
   if (event.button !== 0) return
-  const pointer = event.pointerId
   let raf = 0
   let latestX = event.clientX
   const applyScrub = (clientX: number) => {
@@ -269,7 +272,6 @@ function scrub(event: PointerEvent, scroll: HTMLDivElement) {
   }
   applyScrub(event.clientX)
   const move = (e: globalThis.PointerEvent) => {
-    if (e.pointerId !== pointer) return
     latestX = e.clientX
     if (!raf) {
       raf = requestAnimationFrame(() => {
@@ -278,18 +280,11 @@ function scrub(event: PointerEvent, scroll: HTMLDivElement) {
       })
     }
   }
-  const end = (e: globalThis.PointerEvent) => {
-    if (e.pointerId !== pointer) return
+  trackPointer(event.pointerId, move, (e) => {
     if (raf) cancelAnimationFrame(raf)
-    window.removeEventListener('pointermove', move)
-    window.removeEventListener('pointerup', end)
-    window.removeEventListener('pointercancel', end)
     // A fast release can arrive before the final animation frame.
-    if (e.type === 'pointerup' && (raf || e.clientX !== latestX)) applyScrub(e.clientX)
-  }
-  window.addEventListener('pointermove', move)
-  window.addEventListener('pointerup', end)
-  window.addEventListener('pointercancel', end)
+    if (e && (raf || e.clientX !== latestX)) applyScrub(e.clientX)
+  })
 }
 function Playhead({ scroll, zoom }: { scroll: RefObject<HTMLDivElement | null>; zoom: number }) {
   const tick = useEditor((s) => s.tick)
@@ -316,9 +311,13 @@ const Ruler = memo(function Ruler({ left, width, zoom, p }: { left: number; widt
         const minutes = String(Math.floor(s / 60)).padStart(2, '0')
         const seconds = String(Math.floor(s) % 60).padStart(2, '0')
         const frames = Math.floor(((s % 1) * SECOND) / frame(p.fps))
+        const label = frames ? '+' + frames + 'f' : minutes + ':' + seconds
+        const offset = s * zoom - left
+        // Keep the ticks at both edges. Allow 6px of padding and 8px per tabular digit.
+        const fits = offset >= 0 && offset + 6 + 8 * label.length <= width - gutter
         return (
           <div key={s} className="ruler-unit" style={{ left: s * zoom, width: zoom * step }}>
-            <span>{frames ? '+' + frames + 'f' : minutes + ':' + seconds}</span>
+            {fits && <span>{label}</span>}
             {[0, 1, 2, 3, 4].map((n) => (
               <i key={n} style={{ left: n * 20 + '%' }} />
             ))}
@@ -378,16 +377,10 @@ function selectArea(event: PointerEvent<HTMLDivElement>, scroll: HTMLDivElement)
       .flatMap((r) => r.lane.clips.filter((clip) => clip.end > from && clip.start < to).map((clip) => clip.id))
     choose(event.ctrlKey ? [...new Set([...selected, ...ids])] : ids)
   }
-  const end = (e: globalThis.PointerEvent) => {
+  trackPointer(event.pointerId, move, (e) => {
     box.hidden = true
-    if (e.type === 'pointercancel') choose(selected)
-    window.removeEventListener('pointermove', move)
-    window.removeEventListener('pointerup', end)
-    window.removeEventListener('pointercancel', end)
-  }
-  window.addEventListener('pointermove', move)
-  window.addEventListener('pointerup', end)
-  window.addEventListener('pointercancel', end)
+    if (!e) choose(selected)
+  })
 }
 
 function beginDrag(event: PointerEvent<HTMLButtonElement>, item: Clip, lane: Track, zoom: number) {
@@ -449,6 +442,7 @@ function beginDrag(event: PointerEvent<HTMLButtonElement>, item: Clip, lane: Tra
       } catch {
         changes = []
       }
+      if (!changes.length) return reset()
       for (const c of changes) {
         const el = targets.get(c.id)
         if (!el) continue
@@ -502,12 +496,10 @@ function beginDrag(event: PointerEvent<HTMLButtonElement>, item: Clip, lane: Tra
       el.style.setProperty('--proposed', ((c.end - c.start) / SECOND) * zoom + 'px')
     }
   }
-  const finish = (e: globalThis.PointerEvent) => {
-    window.removeEventListener('pointermove', move)
-    window.removeEventListener('pointerup', finish)
-    window.removeEventListener('pointercancel', finish)
+  trackPointer(event.pointerId, move, (e) => {
     reset()
-    if (invalid || e.type === 'pointercancel') return
+    if (!e || invalid) return
+    if (p !== state().project) return notify('工程已更新，请重新拖动')
     if (isSlip && slipDelta) {
       try {
         const ops = slipEdit(p, item, slipDelta)
@@ -520,7 +512,6 @@ function beginDrag(event: PointerEvent<HTMLButtonElement>, item: Clip, lane: Tra
       }
       return
     }
-    if (changes.length && p.revision !== state().project.revision) return notify('工程已更新，请重新拖动')
     if (spot && changes.length === 1) {
       try {
         commit('移动片段', dropClip(p, changes[0], spot))
@@ -532,10 +523,7 @@ function beginDrag(event: PointerEvent<HTMLButtonElement>, item: Clip, lane: Tra
       choose([item.id])
       if (tick < item.start || tick >= item.end) seek(item.start)
     }
-  }
-  window.addEventListener('pointermove', move)
-  window.addEventListener('pointerup', finish, { once: true })
-  window.addEventListener('pointercancel', finish, { once: true })
+  })
 }
 const Segment = memo(function Segment({
   item,
@@ -559,7 +547,7 @@ const Segment = memo(function Segment({
   }, [active, item.id, item.trackId])
   const asset = 'assetId' in item ? p.assets.find((a) => a.id === item.assetId) : undefined
   const name =
-    item.kind === 'effect' ? videoEffects[item.fx.type].label : item.kind === 'shape' && item.adjustment
+    item.kind === 'effect' ? videoEffects[item.fx.type].label : isAdjustmentLayer(item)
       ? '调节图层'
       : asset?.name ?? (item.kind === 'text' ? item.text : titles[item.kind])
   const clipWidth = ((item.end - item.start) / SECOND) * zoom
@@ -571,7 +559,7 @@ const Segment = memo(function Segment({
       markers.add(timelineTick(item, boundary) - item.start)
     }
   }
-  addSourceKeys(item.keyframes)
+  if (!isAdjustmentLayer(item)) addSourceKeys(item.keyframes)
   if (item.kind === 'effect') {
     addSourceKeys(item.fx.intensityKeys)
     addSourceKeys(item.fx.speedKeys)
@@ -585,7 +573,7 @@ const Segment = memo(function Segment({
   if (asset?.compoundSceneId) badges.push({ text: '复合', kind: 'fx' })
   if (item.linkId) badges.push({ text: '联动', kind: 'blend' })
   if (item.unlinked) badges.push({ text: '独立', kind: 'blend' })
-  if (item.kind === 'shape' && item.adjustment) badges.push({ text: '调节', kind: 'filter' })
+  if (isAdjustmentLayer(item)) badges.push({ text: '调节', kind: 'filter' })
   if ('speedCurve' in item && item.speedCurve) badges.push({ text: '曲线', kind: 'speed' })
   if ('speed' in item && item.speed && Math.abs(item.speed - 1) > 0.01) {
     badges.push({ text: `${Number(item.speed.toFixed(2))}x`, kind: 'speed' })
@@ -609,10 +597,10 @@ const Segment = memo(function Segment({
       })
     }
   }
-  if ('blendMode' in item && item.blendMode && item.blendMode !== 'normal') {
+  if (!isAdjustmentLayer(item) && 'blendMode' in item && item.blendMode && item.blendMode !== 'normal') {
     badges.push({ text: item.blendMode === 'screen' ? '滤色' : item.blendMode, kind: 'blend' })
   }
-  if ('chromaKey' in item && item.chromaKey?.enabled) {
+  if (!isAdjustmentLayer(item) && 'chromaKey' in item && item.chromaKey?.enabled) {
     badges.push({ text: '抠像', kind: 'blend' })
   }
   if ('mask' in item && item.mask && item.mask.shape !== 'none') {
@@ -632,6 +620,11 @@ const Segment = memo(function Segment({
   }
   const trIn = 'transitionIn' in item ? item.transitionIn : undefined
   const trOut = 'transitionOut' in item ? item.transitionOut : undefined
+  const transitionWidth = (ticks: number) => Math.max(12, Math.min(clipWidth * 0.45, ticks / SECOND * zoom))
+  const inWidth = trIn ? transitionWidth(trIn.durationTicks) : 0
+  const outWidth = trOut ? transitionWidth(trOut.durationTicks) : 0
+  const badgeLeft = Math.max(9, inWidth + 4)
+  const badgeRight = Math.max(9, outWidth + 4)
   const fadeIn = 'audioFade' in item && item.audioFade?.fadeIn ? item.audioFade.fadeIn : 0
   const fadeOut = 'audioFade' in item && item.audioFade?.fadeOut ? item.audioFade.fadeOut : 0
   return (
@@ -683,19 +676,19 @@ const Segment = memo(function Segment({
       {trIn && (
         <span
           className="clip-tr in"
-          style={{ width: Math.max(12, Math.min(clipWidth * 0.45, (trIn.durationTicks / SECOND) * zoom)) }}
+          style={{ width: inWidth }}
           title={`入场转场: ${transitionCatalog[trIn.type].label}`}
         >
-          {clipWidth > 72 && transitionCatalog[trIn.type].label}
+          {inWidth >= 16 + 10 * transitionCatalog[trIn.type].label.length && transitionCatalog[trIn.type].label}
         </span>
       )}
       {trOut && (
         <span
           className="clip-tr out"
-          style={{ width: Math.max(12, Math.min(clipWidth * 0.45, (trOut.durationTicks / SECOND) * zoom)) }}
+          style={{ width: outWidth }}
           title={`退场转场: ${transitionCatalog[trOut.type].label}`}
         >
-          {clipWidth > 72 && transitionCatalog[trOut.type].label}
+          {outWidth >= 16 + 10 * transitionCatalog[trOut.type].label.length && transitionCatalog[trOut.type].label}
         </span>
       )}
       <span className="clip-name truncate">
@@ -704,8 +697,8 @@ const Segment = memo(function Segment({
           <span className="clip-length">{timecode(item.end - item.start, p.fps).slice(3)}</span>
         )}
       </span>
-      {badges.length > 0 && clipWidth > 44 && (
-        <span className="clip-badges" aria-hidden>
+      {badges.length > 0 && clipWidth - badgeLeft - badgeRight >= 34 && (
+        <span className="clip-badges" style={{ left: badgeLeft, right: badgeRight }} aria-hidden>
           {badges.slice(0, 3).map((b, idx) => (
             <span key={idx} className={'clip-badge ' + b.kind}>
               {b.text}
@@ -739,6 +732,8 @@ export function Timeline() {
   const zoomAnchorRef = useRef<{ timeAtCursor: number; pointerX: number } | null>(null)
   const mixerGestureRef = useRef<string | undefined>(undefined)
   const [menu, setMenu] = useState<ContextState>(null)
+  const copied = useEditor((s) => s.copiedStyle)
+  const categories = menu?.kind === 'clip' ? pasteCategories(copied, menu.clip) : []
   const [showMixer, setShowMixer] = useState(false)
   const [bounds, measure] = useState({ left: 0, width: 1500 })
   const dragging = useEditor((s) => s.draggingAsset)
@@ -942,7 +937,9 @@ export function Timeline() {
                 onPointerDown={(e) => selectArea(e, scroll.current!)}
               >
                 {!lane.clips.length && lane === p.tracks.main && (
-                  <span className="track-hint">拖入素材开始剪辑（右键可打开快捷菜单，Ctrl+滚轮缩放）</span>
+                  <span className="track-hint">
+                    拖入素材开始剪辑<span>（右键可打开快捷菜单，Ctrl+滚轮缩放）</span>
+                  </span>
                 )}
                 <Ghost lane={lane.id} zoom={zoom} />
                 {lane.clips
@@ -988,16 +985,16 @@ export function Timeline() {
               </>
             )}
             <button type="button" role="menuitem" onClick={() => { copyClipAttributes(menu.clip); closeMenu() }}>
-              <ClipboardCopy size={14} /> 复制样式属性
+              <ClipboardCopy size={14} /> {isAdjustmentLayer(menu.clip) ? '复制调色' : '复制样式属性'}
             </button>
-            {state().copiedStyle && !menu.lane.locked && (
+            {!!categories.length && !menu.lane.locked && (
               <>
                 <button type="button" role="menuitem" onClick={() => { pasteClipAttributes(menu.clip); closeMenu() }}>
-                  <ClipboardPaste size={14} /> 粘贴全部属性
+                  <ClipboardPaste size={14} /> {categories.length === 1 && categories[0] === 'color' ? '粘贴调色' : '粘贴全部属性'}
                 </button>
-                <button type="button" role="menuitem" onClick={() => { openPasteDialog([menu.clip]); closeMenu() }}>
+                {categories.length > 1 && <button type="button" role="menuitem" onClick={() => { openPasteDialog([menu.clip]); closeMenu() }}>
                   <ClipboardPaste size={14} /> 选择性粘贴属性…
-                </button>
+                </button>}
               </>
             )}
             {menu.clip.kind === 'video' && !menu.lane.locked && (
@@ -1049,7 +1046,8 @@ export function Timeline() {
                 ))}
               </div>
             )}
-            {menu.clip.kind !== 'audio' && menu.clip.kind !== 'effect' && !menu.lane.locked && (
+            {menu.clip.kind !== 'audio' && menu.clip.kind !== 'effect' && !menu.lane.locked &&
+              (!isAdjustmentLayer(menu.clip) || menu.clip.transitionIn) && (
               <button
                 type="button"
                 role="menuitem"

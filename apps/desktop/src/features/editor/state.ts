@@ -24,6 +24,7 @@ import {
   allClips,
   duration,
   frame,
+  isAdjustmentLayer,
   isGpuTransition,
   lanes,
   snapFrame,
@@ -36,11 +37,12 @@ import {
   type Project,
   type RecoveryInfo,
   type Scene,
+  type StudioResult,
   type PatchProposal,
   type TimelineOperation as Op,
 } from '@lumia/core-schema'
 import { loadShortcuts, matchAction, saveShortcuts, resetShortcuts, type ShortcutMap } from './shortcuts'
-import { flushQueue, restoreQueue } from './exportQueueState'
+import { flushQueue, restoreQueue, stopQueue } from './exportQueueState'
 
 declare global {
   interface Window {
@@ -100,6 +102,7 @@ interface State {
   pasteTargets?: string[]
   queueActive?: boolean
   recovery?: RecoveryInfo
+  restoring: boolean
   shortcuts: ShortcutMap
   productionTab?: 'multicam' | 'templates' | 'batch' | 'dubbing' | 'presenter'
 }
@@ -113,6 +116,14 @@ let messageTimer: number
 let important = false
 let saved = -1
 let pending = Promise.resolve(true)
+let recoveryTask: Promise<void> | undefined
+let switchingProject: Promise<OpenedProject> | undefined
+let finalizingClose = false
+
+function editBlocked() {
+  return state().restoring || !!switchingProject || finalizingClose
+}
+
 export function updateShortcuts(next: ShortcutMap) {
   saveShortcuts(next)
   set({ shortcuts: next })
@@ -124,7 +135,23 @@ export function restoreDefaultShortcuts() {
 }
 export function copyClipAttributes(item: Clip) {
   set({ copiedStyle: structuredClone(item) })
+  if (isAdjustmentLayer(item)) return notify('已复制调节图层的调色参数', 'ok')
   notify(item.kind === 'text' ? '已复制文字样式、变换与关键帧属性' : '已复制片段属性（变换 / 调色 / 特效 / 音频 / 关键帧）', 'ok')
+}
+
+export function pasteCategories(copied: Clip | undefined, target: Clip): PasteCategory[] {
+  if (!copied) return []
+  if (copied.kind === 'effect' || target.kind === 'effect')
+    return copied.kind === target.kind ? ['visual', 'keyframes'] : []
+  const audio = (copied.kind === 'audio' || copied.kind === 'video') &&
+    (target.kind === 'audio' || target.kind === 'video')
+  if (copied.kind === 'audio' || target.kind === 'audio') return audio ? ['audio'] : []
+  if (isAdjustmentLayer(copied) || isAdjustmentLayer(target)) return ['color']
+  return allPasteCategories.filter((category) => {
+    if (category === 'audio') return audio
+    if (category === 'text') return copied.kind === 'text' && target.kind === 'text'
+    return true
+  })
 }
 
 function pasteAttributes(target: Clip, copied: Clip, categories: Set<PasteCategory>) {
@@ -136,6 +163,8 @@ function pasteAttributes(target: Clip, copied: Clip, categories: Set<PasteCatego
   const transform = { ...target.transform }
   if (categories.has('transform') && target.kind !== 'audio' && copied.kind !== 'audio') {
     Object.assign(transform, copied.transform, { volume: target.transform.volume })
+    if (target.kind !== 'effect' && copied.kind !== 'effect')
+      next.stretch = copied.stretch && { ...copied.stretch }
   }
   next.transform = transform
   if (categories.has('keyframes') && target.kind !== 'audio' && copied.keyframes?.length) {
@@ -143,11 +172,11 @@ function pasteAttributes(target: Clip, copied: Clip, categories: Set<PasteCatego
     if (keys.length) next.keyframes = keys
   }
   if (target.kind !== 'audio' && target.kind !== 'effect' && copied.kind !== 'audio' && copied.kind !== 'effect') {
-    if (categories.has('color') && copied.filter) {
+    if (categories.has('color') && (copied.filter || isAdjustmentLayer(copied) || isAdjustmentLayer(target))) {
       next.filter = structuredClone(copied.filter)
-      next.localGrade = copied.localGrade
     }
     if (categories.has('visual')) {
+      if (copied.mask) next.localGrade = copied.localGrade
       for (const k of ['crop', 'blendMode', 'mask', 'chromaKey', 'flipH', 'flipV', 'enhance'] as const) {
         if (copied[k] !== undefined) next[k] = structuredClone(copied[k])
       }
@@ -187,19 +216,23 @@ export function pasteClipAttributes(target: Clip | Clip[], selectedCategories?: 
   const copied = state().copiedStyle
   if (!copied) return notify('请先复制一个片段的属性')
   const lockedIds = new Set(lanes(state().project.tracks).filter((l) => l.locked).map((l) => l.id))
-  const categories = new Set<PasteCategory>(selectedCategories?.length ? selectedCategories : allPasteCategories)
   const targets = (Array.isArray(target) ? target : [target]).filter((c) => !lockedIds.has(c.trackId))
   if (!targets.length) return notify('目标轨道已锁定')
-  const ops = targets
-    .filter((c) => (c.kind === 'effect') === (copied.kind === 'effect'))
-    .map((c) => pasteAttributes(c, copied, categories))
+  const ops = targets.flatMap((clip) => {
+    const categories = pasteCategories(copied, clip).filter((key) => !selectedCategories || selectedCategories.includes(key))
+    return categories.length ? [pasteAttributes(clip, copied, new Set(categories))] : []
+  })
   if (!ops.length) return notify('请选择与已复制属性匹配的片段')
   if (commit('粘贴片段属性', ops)) notify('已粘贴所选片段属性', 'ok')
 }
 
 export function openPasteDialog(targets: Clip[]) {
-  if (!state().copiedStyle) return notify('请先复制一个片段的属性')
-  set({ pasteTargets: targets.map((c) => c.id), modal: 'paste' })
+  const { copiedStyle, project } = state()
+  if (!copiedStyle) return notify('请先复制一个片段的属性')
+  const locked = new Set(lanes(project.tracks).filter((track) => track.locked).map((track) => track.id))
+  const compatible = targets.filter((clip) => !locked.has(clip.trackId) && pasteCategories(copiedStyle, clip).length)
+  if (!compatible.length) return notify('请选择可编辑且与已复制属性匹配的片段')
+  set({ pasteTargets: compatible.map((c) => c.id), modal: 'paste' })
 }
 
 export function notify(error: unknown, tone?: 'error' | 'ok') {
@@ -217,16 +250,24 @@ export function notify(error: unknown, tone?: 'error' | 'ok') {
   messageTimer = window.setTimeout(() => set({ message: undefined, messageTone: undefined }), 6000)
 }
 
-export function hydrateLoadedProject(result: OpenedProject) {
+function resetPersistence(result: OpenedProject) {
   restoreQueue(result, notify)
   clearTimeout(timer)
   clearTimeout(checkpointTimer)
   history = new History(result.project)
   saved = result.project.revision
   important = false
+  pending = Promise.resolve(true)
+  recoveryTask = undefined
+}
+
+export function hydrateLoadedProject(result: OpenedProject) {
+  resetPersistence(result)
   set({
     project: result.project,
     job: undefined,
+    queueActive: false,
+    restoring: false,
     copiedStyle: undefined,
     selected: [],
     tick: 0,
@@ -244,21 +285,83 @@ export function hydrateLoadedProject(result: OpenedProject) {
   if (result.missing.length) void window.lumia.restoreMedia(result.missing).catch(notify)
 }
 
-export async function acceptRecovery() {
-  const rec = state().recovery
-  if (!rec) return
+export async function switchProject(open: () => Promise<OpenedProject>) {
+  const { queueActive, job } = state()
+  if (editBlocked() || recoveryTask || queueActive || isBusy(job) || startingImports.size)
+    throw Error('请等待当前任务结束后再切换工程')
+  set({ playing: false })
+  switchingProject = Promise.resolve().then(open)
   try {
-    const result = await window.lumia.restoreRecovery(rec.project.id, rec.project.revision)
+    const result = await switchingProject
     hydrateLoadedProject(result)
-    if (!result.warning) notify('已从崩溃检查点恢复最近的编辑状态', 'ok')
-  } catch (error) {
-    notify(error)
+    return result
+  } finally {
+    switchingProject = undefined
   }
 }
 
-export async function dismissRecovery() {
-  set({ recovery: undefined })
-  await window.lumia.discardRecovery().catch(() => {})
+export function acceptRecovery() {
+  return decideRecovery('checkpoint')
+}
+
+export function dismissRecovery() {
+  return decideRecovery('discard')
+}
+
+export async function restoreSnapshot(name: string) {
+  if (state().modal !== 'storage') return
+  await decideRecovery({ snapshot: name })
+}
+
+type RecoveryAction = 'checkpoint' | 'discard' | { snapshot: string }
+
+async function decideRecovery(action: RecoveryAction) {
+  const { recovery, project, queueActive, job } = state()
+  if ((!recovery && typeof action === 'string') || recoveryTask || editBlocked()) return
+  if (action !== 'discard' && (queueActive || isBusy(job) || startingImports.size))
+    return notify('请等待当前任务结束后再恢复工程')
+  const session = history
+  recoveryTask = applyRecovery(action)
+  await recoveryTask
+  if (session !== history) return
+  recoveryTask = undefined
+  if (state().restoring) set({ restoring: false })
+  if (action !== 'discard' && state().project !== project) await saveNow()
+}
+
+async function applyRecovery(action: RecoveryAction) {
+  const session = history
+  const { recovery: rec, project } = state()
+  try {
+    if (action === 'discard') {
+      await window.lumia.discardRecovery()
+      if (state().recovery === rec) set({ recovery: undefined })
+      return
+    }
+    await flushQueue()
+    if (session !== history || state().recovery !== rec) return
+    const before = state().project
+    if (before !== project || (typeof action === 'object' && state().modal !== 'storage')) return
+    if (state().queueActive || isBusy(state().job) || startingImports.size || editBlocked())
+      return notify('请等待当前任务结束后再恢复工程')
+    // Read the selected backup before saving a dirty draft can rotate it out.
+    set({ restoring: true, playing: false })
+    const result = typeof action === 'object'
+      ? await window.lumia.restoreSnapshot(action.snapshot, saved === before.revision ? undefined : before)
+      : await window.lumia.restoreRecovery(rec!.project.id, rec!.project.revision)
+    if (session !== history) return
+    hydrateLoadedProject(result)
+    if (typeof action === 'object') notify(['已恢复到所选历史版本', result.warning].filter(Boolean).join('\n'), 'ok')
+    else if (!result.warning) notify('已从崩溃检查点恢复最近的编辑状态', 'ok')
+  } catch (error) {
+    if (session !== history) return
+    notify(error)
+    if (state().restoring && typeof action === 'object' && saved !== project.revision) {
+      important = true
+      set({ save: '保存失败' })
+      await window.lumia.checkpoint(project).catch(() => {})
+    }
+  }
 }
 
 export async function relinkMissingFolder() {
@@ -285,33 +388,56 @@ export async function relinkMissingFolder() {
 export function saveNow() {
   clearTimeout(timer)
   clearTimeout(checkpointTimer)
-  pending = pending.then(write)
+  const session = history
+  pending = pending.then(() => write(session))
   return pending
 }
-async function write() {
+async function write(session: History) {
   try {
-    const p = state().project
-    if (saved === p.revision) return true
-    set({ save: '保存中' })
-    const snapshot = important
-    important = false
-    await window.lumia.save(p, snapshot)
-    saved = p.revision
-    if (state().project.revision === saved) set({ save: '已保存' })
+    if (recoveryTask) await recoveryTask
+    while (session === history && saved !== state().project.revision) {
+      const p = state().project
+      set({ save: '保存中' })
+      const snapshot = important
+      important = false
+      await window.lumia.save(p, snapshot)
+      if (session !== history) return false
+      saved = p.revision
+    }
+    if (session !== history) return false
+    if (state().save !== '已保存') set({ save: '已保存' })
     return true
   } catch (error) {
+    if (session !== history) return false
     important = true
     set({ save: '保存失败' })
     notify(error)
+    // An immediate save cancels the debounce timer, so try to retain the edits here.
+    await checkpoint().catch(() => {})
     return false
   }
 }
+
+async function checkpoint() {
+  const session = history
+  if (recoveryTask) await recoveryTask
+  if (session !== history) return
+  const current = state().project
+  if (saved !== current.revision) await window.lumia.checkpoint(current)
+}
+
 function publish(project: Project, selected = state().selected) {
+  const recovery = state().recovery
+  if (recovery && project.revision <= recovery.project.revision) {
+    project = { ...project, revision: recovery.project.revision + 1 }
+    history.current = project
+  }
   const ids = new Set(allClips(project.tracks).map((c) => c.id))
   const selection = selected.filter((id) => ids.has(id))
   const changeScene = project.sceneId !== state().project.sceneId
   set({
     project,
+    recovery: undefined,
     selected: selection,
     save: '待保存',
     undo: history.canUndo,
@@ -322,14 +448,21 @@ function publish(project: Project, selected = state().selected) {
   })
   clearTimeout(timer)
   clearTimeout(checkpointTimer)
+  const session = history
   checkpointTimer = window.setTimeout(() => {
-    const current = state().project
-    if (saved !== current.revision) void window.lumia.checkpoint(current).catch(() => {})
+    if (session !== history) return
+    void checkpoint().catch((error) => {
+      if (session === history && saved !== state().project.revision) notify(error)
+    })
   }, 600)
   timer = window.setTimeout(() => void saveNow(), 2000)
 }
 export function commit(name: string, ops: Op[], selected?: string[], group?: string) {
   if (!ops.length) return false
+  if (editBlocked()) {
+    notify('工程正在切换、恢复或关闭，未应用这次编辑')
+    return false
+  }
   try {
     const p = history.commit(patch(state().project, name, ops), group)
     important ||= ops.some((op) => ['remove', 'removeAsset', 'switchScene', 'newScene', 'importScene', 'addScene', 'deleteScene', 'addAsset'].includes(op.type))
@@ -341,9 +474,11 @@ export function commit(name: string, ops: Op[], selected?: string[], group?: str
   }
 }
 export function changeHistory(reverse: boolean) {
+  if (editBlocked()) return
   if (reverse ? history.canUndo : history.canRedo) publish(reverse ? history.undo() : history.redo())
 }
 export function acceptAgent(change: PatchProposal) {
+  if (editBlocked()) throw Error('工程正在切换、恢复或关闭，未应用这次编辑')
   const next = history.commit(change, 'agent:' + change.id)
   important = true
   publish(next)
@@ -379,7 +514,7 @@ export async function splitScenes(clip: Extract<Clip, { kind: 'video' }>) {
   const { project } = state()
   try {
     const cuts = await window.lumia.detectScenes(clip.assetId, 0.32)
-    if (state().project !== project) throw Error('工程已更新，请重新检测镜头')
+    if (editBlocked() || state().project !== project) throw Error('工程已更新，请重新检测镜头')
     const ops = splitClipAtSourceTicks(project, clip, cuts)
     if (commit('智能镜头分割', ops)) notify(`已自动拆分为 ${ops.length} 个镜头`, 'ok')
   } catch (error) {
@@ -473,27 +608,35 @@ interface PendingSticker {
 }
 const pendingStickers = new Map<string, PendingSticker>()
 const earlyImports = new Map<string, Job>()
-let startingImports = 0
+const startingImports = new Set<Promise<unknown>>()
+
+async function trackImport<T>(request: Promise<T>) {
+  startingImports.add(request)
+  try {
+    return await request
+  } finally {
+    startingImports.delete(request)
+    if (!startingImports.size) {
+      for (const job of earlyImports.values()) finishImport(job)
+      earlyImports.clear()
+    }
+  }
+}
 
 // The terminal IPC event can precede the reply containing the new job id.
-async function registerSticker(request: Promise<string | null>, sticker: PendingSticker) {
-  startingImports++
-  try {
-    const id = await request
+function registerImport(request: Promise<string | null>, register: (id: string) => void) {
+  return trackImport(request.then((id) => {
     if (!id) return
-    pendingStickers.set(id, sticker)
+    register(id)
     const early = earlyImports.get(id)
     if (early) {
       earlyImports.delete(id)
       finishImport(early)
     }
-  } finally {
-    startingImports--
-    if (!startingImports) {
-      for (const job of earlyImports.values()) finishImport(job)
-      earlyImports.clear()
-    }
-  }
+  }))
+}
+function registerSticker(request: Promise<string | null>, sticker: PendingSticker) {
+  return registerImport(request, (id) => pendingStickers.set(id, sticker))
 }
 function stickerContext(project: Project, at: number) {
   return { projectId: project.id, sceneId: project.sceneId, revision: project.revision, at }
@@ -619,13 +762,26 @@ export async function compound(refresh = false) {
     commit('创建复合片段', [...ops, ...additions], additions.flatMap((op) => op.type === 'insert' ? [op.clip.id] : []))
   } catch (error) { notify(error) }
 }
+export async function importLink(run: () => Promise<StudioResult>) {
+  const { job, queueActive } = state()
+  if (editBlocked() || queueActive || isBusy(job) || startingImports.size) throw Error('请等待当前任务完成')
+  const session = history
+  // The job event commits the asset, even if the user has already closed the import panel.
+  const { media } = await trackImport(run())
+  if (!media) return false
+  if (session !== history || !state().project.assets.some((asset) => asset.hash === media.hash))
+    throw Error('素材未能加入当前工程，请检查原工程的 media 目录')
+  return true
+}
+
 export async function importMedia(files: File[] = [], drop?: TimelineDrop) {
   const { project, job } = state()
-  if (isBusy(job)) return notify('请等待当前任务完成')
+  if (editBlocked() || isBusy(job) || startingImports.size) return notify('请等待当前任务完成')
   set({ modal: null })
   try {
-    const id = await window.lumia.importMedia(files, project.settings.proxy)
-    if (id && drop) pendingDrops.set(id, { ...drop, sceneId: project.sceneId })
+    await registerImport(window.lumia.importMedia(files, project.settings.proxy), (id) => {
+      if (drop) pendingDrops.set(id, { ...drop, sceneId: project.sceneId })
+    })
   } catch (error) {
     notify(error)
   }
@@ -656,9 +812,9 @@ export function nudgeSelection(frames: number) {
   commit('微移片段', targets.map((c) => replace({ ...c, start: c.start + delta, end: c.end + delta })))
 }
 export function shortcut(e: KeyboardEvent) {
-  const { modal, project: p, tick, shortcuts } = state()
-  if (modal) return
-  if (document.querySelector('.studio, .context-menu:popover-open')) return
+  const { modal, project: p, tick, shortcuts, restoring } = state()
+  if (modal || restoring) return
+  if (document.querySelector('.studio, .context-menu:popover-open, .project-tools:popover-open')) return
   const matched = matchAction(e, shortcuts ?? loadShortcuts())
   if (!matched) return
   if (matched.action === 'save') {
@@ -813,9 +969,7 @@ function applySticker(
 
 export async function initialize(flushWorkspace?: () => Promise<unknown>) {
   const result = await window.lumia.open()
-  restoreQueue(result, notify)
-  history = new History(result.project)
-  saved = result.project.revision
+  resetPersistence(result)
   set({
     project: result.project,
     selected: [],
@@ -828,6 +982,8 @@ export async function initialize(flushWorkspace?: () => Promise<unknown>) {
     zoom: 84,
     save: '已保存',
     mediaVersion: 0,
+    queueActive: false,
+    restoring: false,
     missing: result.missing,
     recovery: result.recovery,
     shortcuts: loadShortcuts(),
@@ -836,7 +992,7 @@ export async function initialize(flushWorkspace?: () => Promise<unknown>) {
   window.lumia.onJob((job) => {
     set({ job })
     if (job.kind !== 'import' || isBusy(job)) return
-    if (startingImports && !pendingStickers.has(job.id)) {
+    if (startingImports.size && !pendingStickers.has(job.id) && !pendingDrops.has(job.id)) {
       earlyImports.set(job.id, job)
       return
     }
@@ -845,11 +1001,32 @@ export async function initialize(flushWorkspace?: () => Promise<unknown>) {
   window.lumia.onClose(async () => {
     if (document.activeElement instanceof HTMLElement) document.activeElement.blur()
     set({ playing: false })
-    const [workspace, project, queue] = await Promise.allSettled([flushWorkspace?.(), saveNow(), flushQueue()])
+    if (earlyImports.size) await Promise.allSettled(startingImports)
+    if (switchingProject) await switchingProject.catch(() => {})
+    if (recoveryTask) await recoveryTask
+    const [workspace, project, queue] = await Promise.allSettled([
+      Promise.resolve().then(flushWorkspace), saveNow(), stopQueue(),
+    ])
     if (workspace.status === 'rejected') notify(workspace.reason)
     let ok = workspace.status === 'fulfilled' && project.status === 'fulfilled' && project.value && queue.status === 'fulfilled'
-    while (ok && saved !== state().project.revision) ok = await saveNow()
-    await window.lumia.closeReady(ok)
+    // The workspace can still be saving when the queue first drains, and vice versa.
+    while (ok) {
+      try {
+        await flushQueue()
+      } catch (error) {
+        notify(error)
+        ok = false
+        break
+      }
+      if (saved === state().project.revision) break
+      ok = await saveNow()
+    }
+    finalizingClose = true
+    try {
+      await window.lumia.closeReady(ok)
+    } finally {
+      finalizingClose = false
+    }
   })
   window.addEventListener('keydown', shortcut)
   await window.lumia.ready()

@@ -1,7 +1,8 @@
 import { amber, blue, green, red, violet, gray, grayDark } from '@radix-ui/colors'
-import type { CanvasSize, Clip, CubeLut, Project, Still, TextClip } from '@lumia/core-schema'
-import { isSubtitle, karaokeStops, lanes, mouthAt } from '@lumia/core-schema'
+import type { CanvasSize, Clip, CubeLut, Project, Still, TextClip, TextRange } from '@lumia/core-schema'
+import { isAdjustmentLayer, isSubtitle, karaokeStops, lanes, mouthAt, textBoundaries } from '@lumia/core-schema'
 import { keywordRanges, pictureLayout } from '@lumia/editor-core'
+import { layoutTextLines } from './textLayout'
 import { bubbleBounds, bubbleImage, imageBounds, imageBubble } from './bubbles'
 import { paintPresenter } from './presenter'
 import { pictureRenderer } from '../../../shared/picture'
@@ -45,42 +46,12 @@ function scaleFactor(size: CanvasSize) {
   return Math.min(size.width, size.height) / 1080
 }
 
-function setFont(ctx: CanvasRenderingContext2D, clip: TextClip, px: number, k: number) {
-  const family = clip.fontFamily || fontFamily
-  ctx.font = (clip.bold ? '700 ' : '400 ') + px + 'px "' + family + '", "' + fontFamily + '", sans-serif'
-  ctx.letterSpacing = (clip.letterSpacing ?? 0) * k + 'px'
-}
-
-const graphemes = new Intl.Segmenter('zh', { granularity: 'grapheme' })
 const measure = document.createElement('canvas').getContext('2d')!
 
 function textLayout(ctx: CanvasRenderingContext2D, clip: TextClip, size: CanvasSize) {
   const k = scaleFactor(size)
-  const px = Math.round(clip.fontSize * k)
-  setFont(ctx, clip, px, k)
+  const { lines, width, height, px } = layoutTextLines(ctx, clip, k, size.width, fontFamily)
   const image = clip.bubble?.template === 'image'
-  const maxWidth = image ? (size.width * 0.94 - px) / 1.45 : size.width * 0.94 - (clip.bubble ? 2.6 * px : 0)
-  const lines: { text: string; from: number; width: number }[] = []
-  let from = 0
-  for (const paragraph of clip.text.split('\n')) {
-    let line = paragraph
-    if (clip.bubble && ctx.measureText(line).width > maxWidth) {
-      line = ''
-      for (const { segment } of graphemes.segment(paragraph)) {
-        if (line && ctx.measureText(line + segment).width > maxWidth) {
-          lines.push({ text: line, from, width: ctx.measureText(line).width })
-          from += line.length
-          line = ''
-        }
-        line += segment
-      }
-    }
-    lines.push({ text: line, from, width: ctx.measureText(line).width })
-    from += line.length + 1
-  }
-  const width = Math.min(maxWidth, Math.max(...lines.map((line) => line.width)))
-  const lineStep = px * (clip.lineHeight ?? 1.25)
-  const height = lines.length * lineStep
   const measureBubble = image ? imageBounds : bubbleBounds
   const bounds = clip.bubble
     ? measureBubble(Math.max(width, px * 2.5), height, px)
@@ -91,7 +62,7 @@ function textLayout(ctx: CanvasRenderingContext2D, clip: TextClip, size: CanvasS
   // Translated captions sit lower than the primary line. Fit both inside the frame.
   const availableHeight = size.height * (isSubtitle(clip) ? Math.max(0.1, 0.99 - 2 * Math.abs(clip.transform.y)) : 0.94)
   const fit = clip.bubble ? Math.min(1, availableHeight / bounds.height, size.width * 0.98 / bounds.width) : 1
-  return { lines, width, px, lineStep, bounds, fit }
+  return { lines, width, height, px, bounds, fit }
 }
 
 export function layerSize(clip: Clip, p: Project) {
@@ -144,9 +115,21 @@ function paintText(
   k: number,
   tick?: number,
 ) {
-  const { lines, width, lineStep, px } = layout
+  const { lines, width, height } = layout
   const ranges = wordRanges(clip, tick)
   const keywords = keywordRanges(clip)
+  const breaks = new Set<number>()
+  if (ranges.length || keywords.length) {
+    // Older timed words and partial keyword matches can cut a grapheme.
+    const edges = textBoundaries(clip.text)
+    for (const range of [...ranges, ...keywords]) {
+      range.from = edges.findLast((at) => at <= range.from)!
+      range.to = edges.find((at) => at >= range.to)!
+      breaks.add(range.from)
+      breaks.add(range.to)
+    }
+  }
+  const offsets = [...breaks].sort((a, b) => a - b)
   const fill = resolveColor(clip)
   const highlight = clip.karaoke?.highlightColor ?? '#FFE600'
   const mode = clip.karaoke?.mode ?? 'classic'
@@ -155,43 +138,76 @@ function paintText(
   ctx.lineJoin = 'round'
   ctx.lineWidth = (clip.strokeWidth ?? 0) * 2 * k
   ctx.strokeStyle = clip.strokeColor ?? '#000000'
-  for (const [i, line] of lines.entries()) {
-    const y = (i - (lines.length - 1) / 2) * lineStep
+  let top = -height / 2
+  for (const line of lines) {
     const w = Math.min(line.width, width)
     const x = { left: -width / 2, center: -w / 2, right: width / 2 - w }[clip.align]
     ctx.save()
-    ctx.translate(x, y)
+    ctx.translate(x, top + line.height / 2)
+    top += line.height
     if (line.width > w) ctx.scale(w / line.width, 1)
-    let ink: string | CanvasGradient = fill
-    if (clip.gradientColor) {
-      ink = ctx.createLinearGradient(0, -px * 0.45, 0, px * 0.45)
-      ink.addColorStop(0, fill)
-      ink.addColorStop(1, clip.gradientColor)
+
+    // A word may straddle several sizes or colors. Keep one transform and
+    // highlight box for the entire visible portion of that word on this line.
+    const active = new Map<TextRange, { left: number; right: number; px: number }>()
+    const fragments = []
+    for (const part of line.parts) {
+      ctx.font = part.font
+      const cuts = offsets.filter((at) => at > part.from && at < part.to)
+      let start = part.from
+      let left = part.left
+      for (const end of [...cuts, part.to]) {
+        const right = part.left + (end === part.to ? part.width : ctx.measureText(clip.text.slice(part.from, end)).width)
+        const contains = (r: TextRange) => start >= r.from && start < r.to
+        const word = ranges.find((r) => r.active && contains(r)) ?? ranges.find(contains)
+        if (word?.active) {
+          const box = active.get(word)
+          if (box) {
+            box.right = right
+            box.px = Math.max(box.px, part.px)
+          } else active.set(word, { left, right, px: part.px })
+        }
+        fragments.push({ part, word, keyword: keywords.some(contains), text: clip.text.slice(start, end), left })
+        start = end
+        left = right
+      }
     }
-    const draw = (start: number, end: number, color: string | CanvasGradient, active = false) => {
-      if (start >= end) return
-      const text = line.text.slice(start, end)
-      const left = ctx.measureText(line.text.slice(0, start)).width
-      ctx.save()
-      if (active && (mode === 'block' || mode === 'underline')) {
-        const block = mode === 'block'
-        ctx.fillStyle = highlight
+    if (mode === 'block' || mode === 'underline') {
+      const block = mode === 'block'
+      ctx.fillStyle = highlight
+      for (const { left, right, px } of active.values()) {
         ctx.beginPath()
-        ctx.roundRect(left - px * .035, block ? -px * .57 : px * .52, ctx.measureText(text).width + px * .07,
+        ctx.roundRect(left - px * .035, block ? -px * .57 : px * .52, right - left + px * .07,
           block ? px * 1.14 : px * .08, px * .09)
         ctx.fill()
       }
-      if (active && (mode === 'classic' || mode === 'active')) {
-        const center = left + ctx.measureText(text).width / 2
-        ctx.translate(center, mode === 'active' ? -px * .12 : 0)
+    }
+    for (const { part, word, keyword, text, left } of fragments) {
+      if (mode === 'type' && word?.future) continue
+      const box = word && active.get(word)
+      ctx.save()
+      ctx.font = part.font
+      if (box && (mode === 'classic' || mode === 'active')) {
+        const center = (box.left + box.right) / 2
+        ctx.translate(center, mode === 'active' ? -box.px * .12 : 0)
         ctx.scale(1.12, 1.12)
         ctx.translate(-center, 0)
       }
+      let color: string | CanvasGradient = part.hexColor ?? fill
+      if (!part.hexColor && keyword && clip.keywords) color = clip.keywords.color
+      else if (!part.hexColor && clip.gradientColor) {
+        color = ctx.createLinearGradient(0, -part.px * .45, 0, part.px * .45)
+        color.addColorStop(0, fill)
+        color.addColorStop(1, clip.gradientColor)
+      }
+      if (mode === 'classic' && word && !word.future && (word.active || (!keyword && !part.hexColor))) color = highlight
+      if ((mode === 'active' || mode === 'focus') && word?.active) color = highlight
+      ctx.globalAlpha = mode === 'focus' && !word?.active ? .38 : 1
       ctx.fillStyle = color
       if (clip.shadowBlur) {
         ctx.save()
-        ctx.shadowColor = active ? highlight.slice(0, 7) + 'aa' : (clip.shadowColor ?? '#000000cc')
-        ctx.shadowBlur = (active ? Math.max(10, clip.shadowBlur) : clip.shadowBlur) * k
+        ctx.shadowColor = box ? highlight.slice(0, 7) + 'aa' : (clip.shadowColor ?? '#000000cc')
+        ctx.shadowBlur = (box ? Math.max(10, clip.shadowBlur) : clip.shadowBlur) * k
         ctx.shadowOffsetX = 3 * k
         ctx.shadowOffsetY = 3 * k
         ctx.fillText(text, left, 0)
@@ -200,24 +216,6 @@ function paintText(
       if (clip.strokeWidth) ctx.strokeText(text, left, 0)
       ctx.fillText(text, left, 0)
       ctx.restore()
-    }
-    const breaks = new Set([line.from, line.from + line.text.length])
-    for (const { from, to } of [...ranges, ...keywords]) {
-      if (from > line.from && from < line.from + line.text.length) breaks.add(from)
-      if (to > line.from && to < line.from + line.text.length) breaks.add(to)
-    }
-    const offsets = [...breaks].sort((a, b) => a - b)
-    for (let j = 1; j < offsets.length; j++) {
-      const at = offsets[j - 1]
-      const word = ranges.find((range) => at >= range.from && at < range.to)
-      const keyword = keywords.some((range) => at >= range.from && at < range.to)
-      let color = ink
-      if (keyword && clip.keywords) color = clip.keywords.color
-      if (mode === 'type' && word?.future) continue
-      if (mode === 'classic' && word && !word.future && (!keyword || word.active)) color = highlight
-      if ((mode === 'active' || mode === 'focus') && word?.active) color = highlight
-      ctx.globalAlpha = mode === 'focus' && !word?.active ? .38 : 1
-      draw(at - line.from, offsets[j] - line.from, color, word?.active)
     }
     ctx.restore()
   }
@@ -295,7 +293,7 @@ async function paintContent(
     return
   }
   if (!layout) return
-  const { bounds, fit, px } = layout
+  const { bounds, fit } = layout
   if (bubble) {
     const width = Math.ceil(bounds.width * fit)
     const height = Math.ceil(bounds.height * fit)
@@ -307,7 +305,7 @@ async function paintContent(
     ctx.fill()
   }
   ctx.scale(fit, fit)
-  setFont(ctx, clip, px, k)
+  ctx.letterSpacing = (clip.letterSpacing ?? 0) * k + 'px'
   paintText(ctx, clip, layout, k, tick)
 }
 
@@ -412,7 +410,7 @@ export async function renderLayers(p: Project, signal?: AbortSignal): Promise<St
   const encoder = layerEncoder(signal)
   try {
     for (const clip of lanes(p.tracks).filter((lane) => !lane.hidden).flatMap((lane) => lane.clips)) {
-      if (clip.kind !== 'text' && clip.kind !== 'shape') continue
+      if ((clip.kind !== 'text' && clip.kind !== 'shape') || isAdjustmentLayer(clip)) continue
       signal?.throwIfAborted()
       layers.push(await renderGraphic(clip, p.canvas, canvas, signal, encoder.encode))
     }

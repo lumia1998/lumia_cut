@@ -215,6 +215,92 @@ test('unified editor API supports spatial bounds, preview_frame, Hindsight memor
   }
 })
 
+test('current and saved templates rotate eligible media, respect explicit mapping and protect multi-column text', async () => {
+  const mcp = new Mcp('.', () => {})
+  const [a, short, b, c] = ['a', '0', 'b', 'c'].map((id): MediaAsset => ({
+    kind: 'video', id, hash: id.repeat(64), name: id + '.mp4', sourcePath: id + '.mp4',
+    durationTicks: (id === '0' ? 1 : 6) * SECOND, width: 1280, height: 720, hasAudio: true,
+  }))
+  let p = createProject('多列成片')
+  p = apply(p, patch(p, '导入', [a, short, b, c].map((asset) => ({ type: 'addAsset', asset }))))
+  p = apply(p, patch(p, '视频', insert(p, a, 0, undefined, 4 * SECOND)))
+  p = apply(p, patch(p, '标题', insert(p, 'text', 0, undefined, SECOND)))
+  p = apply(p, patch(p, '副标题', insert(p, 'text', SECOND, undefined, SECOND)))
+  const template = saveSceneTemplate(p, '文案模板')
+  mcp.loadTemplates = async () => [{ id: 'tpl', savedAt: new Date().toISOString(), template }]
+  const slots = allClips(template.scene.tracks).filter((clip) => clip.kind === 'text')
+  mcp.privacy = () => ({ shareTranscript: false, shareSkill: false, shareFrames: false })
+  const list = async () => await mcp.call('list_templates', {}, p) as { textSlots: { id: string; text?: string }[] }[]
+  const [privateItem] = await list()
+  expect(privateItem.textSlots).toEqual(slots.map(({ id }) => ({ id })))
+  expect(privateItem).not.toHaveProperty('name')
+  expect(privateItem).toHaveProperty('sources', [{ id: a.id, kind: 'video' }])
+  await expect(mcp.call('propose_apply_template', { templateId: 'tpl', replacements: { [a.id]: short.id } }, p))
+    .rejects.toThrow(/^0 时长不足/)
+  mcp.privacy = () => ({ shareTranscript: true, shareSkill: false, shareFrames: false })
+  const [shared] = await list()
+  expect(shared.textSlots).toEqual(slots.map(({ id, text }) => ({ id, text })))
+  expect(shared).toMatchObject({ name: template.scene.name, sources: template.sources })
+  for (const templateId of [undefined, 'tpl']) {
+    const result = await mcp.call('propose_batch_scenes', { templateId, copies: ['A\t甲', 'B', 'C\t'] }, p)
+    const scenes = apply(p, proposal.parse(result)).otherScenes
+    expect(scenes.map((s) => s.tracks.main.clips[0])).toMatchObject([a, b, c].map(({ id }) => ({ assetId: id })))
+    const text = scenes.map((s) => allClips(s.tracks).filter((clip) => clip.kind === 'text').map((clip) => clip.text))
+    expect(text).toEqual([['A', '甲'], ['B', slots[1].text], ['C', '']])
+    await expect(mcp.call('propose_batch_scenes', { templateId, copies: ['A\tB\tC'] }, p)).rejects.toThrow('文字变量')
+    await expect(mcp.call('propose_batch_scenes', { templateId, copies: ['A'.repeat(501)] }, p)).rejects.toThrow('500')
+  }
+  const explicit = await mcp.call('propose_apply_template', { templateId: 'tpl', replacements: { [a.id]: c.id } }, p)
+  expect(apply(p, proposal.parse(explicit)).otherScenes[0].tracks.main.clips[0]).toMatchObject({ assetId: c.id })
+  await expect(mcp.call('propose_apply_template', { templateId: 'tpl', replacements: { [a.id]: short.id } }, p)).rejects.toThrow('时长不足')
+})
+
+test('fidelity excludes music and inaudible effects, and reports an unscored profile explicitly', async () => {
+  const mcp = new Mcp('.', () => {})
+  const manifest = readManifest({
+    schemaVersion: 1, id: 'empty_skill', name: '未设目标', version: '1.0.0',
+    summary: '', revision: 1, evidenceIds: [], defaults: { fontFamily: 'OPPO Sans' },
+  })
+  mcp.studio = {
+    skills: { attached: manifest, load: async () => ({ manifest, markdown: '', index: [] }) },
+  } as unknown as Studio
+  const video: MediaAsset = {
+    kind: 'video', id: uid(), name: '镜头', hash: '1'.repeat(64), sourcePath: 'shot.mp4',
+    hasAudio: false, width: 1280, height: 720, durationTicks: 5 * SECOND,
+  }
+  const music: MediaAsset = {
+    kind: 'audio', id: uid(), name: '背景音乐', hash: '2'.repeat(64), sourcePath: 'music.wav',
+    hasAudio: true, durationTicks: 30 * SECOND,
+  }
+  const effect: MediaAsset = { ...music, id: uid(), name: '短音效', hash: '3'.repeat(64), sourcePath: 'hit.wav', durationTicks: SECOND }
+  const base = createProject('试听')
+  const p = apply(base, patch(base, '素材与配乐', [
+    { type: 'addAsset', asset: video }, { type: 'addAsset', asset: music }, { type: 'addAsset', asset: effect },
+    ...insert(base, video, 0), ...insert(base, music, 0),
+  ]))
+  const score = (project: typeof p) => mcp.call('evaluate_style_fidelity', {}, project)
+  expect(await score(p)).toMatchObject({
+    overallScore: null, scoredDimensions: 0, metrics: { actualMeanShotSeconds: 5, sfxClips: 0 },
+  })
+  const attached = proposal.parse(mcp.call('propose_attach_sfx', { assetId: effect.id, at: SECOND }, p))
+  const mixed = apply(p, attached)
+  expect(await score(mixed)).toMatchObject({ metrics: { sfxClips: 1 } })
+  for (const override of [{ muted: true }, { hidden: true }, { gain: 0 }]) {
+    const changed = structuredClone(mixed)
+    const track = changed.tracks.audio.find((t) => t.clips.some((c) => c.kind === 'audio' && c.sfx))!
+    Object.assign(track, override)
+    expect(await score(changed)).toMatchObject({ metrics: { sfxClips: 0 } })
+  }
+  const soloMusic = structuredClone(mixed)
+  const musicTrack = soloMusic.tracks.audio.find((t) => t.clips.some((c) => c.kind === 'audio' && c.assetId === music.id))!
+  musicTrack.solo = true
+  expect(await score(soloMusic)).toMatchObject({ metrics: { sfxClips: 0 } })
+  const silent = structuredClone(mixed)
+  const sfx = allClips(silent.tracks).find((c) => c.kind === 'audio' && c.sfx)!
+  sfx.transform.volume = 0
+  expect(await score(silent)).toMatchObject({ metrics: { sfxClips: 0 } })
+})
+
 test('pixel color fingerprint fitting and v9 production/style unified API tools work end-to-end', async () => {
   expect(fitColorFingerprint({ meanLum: 0.48, stdLum: 0.28, meanSat: 0.02, warmth: 0, greenBias: 0, edgeDrop: 0.15 }).preset).toBe('bw')
   const warmFp = fitColorFingerprint({ meanLum: 0.56, stdLum: 0.25, meanSat: 0.42, warmth: 24, greenBias: -4, edgeDrop: 0.04 })
@@ -269,7 +355,11 @@ test('pixel color fingerprint fitting and v9 production/style unified API tools 
     savedAt: new Date().toISOString(),
     template: saveSceneTemplate(p, '标准口播模板'),
   }
-  mcp.loadTemplates = async () => [savedTpl]
+  const selections: unknown[] = []
+  mcp.loadTemplates = async (selection) => {
+    selections.push(selection)
+    return [savedTpl]
+  }
   const list = await mcp.call('list_templates', {}, p) as { id: string; textSlots: { id: string }[] }[]
   expect(list).toHaveLength(1)
   const appliedTpl = proposal.parse(await mcp.call('propose_apply_template', {
@@ -285,6 +375,8 @@ test('pixel color fingerprint fitting and v9 production/style unified API tools 
     namePrefix: '批量',
   }, p))
   expect(apply(p, batched).otherScenes).toHaveLength(3)
+  const expected = { templateId: savedTpl.id, projectId: p.id }
+  expect(selections).toEqual([undefined, expected, expected])
 
   // Style apply + fidelity evaluation APIs
   const manifest = readManifest({
@@ -349,6 +441,33 @@ test('modular MCP registry exposes Phase 3 magnetic, per-property keyframe, pen 
   p = apply(p, magCfg)
   expect(p.settings.magnetic).toBe(true)
   expect(allClips(p.tracks).find((c) => c.id === t1.id)?.unlinked).toBe(true)
+
+  const move = { clipIds: [m1.id, m2.id], deltaTicks: SECOND }
+  const moved = apply(p, proposal.parse(mcp.call('propose_move', move, p)))
+  expect(moved.tracks.main.clips.map((c) => c.start)).toEqual([SECOND, 4 * SECOND])
+  expect(moved.tracks.overlay[0].clips.map((c) => c.start)).toEqual([SECOND / 2, 4.5 * SECOND])
+  const locked = structuredClone(p)
+  locked.tracks.overlay[0].locked = true
+  const lockedMove = apply(locked, proposal.parse(mcp.call('propose_move', move, locked)))
+  expect(lockedMove.tracks.overlay[0].clips).toEqual(locked.tracks.overlay[0].clips)
+  const linked = structuredClone(moved)
+  linked.settings.magnetic = false
+  linked.tracks.main.clips[0].linkId = linked.tracks.overlay[0].clips[0].linkId = 'common'
+  const shift = { clipIds: [m1.id], start: 0, newTrack: true }
+  const linkedMove = apply(linked, proposal.parse(mcp.call('propose_move', shift, linked)))
+  expect(allClips(linkedMove.tracks).find((c) => c.id === t1.id)).toMatchObject({ start: 0, trackId: t1.trackId })
+  expect(allClips(linkedMove.tracks).find((c) => c.id === m1.id)?.start).toBe(SECOND / 2)
+  expect(() => mcp.call('propose_move', { clipIds: [m2.id, 'missing'], start: 0 }, p)).toThrow('未找到')
+  const lifted = apply(p, proposal.parse(mcp.call('propose_move', { ...move, newTrack: true }, p)))
+  const videoTracks = lifted.tracks.overlay.filter((lane) => lane.kind === 'video')
+  expect(videoTracks).toHaveLength(1)
+  expect(videoTracks[0].clips.map((c) => [c.id, c.start])).toEqual([[m1.id, SECOND], [m2.id, 4 * SECOND]])
+  expect(lifted.tracks.overlay.find((lane) => lane.id === t2.trackId)?.clips[1].start).toBe(4.5 * SECOND)
+  const returned = apply(lifted, proposal.parse(mcp.call('propose_move', { ...move, trackId: p.tracks.main.id }, lifted)))
+  expect(returned.tracks.main.clips.map((clip) => clip.id)).toEqual([m1.id, m2.id])
+  expect(() => mcp.call('propose_move', { ...move, trackId: 'missing' }, p)).toThrow('未找到目标轨道')
+  expect(() => mcp.call('propose_move', { ...move, trackId: t1.trackId }, p)).toThrow('类型不匹配')
+  expect(() => mcp.call('propose_move', { ...move, trackId: t1.trackId }, locked)).toThrow('目标轨道已锁定')
 
   // Magnetic delete respects unlinked t1 and pulls t2 + m2 left
   const magDel = proposal.parse(mcp.call('propose_magnetic_delete', { clipIds: [m1.id] }, p))

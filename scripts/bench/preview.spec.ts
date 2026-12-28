@@ -78,12 +78,12 @@ for (const height of motion ? [1080] : [1080, 720]) {
         const display = screen.getDisplayMatching(win.getBounds())
         return { rate: display.displayFrequency, bounds: display.bounds, gpu: app.getGPUFeatureStatus() }
       })
-      if (height === 720) {
-        await button(page, '项目设置').click()
-        await page.getByLabel('画布').selectOption('720')
-        await page.getByLabel('新导入素材的代理').selectOption('720')
-        await button(page, '保存设置').click()
-      }
+      const targetFps = uncapped ? 60 : Math.min(60, display.rate || 60)
+      await button(page, '项目设置').click()
+      await page.getByLabel('画布比例与分辨率').selectOption('16:9-' + height)
+      await page.getByLabel('新导入素材的代理').selectOption(String(height))
+      await page.getByLabel('帧率').selectOption('60')
+      await button(page, '保存设置').click()
       await loadAssets(app, page, [video, audio])
       await button(page, '添加 测试 片段.mp4').click()
       await button(page, '添加 静音.wav').click()
@@ -119,12 +119,13 @@ for (const height of motion ? [1080] : [1080, 720]) {
           const quality = player.getVideoPlaybackQuality()
           const from = performance.now()
           let last = from
-          let displayed = 0
+          const mediaStart = player.currentTime
+          let displayed: number | undefined
           let frames = 0
           const fps = await new Promise<number>((resolve, reject) => {
             const timeout = setTimeout(() => reject(Error('预览未能持续出帧')), 13500)
             const collect: VideoFrameRequestCallback = (now, meta) => {
-              if (!displayed) displayed = meta.presentedFrames - 1
+              displayed ??= meta.presentedFrames - 1
               const count = meta.presentedFrames - displayed
               if (now - last >= 990) {
                 samples.push(((count - frames) * 1000) / (now - last))
@@ -141,8 +142,9 @@ for (const height of motion ? [1080] : [1080, 720]) {
           const final = player.getVideoPlaybackQuality()
           const decoded = final.totalVideoFrames - quality.totalVideoFrames
           const dropped = final.droppedVideoFrames - quality.droppedVideoFrames
+          const mediaRate = (player.currentTime - mediaStart) * 1000 / (performance.now() - from)
           document.querySelector<HTMLButtonElement>('.play')!.click()
-          return { fps, latencyMs, samples, decoded, dropped, dropRate: dropped / decoded }
+          return { fps, latencyMs, samples, decoded, dropped, dropRate: dropped / decoded, mediaRate }
         }),
       ])
       const resources = await app.evaluate(({ app }) =>
@@ -157,7 +159,7 @@ for (const height of motion ? [1080] : [1080, 720]) {
       )
       const output = join(dir, 'benchmark.mp4')
       await selectOutput(app, output)
-      await button(page, 'Export').click()
+      await button(page, '导出').click()
       const begin = Date.now()
       await button(page, '开始导出').click()
       await verifyExport(page)
@@ -166,7 +168,7 @@ for (const height of motion ? [1080] : [1080, 720]) {
         media(
           [
             '-show_entries',
-            'stream=codec_name,duration,nb_frames:stream_tags=encoder',
+            'stream=codec_type,codec_name,width,height,duration,nb_frames,avg_frame_rate:stream_tags=encoder',
             '-of',
             'json',
             output,
@@ -179,6 +181,7 @@ for (const height of motion ? [1080] : [1080, 720]) {
         device,
         display,
         uncapped,
+        targetFps,
         gpu,
         ffmpeg: media(['-version']).split('\n')[0],
         height,
@@ -192,8 +195,13 @@ for (const height of motion ? [1080] : [1080, 720]) {
       }
       console.log({ height, uncapped, rate: display.rate, stats, exportMs })
       await writeFile(info.outputPath('report.json'), JSON.stringify(report, null, 2))
-      expect(stats.fps).toBeGreaterThanOrEqual(59)
-      expect(stats.samples.every((f) => f >= 55)).toBe(true)
+      expect(stats.mediaRate).toBeCloseTo(1, 1)
+      expect(stats.fps).toBeGreaterThanOrEqual(targetFps - 1)
+      expect(stats.samples.length).toBeGreaterThanOrEqual(9)
+      expect(Math.min(...stats.samples)).toBeGreaterThanOrEqual(targetFps * 55 / 60)
+      expect(probe.streams).toContainEqual(expect.objectContaining({
+        codec_type: 'video', height, nb_frames: '720', avg_frame_rate: '60/1',
+      }))
     } finally {
       await app.close()
     }

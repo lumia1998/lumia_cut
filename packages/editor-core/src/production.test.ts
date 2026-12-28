@@ -5,6 +5,7 @@ import {
   apply,
   createProject,
   cut,
+  defaultReplacements,
   detachSound,
   drag,
   duplicate,
@@ -14,6 +15,7 @@ import {
   maskKeyAt,
   mouthsForClip,
   multicamScene,
+  parseBatchCopy,
   patch,
   remove,
   rollEdit,
@@ -293,6 +295,28 @@ describe('LumiaCut v9 production & precision editing core', () => {
     expect(instantiated.tracks.main.clips[0]).toMatchObject({ kind: 'video', assetId: v2.id })
     const outText = allClips(instantiated.tracks).find((c) => c.kind === 'text')
     expect(outText && outText.kind === 'text' ? outText.text : '').toBe('批量新标题')
+  })
+
+  it('reserves the only long replacement before rotating the shorter slot across projects', () => {
+    const short = makeAsset('short', 'video', 2)
+    const long = makeAsset('long', 'video', 8)
+    const alternate = makeAsset('replacement', 'video', 9)
+    const base = createProject('长短片段')
+    const project = apply(base, patch(base, '创建模板', [
+      { type: 'addAsset', asset: short }, { type: 'addAsset', asset: long },
+      ...insert(base, short, 0), ...insert(base, long, 2 * SECOND),
+    ]))
+    const template = saveSceneTemplate(project, '长短轮换')
+    expect(defaultReplacements(template, [short, alternate], 1)).toEqual({ short: short.id, long: alternate.id })
+    expect(defaultReplacements(template, [short, alternate], 1, { short: alternate.id }))
+      .toEqual({ short: alternate.id, long: alternate.id })
+  })
+
+  it('keeps a complete emoji at the scene title limit and distinguishes empty and missing columns', () => {
+    const name = '字'.repeat(23) + '🎬'
+    expect(parseBatchCopy([], name + '花絮')).toEqual({ title: name, texts: {} })
+    expect(parseBatchCopy([{ id: 'a' }, { id: 'b' }, { id: 'c' }], '\t字幕'))
+      .toEqual({ title: '字幕', texts: { a: '', b: '字幕' } })
   })
 
   it('remaps custom presenter images in new and previously saved templates across projects', () => {

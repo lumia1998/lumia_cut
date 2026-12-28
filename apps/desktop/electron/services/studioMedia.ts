@@ -99,11 +99,13 @@ export class StudioMedia {
     readonly media: Map<string, MediaAsset>,
     readonly transcripts: () => Transcript[],
     readonly online?: Online,
+    node?: string,
   ) {
     this.links = new Links(
       () => ai.python(),
       tools.folder,
       () => online?.settings.proxyUrl,
+      node,
     )
   }
   get cache() {
@@ -141,7 +143,7 @@ export class StudioMedia {
     this.previews.set(key, file)
     return key
   }
-  private async clip(input: string, output: string, at: number, length: number, signal: AbortSignal) {
+  private async clip(input: string, output: string, at: number, length: number, signal: AbortSignal, cwd = this.cache) {
     await this.tools.ffmpeg(
       [
         '-v',
@@ -173,7 +175,7 @@ export class StudioMedia {
         '+faststart',
         output,
       ],
-      { signal, cwd: this.cache, timeout: 180000 },
+      { signal, cwd, timeout: 180000 },
     )
     const meta = await this.tools.probe(output, signal)
     const video = meta.streams.find((s) => s.codec_type === 'video')
@@ -370,12 +372,12 @@ export class StudioMedia {
     return { skill, notice: ['已分析 ' + completed + ' 段', ...notices].join('。') }
   }
   async importFull(
+    project: string,
     url: string,
     cookie: string | undefined,
     proxy: import('@lumia/core-schema').ProxySize,
     task: Task,
   ) {
-    const project = this.directory()
     if (cookie && (await stat(cookie)).size > 8 * 1024 * 1024) throw Error('Cookies 文件过大')
     const scope = cookie ? await checksum(cookie, task.signal) : ''
     // Leave space for yt-dlp's fragment names under Windows' working directory limit.
@@ -407,6 +409,7 @@ export class StudioMedia {
     }
   }
   async importRange(
+    project: string,
     url: string,
     cookie: string | undefined,
     from: number,
@@ -414,23 +417,25 @@ export class StudioMedia {
     proxy: import('@lumia/core-schema').ProxySize,
     task: Task,
   ) {
-    return withTemp(this.cache, async (dir) => {
+    return withTemp(join(project, 'cache'), async (dir) => {
       task.report(0.05, '读取视频信息')
       const meta = await this.links.metadata(dir, url, cookie, task.signal, false)
       if (end > meta.duration) throw Error('区间超出视频长度，请调整起点或时长')
       task.report(0.2, '下载选定区间')
       const input = await this.links.download(dir, url, cookie, from, end, meta.duration, task.signal, 610)
-      const output = join(this.directory(), 'media', randomUUID() + '.mp4')
+      if (project !== this.directory()) throw Error('当前工程已更换')
+      const output = join(project, 'media', randomUUID() + '.mp4')
       try {
-        await this.clip(input.file, output, input.trim, end - from, task.signal)
+        await this.clip(input.file, output, input.trim, end - from, task.signal, dir)
         const asset = await importOne(
           this.tools,
-          this.directory(),
+          project,
           output,
           proxy,
           task.signal,
           step(task, 0.6, 1),
         )
+        if (project !== this.directory()) throw Error('当前工程已更换')
         asset.name = meta.name + ' ' + (from / SECOND).toFixed(1) + 's.mp4'
         return asset
       } catch (error) {

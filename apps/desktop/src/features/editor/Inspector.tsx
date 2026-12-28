@@ -10,6 +10,8 @@ import {
   ClipboardPaste,
   FlipHorizontal2,
   FlipVertical2,
+  Link2,
+  Unlink2,
   MousePointer2,
   Music2,
   RotateCcw,
@@ -28,6 +30,7 @@ import {
   presetFilter,
   filterPreset,
   initialTransform,
+  isAdjustmentLayer,
   isSubtitle,
   isGpuTransition,
   keywordStyle,
@@ -49,6 +52,7 @@ import {
   type FilterPreset,
   type MaskShape,
   type PresenterExpression,
+  type ProxySize,
   type TextBubble,
   type TextClip,
   type TransitionType,
@@ -64,16 +68,17 @@ import {
   buildProportionalKaraokeWords,
   detachSound,
   detectBeatBookmarks,
-  editText,
   followMedia,
   frameScale,
   insert,
   pictureLayout,
   replace,
+  scaleAxes,
   setClipSpeed,
   slipEdit,
   speedRamp,
   transformAt,
+  updateAxisScale,
   updateTransform,
   volumeFactorAt,
 } from '@lumia/editor-core'
@@ -89,6 +94,7 @@ import {
   isBusy,
   notify,
   openPasteDialog,
+  pasteCategories,
   pasteClipAttributes,
   saveNow,
   seek,
@@ -99,6 +105,7 @@ import {
   useEditor,
 } from './state'
 import { fontCatalog, fontFamily, swatches, renderGraphic } from './graphics'
+import { SelectionOptions, TextContent, useTextSelection } from './TextContent'
 import { presets } from './Effects'
 import { applyProposalWithMedia, useAI } from './assistantState'
 import { studio } from '../style-skills/client'
@@ -136,7 +143,7 @@ export function Colors({
   value,
   onChange,
 }: {
-  value: keyof typeof swatches
+  value: keyof typeof swatches | undefined
   onChange: (v: keyof typeof swatches) => void
 }) {
   const names = {
@@ -317,6 +324,50 @@ function BubbleOptions({ item }: { item: TextClip }) {
   )
 }
 
+function VideoMattingControls({ item, height, disabled }: {
+  item: Extract<Clip, { kind: 'video' }>
+  height: ProxySize
+  disabled: boolean
+}) {
+  const defaults = { edgeShift: 0, feather: 0, despill: 0, stability: 0 }
+  const [refinement, setRefinement] = useState(defaults)
+  const active = Object.values(refinement).some((value) => value !== 0)
+  const run = () => {
+    const args = [item.assetId, item.in, item.out, height] as const
+    const task = active ? window.lumia.videoMatting(...args, refinement) : window.lumia.videoMatting(...args)
+    void task.catch(notify)
+  }
+  return (
+    <>
+      <details>
+        <summary className="cursor-pointer">抠像边缘细修{active && '（已启用）'}</summary>
+        <div className="flex flex-col gap-2 mt-2">
+          <span className="text-xs">偏移按输出像素计算，负值收缩，正值扩张。</span>
+          <Control label="边缘偏移" value={refinement.edgeShift} min={-8} max={8} step={0.5} unit="px"
+            defaultValue={0} disabled={disabled} onChange={(edgeShift) => setRefinement({ ...refinement, edgeShift })} />
+          <Control label="边缘羽化" value={refinement.feather} min={0} max={8} step={0.5} unit="px"
+            defaultValue={0} disabled={disabled} onChange={(feather) => setRefinement({ ...refinement, feather })} />
+          <Control label="去色污染" value={refinement.despill} min={0} max={100} unit="%"
+            defaultValue={0} disabled={disabled} onChange={(despill) => setRefinement({ ...refinement, despill })} />
+          <Control label="边缘稳定" value={refinement.stability} min={0} max={100} unit="%"
+            defaultValue={0} disabled={disabled} onChange={(stability) => setRefinement({ ...refinement, stability })} />
+          <Button className="secondary small" disabled={disabled || !active} onClick={() => setRefinement(defaults)}>
+            重置抠像细修
+          </Button>
+        </div>
+      </details>
+      <Button
+        className="secondary small"
+        disabled={disabled}
+        title={`使用本地 MODNet 和 DirectML 处理完整素材选区（${((item.out - item.in) / SECOND).toFixed(2)} 秒），输出透明 ProRes 4444 · 24 fps · 长边最多 1280 px`}
+        onClick={run}
+      >
+        视频动态人像抠像（透明 MOV）
+      </Button>
+    </>
+  )
+}
+
 function Properties({ item }: { item: Exclude<Clip, { kind: 'effect' }> }) {
   const p = useEditor((s) => s.project)
   const locked = Boolean(lanes(p.tracks).find((lane) => lane.id === item.trackId)?.locked)
@@ -325,13 +376,17 @@ function Properties({ item }: { item: Exclude<Clip, { kind: 'effect' }> }) {
   const at = item.keyframes?.length ? currentTick : item.start
   const keyOutOfRange = locked || (!!item.keyframes?.length && (at < item.start || at >= item.end))
   const t = transformAt(item, at)
+  const axes = scaleAxes(item, t.scale)
   const transform = (key: keyof typeof t, value: number, group?: string) => {
     if (keyOutOfRange || t[key] === value) return
     update(updateTransform(item, at, { ...t, [key]: value }), group ? item.id + ':' + group : undefined)
   }
-  const [editing, edit] = useState<string>()
+  const { selection, run, apply: applyText } = useTextSelection(item.kind === 'text' ? item : undefined)
   const busy = useEditor((s) => isBusy(s.job))
-  const hasCopied = useEditor((s) => !!s.copiedStyle)
+  const adjustment = isAdjustmentLayer(item)
+  const copied = useEditor((s) => s.copiedStyle)
+  const categories = pasteCategories(copied, item)
+  const colorOnly = categories.length === 1 && categories[0] === 'color'
   const [saving, setSaving] = useState(false)
   const [splitting, setSplitting] = useState(false)
   const [speaking, setSpeaking] = useState(false)
@@ -365,13 +420,14 @@ function Properties({ item }: { item: Exclude<Clip, { kind: 'effect' }> }) {
   const framePicture = (mode: 'fit' | 'fill') => {
     if (keyOutOfRange || !asset?.width || !asset.height) return
     const picture = pictureLayout({ width: asset.width, height: asset.height }, p.canvas, cropVal)
-    const requested = frameScale(picture, p.canvas, t.rotation, mode)
+    const ratio = scaleAxes(item, 1)
+    const requested = frameScale({ width: picture.width * ratio.x, height: picture.height * ratio.y }, p.canvas, t.rotation, mode)
     const scale = Math.max(0.05, Math.min(4, requested))
     update(updateTransform(item, at, { ...t, x: 0, y: 0, scale }))
     if (scale !== requested) notify('已达到缩放范围限制，当前画面无法完全' + (mode === 'fill' ? '填满' : '适配') + '画布')
   }
   const updateFilter = (patchFilter: Partial<typeof filterVal>, group?: string) => {
-    if (item.kind === 'audio') return
+    if (locked || item.kind === 'audio') return
     const next = { ...filterVal, ...patchFilter }
     update({ ...item, filter: next }, group ? item.id + ':' + group : undefined)
   }
@@ -385,10 +441,21 @@ function Properties({ item }: { item: Exclude<Clip, { kind: 'effect' }> }) {
     <div className="properties">
       <section>
         <div className="flex items-center justify-between gap-2">
-          <h3 className="truncate">{item.kind === 'shape' && item.presenter ? '数字人角色' : (asset?.name ?? titles[item.kind])}</h3>
+          <h3 className="truncate">{adjustment ? '调节图层' : item.kind === 'shape' && item.presenter ? '数字人角色' : (asset?.name ?? titles[item.kind])}</h3>
           <span className="time">{timecode(item.end - item.start, p.fps)}</span>
         </div>
         {locked && <p className="text-xs text-[var(--amber-11)]">所在轨道已锁定，解锁后可编辑属性。</p>}
+        {adjustment && item.kind === 'shape' && (
+          <>
+            <p>调节同一时段的下方画面。单层原画铺满画布时可预览 LUT。叠层、变换或特效画面仅预览基础调色，高级调色以导出为准。</p>
+            <div className="visual-row">
+              <Button className="small" onClick={() => copyClipAttributes(item)}>复制调色</Button>
+              <Button className="small" disabled={locked || !colorOnly} onClick={() => pasteClipAttributes(item)}>粘贴调色</Button>
+              <Button className="small" disabled={locked || !item.filter}
+                onClick={() => update({ ...item, filter: undefined })}>重置调色</Button>
+            </div>
+          </>
+        )}
         {item.kind === 'text' && (
           <>
             <select
@@ -455,24 +522,16 @@ function Properties({ item }: { item: Exclude<Clip, { kind: 'effect' }> }) {
                 />
               </>
             )}
-            <textarea
-              aria-label="文字内容"
-              value={editing ?? item.text}
-              onChange={(e) => edit(e.target.value)}
-              maxLength={500}
-              onBlur={(e) => {
-                if (e.target.value !== item.text) update(editText(item, e.target.value))
-                edit(undefined)
-              }}
-            />
+            <TextContent clip={item} />
+            <SelectionOptions clip={item} selection={selection} />
             <BubbleOptions item={item} />
             <KeywordOptions item={item} />
             <div className="flex items-center gap-1">
               <select
                 aria-label="开源商用字体"
                 className="font-name"
-                value={item.fontFamily ?? fontFamily}
-                onChange={(e) => update({ ...item, fontFamily: e.target.value })}
+                value={run?.fontFamily ?? item.fontFamily ?? fontFamily}
+                onChange={(e) => applyText({ fontFamily: e.target.value })}
               >
                 {fontCatalog.map((f) => (
                   <option key={f.id} value={f.family}>
@@ -483,8 +542,8 @@ function Properties({ item }: { item: Exclude<Clip, { kind: 'effect' }> }) {
               <Tool
                 icon={Bold}
                 label="加粗"
-                aria-pressed={item.bold}
-                onClick={() => update({ ...item, bold: !item.bold })}
+                aria-pressed={run?.bold ?? item.bold}
+                onClick={() => applyText({ bold: !(run?.bold ?? item.bold) })}
               />
               {(['left', 'center', 'right'] as const).map((align, i) => (
                 <Tool
@@ -498,13 +557,13 @@ function Properties({ item }: { item: Exclude<Clip, { kind: 'effect' }> }) {
             </div>
             <Control
               label="字号"
-              value={item.fontSize}
+              value={run?.fontSize ?? item.fontSize}
               min={12}
               max={240}
               commitOnRelease={!!item.effect}
               onChange={(fontSize, group) => {
-                if (fontSize === item.fontSize) return
-                update({ ...item, fontSize }, group ? item.id + ':' + group : undefined)
+                if (!selection && Math.round(fontSize) === item.fontSize) return
+                applyText({ fontSize: Math.round(fontSize) }, group ? item.id + ':' + group : undefined)
               }}
             />
             <Control
@@ -584,8 +643,8 @@ function Properties({ item }: { item: Exclude<Clip, { kind: 'effect' }> }) {
                 <input
                   type="color"
                   aria-label="自定义文字颜色"
-                  value={(item.hexColor ?? swatches[item.color]).slice(0, 7)}
-                  onChange={(e) => update({ ...item, hexColor: e.target.value })}
+                  value={(run?.hexColor ?? item.hexColor ?? swatches[item.color]).slice(0, 7)}
+                  onChange={(e) => applyText({ hexColor: e.target.value })}
                 />
               </label>
             </div>
@@ -686,7 +745,7 @@ function Properties({ item }: { item: Exclude<Clip, { kind: 'effect' }> }) {
             )}
           </>
         )}
-        {item.kind === 'shape' && item.presenter && (
+        {item.kind === 'shape' && item.presenter && !adjustment && (
           <div className="flex flex-col gap-2">
             <div className="flex gap-2">
               <select
@@ -771,7 +830,7 @@ function Properties({ item }: { item: Exclude<Clip, { kind: 'effect' }> }) {
             })()}
           </div>
         )}
-        {item.kind === 'shape' && !item.presenter && (
+        {item.kind === 'shape' && !item.presenter && !adjustment && (
           <div className="flex items-center gap-2">
             <select
               aria-label="图形"
@@ -790,16 +849,34 @@ function Properties({ item }: { item: Exclude<Clip, { kind: 'effect' }> }) {
             />
           </div>
         )}
-        {(item.kind === 'text' || (item.kind === 'shape' && !item.presenter)) && (
+        {item.kind === 'text' && (
+          <Colors
+            value={(Object.keys(swatches) as (keyof typeof swatches)[]).find(
+              (key) => swatches[key] === (run?.hexColor ?? item.hexColor ?? swatches[item.color]))}
+            onChange={(color) => selection
+              ? applyText({ hexColor: swatches[color] })
+              : update({ ...item, color, hexColor: undefined })}
+          />
+        )}
+        {item.kind === 'shape' && !item.presenter && !adjustment && (
           <Colors value={item.color} onChange={(color) => update({ ...item, color, hexColor: undefined })} />
         )}
       </section>
       {(item.kind === 'video' || item.kind === 'image') && <PortraitControls clip={item} />}
       {item.kind !== 'audio' && (
         <>
-          <section>
+          {!adjustment && <section>
             <div className="flex items-center justify-between">
-              <h3>变换</h3>
+              <h3 className="grow">变换</h3>
+              <Tool
+                icon={item.stretch?.locked === false ? Unlink2 : Link2}
+                label={item.stretch?.locked === false ? '锁定宽高比' : '解锁宽高比'}
+                disabled={keyOutOfRange}
+                onClick={() => {
+                  const { x, y, locked = true } = item.stretch ?? { x: 1, y: 1 }
+                  update({ ...item, stretch: !locked && x === y ? undefined : { x, y, locked: !locked } })
+                }}
+              />
               <Tool
                 icon={RotateCcw}
                 label="还原变换"
@@ -807,7 +884,7 @@ function Properties({ item }: { item: Exclude<Clip, { kind: 'effect' }> }) {
                 disabled={keyOutOfRange}
                 onClick={() => {
                   if (keyOutOfRange) return
-                  update(updateTransform(item, at, { ...initialTransform, volume: t.volume }))
+                  update(updateTransform({ ...item, stretch: undefined }, at, { ...initialTransform, volume: t.volume }))
                 }}
               />
             </div>
@@ -831,10 +908,24 @@ function Properties({ item }: { item: Exclude<Clip, { kind: 'effect' }> }) {
               disabled={keyOutOfRange}
               onChange={(n, group) => transform('scale', n / 100, group)}
             />
+            {item.stretch?.locked === false && (
+              <>
+                {(['x', 'y'] as const).map((axis) => (
+                  <Control key={axis} label={axis === 'x' ? '横向缩放' : '纵向缩放'}
+                    min={Math.min(5, Math.floor(axes[axis] * 100))} max={400} step={0.1}
+                    defaultValue={100} value={axes[axis] * 100} unit="%"
+                    disabled={keyOutOfRange}
+                    onChange={(n, group) => {
+                      if (!keyOutOfRange) update(updateAxisScale(item, at, axis, n / 100), group && item.id + ':' + group)
+                    }} />
+                ))}
+                {!!item.keyframes?.length && <p>宽高比应用于整个片段，缩放关键帧按此比例播放。</p>}
+              </>
+            )}
             <Control
               label="水平"
-              min={-100}
-              max={100}
+              min={-200}
+              max={200}
               step={0.1}
               defaultValue={0}
               value={t.x * 100}
@@ -844,8 +935,8 @@ function Properties({ item }: { item: Exclude<Clip, { kind: 'effect' }> }) {
             />
             <Control
               label="垂直"
-              min={-100}
-              max={100}
+              min={-200}
+              max={200}
               step={0.1}
               defaultValue={0}
               value={t.y * 100}
@@ -855,8 +946,8 @@ function Properties({ item }: { item: Exclude<Clip, { kind: 'effect' }> }) {
             />
             <Control
               label="旋转"
-              min={-180}
-              max={180}
+              min={-360}
+              max={360}
               defaultValue={0}
               value={t.rotation}
               unit="°"
@@ -900,14 +991,14 @@ function Properties({ item }: { item: Exclude<Clip, { kind: 'effect' }> }) {
               </Button>
               <Button
                 className="small"
-                disabled={!hasCopied || locked}
-                title="粘贴已复制的全部样式属性"
+                disabled={!categories.length || locked}
+                title={colorOnly ? '应用已复制的调色参数' : '粘贴已复制的兼容属性'}
                 onClick={() => pasteClipAttributes(item)}
               >
                 <ClipboardPaste size={13} />
-                粘贴属性
+                {colorOnly ? '粘贴调色' : '粘贴属性'}
               </Button>
-              {hasCopied && !locked && (
+              {categories.length > 1 && !locked && (
                 <Button
                   className="small"
                   title="选择仅粘贴变换、调色、特效、音频或关键帧"
@@ -946,9 +1037,9 @@ function Properties({ item }: { item: Exclude<Clip, { kind: 'effect' }> }) {
                 </>
               )}
             </div>
-          </section>
+          </section>}
           <section>
-            <details open={Boolean(item.transitionIn || item.transitionOut)}>
+            {!adjustment && <details open={Boolean(item.transitionIn || item.transitionOut)}>
               <summary className="cursor-pointer font-medium">转场</summary>
               <div className="flex flex-col gap-2 mt-2">
                 <div className="flex gap-2">
@@ -1012,10 +1103,10 @@ function Properties({ item }: { item: Exclude<Clip, { kind: 'effect' }> }) {
                   />
                 )}
               </div>
-            </details>
-            <details open={Boolean(item.filter && item.filter.preset !== 'none')}>
+            </details>}
+            <details open={adjustment || Boolean(item.filter && item.filter.preset !== 'none')}>
               <summary className="cursor-pointer font-medium">滤镜与调色</summary>
-              <div className="flex flex-col gap-2 mt-2">
+              <fieldset className="flex min-w-0 flex-col gap-2 mt-2" disabled={locked}>
                 <select
                   aria-label="开源滤镜预设"
                   value={filterVal.preset}
@@ -1131,11 +1222,13 @@ function Properties({ item }: { item: Exclude<Clip, { kind: 'effect' }> }) {
                 />
                 <div className="flex items-center gap-1 pt-1">
                   <Button
-                    className="secondary small grow"
+                    className="secondary small min-w-0 grow"
+                    title={filterVal.lutName}
                     onClick={async () => {
                       try {
                         const lut = await window.lumia.pickLut()
                         if (lut) {
+                          if (state().project !== p) throw Error('工程已变化，请重新选择 LUT')
                           updateFilter({ lutPath: lut.path, lutName: lut.name })
                           notify(`已加载 3D LUT：${lut.name}`, 'ok')
                         }
@@ -1144,7 +1237,7 @@ function Properties({ item }: { item: Exclude<Clip, { kind: 'effect' }> }) {
                       }
                     }}
                   >
-                    {filterVal.lutName ? `LUT: ${filterVal.lutName}` : '导入 .cube 3D LUT'}
+                    <span className="truncate">{filterVal.lutName ? `LUT: ${filterVal.lutName}` : '导入 .cube 3D LUT'}</span>
                   </Button>
                   {filterVal.lutPath && (
                     <Button
@@ -1202,8 +1295,8 @@ function Properties({ item }: { item: Exclude<Clip, { kind: 'effect' }> }) {
                         </>
                       )
                     })()}
-                    <div className="flex items-center justify-between gap-1 pt-1 border-t border-[var(--slate-4)]">
-                      <div className="flex gap-1">
+                    <div className="flex flex-wrap items-center justify-between gap-1 pt-1 border-t border-[var(--slate-4)]">
+                      <div className="flex flex-wrap gap-1">
                         {([
                           ['master', '主曲线', 'var(--ink)'],
                           ['red', '红', '#ef4444'],
@@ -1244,16 +1337,16 @@ function Properties({ item }: { item: Exclude<Clip, { kind: 'effect' }> }) {
                               ? '#3b82f6'
                               : 'var(--mint-9)'
                       }
-                      onChange={(vals) => {
+                      onChange={(vals, group) => {
                         const tuple = vals.slice(0, 5) as [number, number, number, number, number]
-                        updateFilter({ curves: { ...(filterVal.curves ?? {}), [curveChannel]: tuple } })
+                        updateFilter({ curves: { ...(filterVal.curves ?? {}), [curveChannel]: tuple } }, group)
                       }}
                     />
                   </div>
                 </details>
-              </div>
+              </fieldset>
             </details>
-            <details open={Boolean(item.blendMode && item.blendMode !== 'normal')}>
+            {!adjustment && <details open={Boolean(item.blendMode && item.blendMode !== 'normal')}>
               <summary className="cursor-pointer font-medium">裁剪与混合模式</summary>
               <div className="flex flex-col gap-2 mt-2">
                 <select
@@ -1308,7 +1401,7 @@ function Properties({ item }: { item: Exclude<Clip, { kind: 'effect' }> }) {
                   onChange={(n, g) => updateCrop({ right: n / 100 }, g)}
                 />
               </div>
-            </details>
+            </details>}
             {(item.kind === 'video' || item.kind === 'image') && (
               <details open={Boolean(item.chromaKey?.enabled || (item.mask && item.mask.shape !== 'none'))}>
                 <summary className="cursor-pointer font-medium">蒙版与绿幕抠像</summary>
@@ -1586,7 +1679,7 @@ function Properties({ item }: { item: Exclude<Clip, { kind: 'effect' }> }) {
                   </Button>
                   {(() => {
                     const trackables = allClips(p.tracks).filter(
-                      (c) => c.id !== item.id && (c.kind === 'text' || c.kind === 'image' || c.kind === 'shape'),
+                      (c) => c.id !== item.id && !isAdjustmentLayer(c) && (c.kind === 'text' || c.kind === 'image' || c.kind === 'shape'),
                     )
                     return (
                       <>
@@ -1619,7 +1712,7 @@ function Properties({ item }: { item: Exclude<Clip, { kind: 'effect' }> }) {
                               if (state().project !== p) throw Error('追踪期间工程已变化，请重新执行目标追踪')
                               if (!res.keyframes.length) throw Error('未追踪到有效运动轨迹')
                               const target = trackTargetId
-                                ? allClips(state().project.tracks).find((c) => c.id === trackTargetId)
+                                ? trackables.find((c) => c.id === trackTargetId)
                                 : undefined
                               if (target && target.kind !== 'audio') {
                                 const remapped = res.keyframes.map((k) => ({ ...k, at: Math.min(target.out - 1, target.in + k.at) }))
@@ -1655,16 +1748,7 @@ function Properties({ item }: { item: Exclude<Clip, { kind: 'effect' }> }) {
                       </>
                     )
                   })()}
-                  <Button
-                    className="secondary small"
-                    disabled={busy || visionBusy}
-                    title={`使用本地 MODNet 和 DirectML 处理完整素材选区（${((item.out - item.in) / SECOND).toFixed(2)} 秒），输出透明 ProRes 4444 · 24 fps · 长边最多 1280 px`}
-                    onClick={() =>
-                      void window.lumia.videoMatting(item.assetId, item.in, item.out, p.settings.proxy).catch(notify)
-                    }
-                  >
-                    视频动态人像抠像（透明 MOV）
-                  </Button>
+                  <VideoMattingControls item={item} height={p.settings.proxy} disabled={busy || visionBusy} />
                   <div className="flex gap-1">
                     <Button
                       className="secondary small grow"
@@ -2079,8 +2163,10 @@ import { Copilot } from './Assistant'
 export function Inspector() {
   const panel = useEditor((s) => s.panel)
   const selected = useEditor((s) => s.selected)
-  const tracks = useEditor((s) => s.project.tracks)
-  const item = allClips(tracks).find((c) => c.id === selected[0])
+  const project = useEditor((s) => s.project)
+  const [drafts, setDrafts] = useState<Record<string, string>>({})
+  const draftKey = JSON.stringify([project.id, project.sceneId])
+  const item = panel === 'ai' ? undefined : allClips(project.tracks).find((c) => c.id === selected[0])
   return (
     <aside className="panel inspector">
       <div className="segmented">
@@ -2094,7 +2180,12 @@ export function Inspector() {
         </Button>
       </div>
       {panel === 'ai' ? (
-        <Copilot />
+        <Copilot
+          draft={{
+            text: drafts[draftKey] ?? '',
+            onChange: (text) => setDrafts((current) => ({ ...current, [draftKey]: text })),
+          }}
+        />
       ) : selected.length > 1 ? (
         <BatchControls />
       ) : item?.kind === 'effect' ? (

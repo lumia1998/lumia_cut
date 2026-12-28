@@ -149,7 +149,7 @@ async function bundleSidecar(stageDir) {
       '-I',
       '-B',
       '-c',
-      'import onnxruntime, numpy, PIL, fastapi, torch, sherpa_onnx, whisperx, transformers, yt_dlp, lancedb, pyarrow, opentimelineio, pyJianYingDraft, defusedxml\n' +
+      'import onnxruntime, numpy, PIL, fastapi, torch, sherpa_onnx, whisperx, transformers, yt_dlp, yt_dlp_ejs, lancedb, pyarrow, opentimelineio, pyJianYingDraft, defusedxml\n' +
       'assert "DmlExecutionProvider" in onnxruntime.get_available_providers(), "DirectML missing"',
     ],
     { windowsHide: true, timeout: 60000 },

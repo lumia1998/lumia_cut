@@ -69,7 +69,11 @@ for (const rate of [30, 60])
       'aac',
       source,
     ])
-    const { app, page } = await launch(join(dir, 'profile'))
+    const uncapped = process.env.LUMIA_UNCAPPED === '1'
+    const { app, page } = await launch(
+      join(dir, 'profile'),
+      uncapped ? ['--disable-frame-rate-limit', '--disable-gpu-vsync'] : [],
+    )
     try {
       await button(page, '项目设置').click()
       await page.getByLabel('画布比例与分辨率').selectOption('16:9-4k')
@@ -80,6 +84,10 @@ for (const rate of [30, 60])
       await button(page, '添加 Original.mp4').click()
       await expect(page.locator('video')).toHaveJSProperty('videoWidth', 1920)
       await expect(page.locator('video')).toHaveJSProperty('videoHeight', 1080)
+      const display = await app.evaluate(({ screen, BrowserWindow }) => {
+        const { label, displayFrequency, size } = screen.getDisplayMatching(BrowserWindow.getAllWindows()[0].getBounds())
+        return { label, displayHz: displayFrequency, size }
+      })
       await button(page, '播放').click()
       await expect
         .poll(() => page.locator('video').evaluate((el) => (el as HTMLVideoElement).currentTime))
@@ -87,16 +95,49 @@ for (const rate of [30, 60])
       const sample = await page.locator('video').evaluate(async (el) => {
         const video = el as HTMLVideoElement
         const start = video.getVideoPlaybackQuality()
+        const mediaStart = video.currentTime
+        let animationFrames = 0
+        let first = 0
+        let last = 0
+        let seeks = 0
+        const seeking = () => seeks++
+        video.addEventListener('seeking', seeking)
+        const frames: VideoFrameRequestCallback = (_, meta) => {
+          if (!first) first = meta.presentedFrames
+          last = meta.presentedFrames
+          frameId = video.requestVideoFrameCallback(frames)
+        }
+        const paint = () => {
+          animationFrames++
+          animationId = requestAnimationFrame(paint)
+        }
+        let animationId = requestAnimationFrame(paint)
+        let frameId = video.requestVideoFrameCallback(frames)
         const clock = performance.now()
         await new Promise((done) => setTimeout(done, 2500))
-        const elapsed = performance.now() - clock
+        const seconds = (performance.now() - clock) / 1000
+        cancelAnimationFrame(animationId)
+        video.cancelVideoFrameCallback(frameId)
+        video.removeEventListener('seeking', seeking)
         const end = video.getVideoPlaybackQuality()
-        const frames = end.totalVideoFrames - start.totalVideoFrames
+        const total = end.totalVideoFrames - start.totalVideoFrames
         const dropped = end.droppedVideoFrames - start.droppedVideoFrames
-        return { frames, dropped, fps: ((frames - dropped) * 1000) / elapsed }
+        const presented = total - dropped
+        return {
+          total, presented, dropped, seeks,
+          dropRatio: dropped / Math.max(1, total),
+          fps: presented / seconds,
+          compositorFps: first ? (last - first + 1) / seconds : 0,
+          animationFps: animationFrames / seconds,
+          mediaRate: (video.currentTime - mediaStart) / seconds,
+        }
       })
-      console.log('4K' + rate + ' proxy', sample)
-      expect(sample.frames).toBeGreaterThan(rate * 2)
+      console.log('4K' + rate + ' proxy', { ...display, uncapped, ...sample })
+      const target = uncapped ? rate : Math.min(rate, display.displayHz || rate)
+      expect(sample.total).toBeGreaterThan(rate * 2)
+      expect(sample.fps).toBeGreaterThanOrEqual(0.8 * target)
+      expect(sample.compositorFps).toBeGreaterThanOrEqual(0.8 * target)
+      expect(Math.abs(sample.mediaRate - 1)).toBeLessThan(0.06)
       await button(page, '暂停').click()
       const outputs = rate === 30 ? ['h264', 'hevc', 'hevc-software'] : ['h264']
       for (const mode of outputs) {

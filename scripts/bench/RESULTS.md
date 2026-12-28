@@ -1,8 +1,46 @@
 # LumiaCut 验证记录
 
+## v9 后续源码构建 · 远程桌面预览诊断
+
+在同一台 RX 9070 机器的 MSTSC 会话中，Windows 报告远程显示适配器为 1920 × 1080、32 Hz，物理显示器配置为 3840 × 2160、144 Hz。Electron 在这次会话读到 32 Hz。两次均从相同规格的 4K60 测试视频生成 1080p 代理，稳定后取约 2.5 秒样本，使用原片导出 4 秒视频。
+
+| 条件 | 视频呈现 FPS | 合成回调 FPS | 动画回调 FPS | 呈现 / 样本 | 丢帧 | 媒体时间 / 实际时间 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 默认显示同步 | 31.98 | 31.18 | 31.98 | 80 / 150 | 70 | 1.0010 |
+| 诊断时解除同步 | 59.98 | 59.58 | 101.56 | 150 / 150 | 0 | 1.0002 |
+| XS32Q 144 Hz 桌面，默认同步 | 59.99 | 59.99 | 144.37 | 150 / 150 | 0 | 1.0029 |
+
+第三次复测中，Electron 识别到 XS32Q，报告 1920 × 1080、144 Hz。三次播放均无跳转。FFprobe 核对 AMF 导出均为 3840 × 2160、240 帧，音视频时长均为 4.000 秒。144 Hz 桌面上的导出耗时 5.098 秒。
+
+另用 [12 秒预览基准](preview.spec.ts) 交叉验证，丢帧分母为稳定播放采样区间的总帧数。六次导出均使用 h264_amf，60 fps、720 帧，音视频均为 12 秒。
+
+| 桌面 | 预览 | 呈现 FPS | 丢帧 / 样本 | 媒体时间 / 实际时间 | 导出耗时 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 32 Hz 默认同步 | 1080p | 32.01 | 295 / 632 | 1.000004 | 4.042 秒 |
+| 32 Hz 默认同步 | 720p | 32.01 | 295 / 632 | 0.999994 | 3.016 秒 |
+| 144 Hz 默认同步 | 1080p | 60.02 | 0 / 631 | 0.999987 | 3.967 秒 |
+| 144 Hz 默认同步 | 720p | 60.02 | 0 / 631 | 1.000007 | 2.986 秒 |
+| 144 Hz 解除同步 | 1080p | 60.00 | 0 / 630 | 1.000001 | 5.033 秒 |
+| 144 Hz 解除同步 | 720p | 60.01 | 0 / 631 | 0.999992 | 3.008 秒 |
+
+降到 720p 后，32 Hz 会话的呈现帧率依然接近 32 FPS。相同机器切到 144 Hz 桌面后，默认同步即可呈现 60 FPS。此前约 31.92 FPS 的主要限制来自 MSTSC 会话的显示刷新率。远端实际看到的画面还受传输和客户端影响。上述数据由应用端采集，跨屏切换仍待验证。
+
+只在测试进程设置 `LUMIA_UNCAPPED` 会追加 Chromium 的 `--disable-frame-rate-limit` 和 `--disable-gpu-vsync`。日常启动沿用默认同步。在同一会话依次运行，避免并行占用 GPU。
+
+```powershell
+pnpm build
+Remove-Item Env:LUMIA_UNCAPPED -ErrorAction SilentlyContinue
+pnpm exec playwright test tests/uhd.spec.ts -g '4K60' --output=test-results/uhd-default
+pnpm exec playwright test --config scripts/bench/playwright.config.ts --output=test-results/bench-default
+$env:LUMIA_UNCAPPED = '1'
+pnpm exec playwright test tests/uhd.spec.ts -g '4K60' --output=test-results/uhd-uncapped
+pnpm exec playwright test --config scripts/bench/playwright.config.ts --output=test-results/bench-uncapped
+Remove-Item Env:LUMIA_UNCAPPED
+```
+
 ## 第四阶段交付版
 
-2026 年 12 月 24 日，Windows 11 专业版，Ryzen 7 9800X3D、32 GB 内存、RX 9070，驱动 32.0.32031.5009。Electron 42.4.0，HyperFrames 0.10.68，FFmpeg 9.0-full_build，Python 3.11（`yt-dlp 2026.12.12`、`lancedb 0.25.3`、`pyarrow 21.0.0`、`onnxruntime 1.23.2`）。以下数据均采集自最新打包产物 `release\LumiaCut\LumiaCut.exe`（`LUMIA_PACKAGED=1`）。
+2026 年 12 月 24 日，Windows 11 专业版，Ryzen 7 9800X3D、32 GB 内存、RX 9070，驱动 32.0.32031.5009。Electron 42.4.0，HyperFrames 0.10.68，FFmpeg 9.0-full_build，Python 3.11（`yt-dlp 2026.12.12`、`lancedb 0.25.3`、`pyarrow 21.0.0`、`onnxruntime 1.23.2`）。以下数据均采集自当时的打包产物 `release\LumiaCut\LumiaCut.exe`（`LUMIA_PACKAGED=1`）。
 
 ### 4K 代理预览与原片导出实测（`tests/uhd.spec.ts`）
 
@@ -65,7 +103,7 @@ Remove-Item Env:LUMIA_FX_BENCH,Env:LUMIA_PACKAGED,Env:LUMIA_MODELS,Env:LUMIA_SPE
 | 解除同步限制的诊断 | 1080p | 468 | 2.9 | 59.94 | 59.36 | 0 / 481 | 4.983 秒 | 2.41 |
 | 解除同步限制的诊断 | 720p | 499 | 3.6 | 59.98 | 59.48 | 0 / 481 | 4.978 秒 | 2.41 |
 
-系统列出了 144 Hz 显卡输出，但本次 Electron 测试会话只提供一个 1920 × 1080、32 Hz 的显示目标。默认模式的两次测试均触发帧率断言。对照组仅在测试启动参数中加入 `--disable-frame-rate-limit` 和 `--disable-gpu-vsync`，验证解码及合成能力。默认模式仍须在可用刷新率至少 60 Hz 的桌面会话中复测。基准脚本按平均帧率至少 59、每个约一秒窗口至少 55 检查。
+这轮历史测试中，Electron 只识别到一个 1920 × 1080、32 Hz 的显示目标。默认模式的两次测试均触发帧率断言。对照组仅在测试启动参数中加入 `--disable-frame-rate-limit` 和 `--disable-gpu-vsync`，验证解码及合成能力。144 Hz 桌面的复测见本文开头。基准脚本按平均帧率至少 59、每个约一秒窗口至少 55 检查。
 
 | 模式 | 画面 | Electron CPU 合计 | 各进程工作集之和 MiB | 视频编解码引擎 | GPU 进程独占显存 MiB | 工程含缓存 MiB |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |

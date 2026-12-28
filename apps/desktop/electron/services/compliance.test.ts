@@ -3,7 +3,7 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { SECOND, readEvidence, type MediaAsset } from '@lumia/core-schema'
-import { apply, createProject, insert, patch, speedRamp, uid } from '@lumia/editor-core'
+import { apply, createProject, insert, patch, setPropertyKey, speedRamp, uid } from '@lumia/editor-core'
 import { Mcp } from './mcp'
 import { Online } from './online'
 import { Skills } from './skills'
@@ -208,6 +208,7 @@ describe('Pre-Release Compliance: AI Privacy, License Inheritance, Public Share 
           type: 'replace',
           clip: {
             ...ramped,
+            keyframes: setPropertyKey(ramped, 0, ['opacity'], { opacity: 0.6 }).keyframes,
             localGrade: true,
             mask: {
               shape: 'pen',
@@ -249,6 +250,8 @@ describe('Pre-Release Compliance: AI Privacy, License Inheritance, Public Share 
     expect(graph).toContain("curves=master='0.00/0.000")
     expect(graph).toContain('mod(') // pen polygon ray-crossing mask
     expect(graph).toContain('[lgg0]') // localized grading overlay
+    expect(graph).toContain('[lgm0]format=rgba,split[vrgb0][voa0]')
+    expect(graph).toContain('[vpost0]split[vblur_src0][vfg_src0]')
     expect(graph).toContain('flags=bicubic,boxblur=14:2') // extend background
     expect(graph).toContain('equalizer=f=120:t=q:w=1.0:g=3.00')
     expect(graph).toContain('acompressor=threshold=-20dB:ratio=4.00')

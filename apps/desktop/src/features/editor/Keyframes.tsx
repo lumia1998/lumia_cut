@@ -1,18 +1,22 @@
 import { useRef, useState } from 'react'
 import { ClipboardCopy, ClipboardPaste, Diamond, ChevronLeft, ChevronRight, Trash2 } from 'lucide-react'
-import { timecode, type Clip, type Keyframe, type PoseChannel } from '@lumia/core-schema'
+import { frame, snapFrame, timecode, type Clip, type Keyframe, type PoseChannel } from '@lumia/core-schema'
 import {
+  channelKeyframes,
+  commonKeyCurve,
+  easedProgress,
   keyHasChannel,
+  mergeKeyframes,
   poseChannels,
   removePropertyKey,
-  setKey,
+  replace,
   setPropertyKey,
   sourceTick,
   timelineTick,
-  transformAt,
+  uid,
 } from '@lumia/editor-core'
 import { Tool, Button } from '../../components/ui'
-import { notify, seek, update, useEditor } from './state'
+import { commit, notify, seek, update, useEditor } from './state'
 
 const channelLabels: Record<PoseChannel, string> = {
   x: '位置 X',
@@ -32,8 +36,8 @@ const names: Record<Keyframe['easing'], string> = {
 }
 
 type KeyClipboard =
-  | { kind: 'single'; pose: Keyframe['pose']; easing: Keyframe['easing']; handles?: [number, number] }
-  | { kind: 'track'; base: number; keys: Keyframe[] }
+  | { kind: 'single'; key: Keyframe }
+  | { kind: 'track'; base: number; channel: 'all' | PoseChannel; keys: Keyframe[] }
 
 let keyClipboard: KeyClipboard | null = null
 
@@ -42,9 +46,9 @@ function BezierCurvePreview({
   onChange,
 }: {
   handles: [number, number]
-  onChange: (next: [number, number]) => void
+  onChange: (next: [number, number], group?: string) => void
 }) {
-  const svgRef = useRef<SVGSVGElement>(null)
+  const gesture = useRef<string | undefined>(undefined)
   const [dragging, setDragging] = useState<0 | 1 | null>(null)
   const [h1, h2] = handles
   const w = 180
@@ -55,64 +59,61 @@ function BezierCurvePreview({
   const pts: string[] = []
   for (let i = 0; i <= 24; i++) {
     const x = i / 24
-    const y = 3 * x * (1 - x) ** 2 * h1 + 3 * x ** 2 * (1 - x) * h2 + x ** 3
+    const y = easedProgress(x, { easing: 'bezier', handles })
     const px = pad + x * iw
     const py = pad + (1 - Math.max(0, Math.min(1, y))) * ih
     pts.push(`${i === 0 ? 'M' : 'L'} ${px.toFixed(1)} ${py.toFixed(1)}`)
   }
-  const p1x = pad + iw * 0.33
+  const p1x = pad + iw / 3
   const p1y = pad + (1 - h1) * ih
-  const p2x = pad + iw * 0.67
+  const p2x = pad + 2 * iw / 3
   const p2y = pad + (1 - h2) * ih
 
-  const startDrag = (index: 0 | 1) => (e: React.PointerEvent<SVGCircleElement>) => {
-    e.preventDefault()
-    e.stopPropagation()
-    setDragging(index)
-    const move = (ev: PointerEvent) => {
-      const svg = svgRef.current
-      if (!svg) return
-      const rect = svg.getBoundingClientRect()
-      const relY = ((ev.clientY - rect.top) / Math.max(1, rect.height)) * h
-      const norm = Math.max(0, Math.min(1, 1 - (relY - pad) / ih))
-      const val = Math.round(norm * 50) / 50
-      onChange(index === 0 ? [val, h2] : [h1, val])
-    }
-    const up = () => {
-      setDragging(null)
-      window.removeEventListener('pointermove', move)
-    }
-    window.addEventListener('pointermove', move)
-    window.addEventListener('pointerup', up, { once: true })
+  const startGesture = () => { gesture.current = uid() }
+  const endGesture = () => {
+    gesture.current = undefined
+    setDragging(null)
+  }
+  const dragHandle = (e: React.PointerEvent<SVGSVGElement>) => {
+    if (dragging === null || !e.currentTarget.hasPointerCapture(e.pointerId)) return
+    const matrix = e.currentTarget.getScreenCTM()
+    if (!matrix) return
+    const point = new DOMPoint(e.clientX, e.clientY).matrixTransform(matrix.inverse())
+    const norm = Math.max(0, Math.min(1, 1 - (point.y - pad) / ih))
+    const val = Math.round(norm * 50) / 50
+    onChange(dragging === 0 ? [val, h2] : [h1, val], gesture.current)
   }
 
   return (
     <div className="flex flex-col gap-1.5 p-2 rounded border border-[var(--slate-5)] bg-[var(--base)]">
-      <svg ref={svgRef} viewBox={`0 0 ${w} ${h}`} style={{ width: '100%', height: 68, display: 'block', touchAction: 'none' }}>
+      <svg
+        viewBox={`0 0 ${w} ${h}`}
+        style={{ width: '100%', height: 68, display: 'block', touchAction: 'none' }}
+        onPointerMove={dragHandle}
+        onLostPointerCapture={endGesture}
+      >
         <line x1={pad} y1={pad + ih} x2={pad + iw} y2={pad} stroke="var(--slate-5)" strokeDasharray="3 3" />
         <line x1={pad} y1={pad + ih} x2={p1x} y2={p1y} stroke="#38bdf8" strokeWidth={1} strokeOpacity={0.6} />
         <line x1={pad + iw} y1={pad} x2={p2x} y2={p2y} stroke="#f59e0b" strokeWidth={1} strokeOpacity={0.6} />
         <path d={pts.join(' ')} fill="none" stroke="var(--mint-9)" strokeWidth={2} />
-        <circle
-          cx={p1x}
-          cy={p1y}
-          r={dragging === 0 ? 6 : 4.5}
-          fill="#38bdf8"
-          stroke="var(--slate-1)"
-          strokeWidth={1.5}
-          style={{ cursor: 'ns-resize' }}
-          onPointerDown={startDrag(0)}
-        />
-        <circle
-          cx={p2x}
-          cy={p2y}
-          r={dragging === 1 ? 6 : 4.5}
-          fill="#f59e0b"
-          stroke="var(--slate-1)"
-          strokeWidth={1.5}
-          style={{ cursor: 'ns-resize' }}
-          onPointerDown={startDrag(1)}
-        />
+        {([0, 1] as const).map((index) => (
+          <circle
+            key={index}
+            cx={index === 0 ? p1x : p2x}
+            cy={index === 0 ? p1y : p2y}
+            r={dragging === index ? 6 : 4.5}
+            fill={index === 0 ? '#38bdf8' : '#f59e0b'}
+            stroke="var(--slate-1)"
+            strokeWidth={1.5}
+            style={{ cursor: 'ns-resize' }}
+            onPointerDown={(e) => {
+              e.preventDefault()
+              e.currentTarget.ownerSVGElement?.setPointerCapture(e.pointerId)
+              startGesture()
+              setDragging(index)
+            }}
+          />
+        ))}
       </svg>
       <div className="flex gap-1">
         {([
@@ -139,7 +140,11 @@ function BezierCurvePreview({
           max={1}
           step={0.02}
           value={h1}
-          onChange={(e) => onChange([+e.target.value, h2])}
+          onPointerDown={startGesture}
+          onPointerUp={endGesture}
+          onPointerCancel={endGesture}
+          onLostPointerCapture={endGesture}
+          onChange={(e) => onChange([+e.target.value, h2], gesture.current)}
         />
       </label>
       <label className="flex items-center justify-between text-xs gap-2">
@@ -151,7 +156,11 @@ function BezierCurvePreview({
           max={1}
           step={0.02}
           value={h2}
-          onChange={(e) => onChange([h1, +e.target.value])}
+          onPointerDown={startGesture}
+          onPointerUp={endGesture}
+          onPointerCancel={endGesture}
+          onLostPointerCapture={endGesture}
+          onChange={(e) => onChange([h1, +e.target.value], gesture.current)}
         />
       </label>
     </div>
@@ -163,88 +172,90 @@ export function Keyframes({ item }: { item: Clip }) {
   const fps = useEditor((s) => s.project.fps)
   const [, bump] = useState(0)
   const [channel, setChannel] = useState<'all' | PoseChannel>('all')
+  const [pickerOpen, setPickerOpen] = useState(false)
   const time = sourceTick(item, at)
   const keys = item.keyframes ?? []
+  const showChannels = !!keys.length || pickerOpen || channel !== 'all'
   const visible = keys.filter((k) => k.at >= item.in && k.at < item.out)
-  const activeVisible = channel === 'all' ? visible : visible.filter((k) => keyHasChannel(k, channel))
-  const current = activeVisible.find((k) => k.at === time)
+  const selected = channel === 'all' ? poseChannels : [channel]
+  const selectedKeys = (source: Keyframe[]) =>
+    channel === 'all' ? source : channelKeyframes({ keyframes: source }, channel)
+  const activeVisible = selectedKeys(visible)
+  const inRange = at >= item.start && at < item.end
+  const current = inRange ? activeVisible.find((k) => k.at === time) : undefined
+  const curve = current && commonKeyCurve(current)
   const reverse = 'reversed' in item && item.reversed
-  const earlier = activeVisible.findLast((key) => key.at < time)
-  const later = activeVisible.find((key) => key.at > time)
-  const before = reverse ? later : earlier
-  const after = reverse ? earlier : later
+  const keyTime = (key: Keyframe) => timelineTick(item, reverse ? key.at + 1 : key.at)
+  const byTime = reverse ? activeVisible.toReversed() : activeVisible
+  const before = byTime.findLast((key) => keyTime(key) < at)
+  const after = byTime.find((key) => keyTime(key) > at)
   const toggleKey = () => {
-    if (channel === 'all') {
-      if (current) {
-        const rest = keys.filter((k) => k.at !== time)
-        update({
-          ...item,
-          keyframes: rest.length ? rest : undefined,
-          transform: rest.length ? item.transform : transformAt(item, at),
-        })
-      } else {
-        update(setKey(item, at, transformAt(item, at)))
-      }
-      return
-    }
-    if (current) update(removePropertyKey(item, at, [channel]))
-    else update(setPropertyKey(item, at, [channel], transformAt(item, at)))
+    if (current) update(removePropertyKey(item, at, selected))
+    else update(setPropertyKey(item, at, selected, {}))
   }
-  const go = (key: Keyframe) => seek(timelineTick(item, key.at))
+  const go = (key: Keyframe) => seek(keyTime(key))
 
   const copyKeys = () => {
     if (current) {
-      keyClipboard = { kind: 'single', pose: { ...current.pose }, easing: current.easing, handles: current.handles }
+      keyClipboard = { kind: 'single', key: structuredClone(current) }
       bump((n) => n + 1)
       notify('已复制当前关键帧属性', 'ok')
-    } else if (visible.length) {
-      keyClipboard = { kind: 'track', base: item.in, keys: visible.map((k) => ({ ...k, pose: { ...k.pose } })) }
+    } else if (activeVisible.length) {
+      keyClipboard = { kind: 'track', channel, base: item.in, keys: structuredClone(activeVisible) }
       bump((n) => n + 1)
-      notify(`已复制整条关键帧轨道（${visible.length} 帧）`, 'ok')
+      notify(`已复制整条关键帧轨道（${activeVisible.length} 帧）`, 'ok')
     }
   }
 
   const pasteKeys = () => {
-    const clipData = keyClipboard
-    if (!clipData) return
+    if (!keyClipboard) return
+    const clipData = structuredClone(keyClipboard)
     if (clipData.kind === 'single') {
-      if (at < item.start || at >= item.end) return notify('请将播放头移到片段范围内再粘贴关键帧')
-      const added = setKey(item, at, { ...item.transform, ...clipData.pose }, clipData.easing)
-      if (clipData.handles && added.keyframes) {
-        const mapped = added.keyframes.map((k) => (k.at === time ? { ...k, handles: clipData.handles } : k))
-        update({ ...added, keyframes: mapped })
-      } else {
-        update(added)
-      }
-      notify('已粘贴关键帧到播放头', 'ok')
+      if (!inRange) return notify('请将播放头移到片段范围内再粘贴关键帧')
+      const [point] = selectedKeys([clipData.key])
+      if (!point) return notify('复制的关键帧不包含当前属性')
+      const keyframes = mergeKeyframes([...keys, { ...point, at: time }])
+      if (commit('粘贴关键帧', [replace({ ...item, keyframes })])) notify('已粘贴关键帧到播放头', 'ok')
       return
     }
-    const trackBase = clipData.base
-    const maxSpan = item.out - item.in - 1
-    const remapped = clipData.keys
-      .map((k) => ({
-        ...k,
-        at: Math.min(item.out - 1, Math.max(item.in, item.in + Math.min(maxSpan, Math.max(0, k.at - trackBase)))),
-      }))
-      .sort((a, b) => a.at - b.at)
-      .filter((k, i, arr) => i === 0 || k.at > arr[i - 1].at)
-    if (!remapped.length) return
-    update({ ...item, keyframes: remapped })
-    notify(`已粘贴 ${remapped.length} 个关键帧到当前片段`, 'ok')
+    // Preserve source offsets, but land on a seekable frame even when the target is shorter.
+    const step = frame(fps)
+    const lastFrame = Math.floor((item.end - 1) / step) * step
+    const mapped = selectedKeys(clipData.keys).map((key) => {
+      const source = Math.min(item.out - 1, item.in + key.at - clipData.base)
+      const tick = timelineTick(item, reverse ? source + 1 : source)
+      return { ...key, at: sourceTick(item, Math.min(lastFrame, snapFrame(tick, fps))) }
+    })
+    const remapped = mergeKeyframes(mapped)
+    if (!remapped.length) return notify('复制的轨道不包含当前属性')
+    const target = channel === 'all' ? clipData.channel : channel
+    const otherKeys = target === 'all' ? [] : removePropertyKey(item, at, [target], 'track').keyframes ?? []
+    const keyframes = otherKeys.length ? mergeKeyframes([...otherKeys, ...remapped]) : remapped
+    if (commit('粘贴关键帧轨道', [replace({ ...item, keyframes })])) {
+      notify(`已粘贴 ${remapped.length} 个关键帧到当前片段`, 'ok')
+    }
   }
 
-  const setHandles = (handles: [number, number]) => {
+  const setCurve = (easing: Keyframe['easing'], handles?: [number, number], group?: string) => {
     if (!current) return
-    update({
-      ...item,
-      keyframes: keys.map((k) => (k.at === current.at ? { ...k, easing: 'bezier', handles } : k)),
-    })
+    update(setPropertyKey(item, at, current.channels ?? poseChannels, current.pose, easing, handles), group)
   }
 
   return (
     <div className="keys">
       <div className="flex items-center gap-1">
-        <span className="grow">关键帧</span>
+        {keys.length ? <span className="grow">关键帧</span> : (
+          <button
+            className="grow text-left"
+            aria-label="选择关键帧属性"
+            aria-expanded={showChannels}
+            title="选择要添加关键帧的属性"
+            onClick={() => {
+              setPickerOpen(!showChannels)
+              if (showChannels) setChannel('all')
+            }}
+          >关键帧</button>
+        )}
         <Tool
           icon={ChevronLeft}
           label="上一关键帧"
@@ -255,14 +266,14 @@ export function Keyframes({ item }: { item: Clip }) {
           icon={Diamond}
           label={current ? '移除关键帧' : '添加关键帧'}
           aria-pressed={!!current}
-          disabled={at < item.start || at >= item.end}
+          disabled={!inRange}
           onClick={toggleKey}
         />
         <Tool icon={ChevronRight} label="下一关键帧" disabled={!after} onClick={() => after && go(after)} />
         <Tool
           icon={ClipboardCopy}
           label={current ? '复制此关键帧' : '复制全部关键帧'}
-          disabled={!visible.length}
+          disabled={!activeVisible.length}
           onClick={copyKeys}
         />
         <Tool
@@ -275,11 +286,12 @@ export function Keyframes({ item }: { item: Clip }) {
           <Tool
             icon={Trash2}
             label="清除关键帧"
-            onClick={() => update({ ...item, transform: transformAt(item, at), keyframes: undefined })}
+            disabled={!keys.some((key) => selected.some((ch) => keyHasChannel(key, ch)))}
+            onClick={() => update(removePropertyKey(item, at, selected, 'track'))}
           />
         )}
       </div>
-      {!!keys.length && (
+      {showChannels && (
         <>
           <div className="flex flex-wrap gap-1 text-xs" role="group" aria-label="关键帧属性通道">
             <Button
@@ -308,12 +320,12 @@ export function Keyframes({ item }: { item: Clip }) {
               <button
                 key={k.at}
                 title={
-                  timecode(timelineTick(item, k.at), fps) +
+                  timecode(keyTime(k), fps) +
                   (k.channels ? ` (${k.channels.map((ch) => channelLabels[ch]).join('/')})` : '')
                 }
-                aria-label={'定位 ' + timecode(timelineTick(item, k.at), fps)}
+                aria-label={'定位 ' + timecode(keyTime(k), fps)}
                 aria-pressed={k === current}
-                style={{ left: (100 * (timelineTick(item, k.at) - item.start)) / (item.end - item.start) + '%' }}
+                style={{ left: (100 * (keyTime(k) - item.start)) / (item.end - item.start) + '%' }}
                 onClick={() => go(k)}
               >
                 <Diamond size={12} fill="currentColor" />
@@ -326,23 +338,13 @@ export function Keyframes({ item }: { item: Clip }) {
                 出帧曲线
                 <select
                   aria-label="出帧曲线"
-                  value={current.easing}
+                  value={curve?.easing ?? 'mixed'}
                   onChange={(e) => {
                     const easing = e.target.value as Keyframe['easing']
-                    update({
-                      ...item,
-                      keyframes: keys.map((k) =>
-                        k.at === current.at
-                          ? {
-                              ...k,
-                              easing,
-                              ...(easing === 'bezier' ? { handles: k.handles ?? [0.15, 0.85] } : {}),
-                            }
-                          : k,
-                      ),
-                    })
+                    setCurve(easing, easing === 'bezier' ? curve?.handles ?? [0.15, 0.85] : undefined)
                   }}
                 >
+                  {!curve && <option disabled value="mixed">多种曲线</option>}
                   {Object.entries(names).map(([key, name]) => (
                     <option key={key} value={key}>
                       {name}
@@ -350,10 +352,10 @@ export function Keyframes({ item }: { item: Clip }) {
                   ))}
                 </select>
               </label>
-              {current.easing === 'bezier' && (
+              {curve?.easing === 'bezier' && (
                 <BezierCurvePreview
-                  handles={current.handles ?? [0.15, 0.85]}
-                  onChange={setHandles}
+                  handles={curve.handles ?? [0, 1]}
+                  onChange={(handles, group) => setCurve('bezier', handles, group)}
                 />
               )}
             </>

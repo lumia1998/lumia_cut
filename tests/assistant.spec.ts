@@ -1,11 +1,11 @@
-import { test,expect } from '@playwright/test'
+import { test,expect, type Page } from '@playwright/test'
 import { createServer } from 'node:http'
 import { join } from 'node:path'
 import {execFileSync} from 'node:child_process'
 import { readFile } from 'node:fs/promises'
 import {button,fixtures,launch,loadAssets,media,selectOutput,useInstalledModels,verifyExport} from './helpers'
 import { assertCleanLayout } from './ui-diagnostics'
-import { SECOND } from '../packages/core-schema/src/time'
+import { SECOND, timecode } from '../packages/core-schema/src/time'
 
 test('transcript edits preview, reject, ripple, undo and reopen with the remaining timed words', async ({}, info) => {
   const dir = info.outputPath('speech-edit')
@@ -73,6 +73,24 @@ test('transcript edits preview, reject, ripple, undo and reopen with the remaini
   }
 })
 
+async function enableMcp(page: Page, profile: string) {
+  await button(page, 'AI 设置').click()
+  await page.getByLabel('本地 MCP 服务').check()
+  await button(page, '保存设置').click()
+  await expect(page.getByRole('dialog')).toHaveCount(0)
+  const connection = JSON.parse(await readFile(join(profile, 'lumiacut', 'mcp.json'), 'utf8'))
+  return async (name: string, args = {}, authorized = true) => {
+    const response = await fetch(connection.url, {
+      method: 'POST', headers: authorized ? connection.headers : undefined,
+      body: JSON.stringify({ id: 1, jsonrpc: '2.0', method: 'tools/call', params: { name, arguments: args } }),
+    })
+    if (!authorized) return response.status
+    const body = await response.json()
+    expect(body.error).toBeUndefined()
+    return JSON.parse(body.result.content[0].text)
+  }
+}
+
 test('proposals must be confirmed, can be rejected, conflict, and undo',async ({},info)=>{
   const {app,page}=await launch(info.outputPath('profile'))
   try{
@@ -99,18 +117,108 @@ test('proposals must be confirmed, can be rejected, conflict, and undo',async ({
     await expect(page.locator('.clip')).toHaveCSS('width','84px')
     await button(page,'撤销本次修改').click()
     await expect(page.locator('.clip')).toHaveCSS('width','252px')
-    await button(page,'AI 设置').click()
-    await page.getByLabel('本地 MCP 服务').check()
-    await button(page,'保存设置').click()
-    await expect(page.getByRole('dialog')).toHaveCount(0)
-    const connection=JSON.parse(await readFile(join(info.outputPath('profile'),'lumiacut','mcp.json'),'utf8'))
-    const request={method:'POST',body:JSON.stringify({id:1,jsonrpc:'2.0',method:'tools/call',params:{name:'get_project_summary',arguments:{}}})}
-    expect((await fetch(connection.url,request)).status).toBe(403)
-    await expect.poll(async()=>{
-      const result=await (await fetch(connection.url,{...request,headers:connection.headers})).json()
-      return result.result?.content?.[0]?.text
-    }).toContain('输入文字')
+    const call = await enableMcp(page, info.outputPath('profile'))
+    expect(await call('get_project_summary', {}, false)).toBe(403)
+    const summary = () => call('get_project_summary')
+    // The first read after service startup must include the undo, even with a pending context debounce.
+    const initial = await summary()
+    expect(initial.clips).toMatchObject([{ kind: 'text', end: 3 * SECOND }])
+    expect(JSON.stringify(initial)).not.toContain('输入文字')
+    const proposed = await call('propose_magnetic_settings', { magnetic: true })
+    expect(proposed).toEqual({ queued: true, operationCount: 1 })
+    await expect(page.locator('.review-line')).toContainText('开启主轨磁吸联动')
+    await button(page, '接受').click()
+    expect((await summary()).settings.magnetic).toBeFalsy()
+    await button(page, '确认修改').click()
+    const saved = async () => {
+      await page.keyboard.press('Control+s')
+      await expect(page.locator('.save')).toContainText('已保存')
+      return page.evaluate(async () => (await window.lumia.open()).project)
+    }
+    const accepted = await saved()
+    expect(accepted.revision).toBe(initial.revision + 1)
+    expect(accepted.settings.magnetic).toBe(true)
+    await button(page, '撤销本次修改').click()
+    const reverted = await saved()
+    expect(reverted.settings.magnetic).toBeFalsy()
+    await app.evaluate(({ BrowserWindow }, p) => {
+      BrowserWindow.getAllWindows()[0].webContents.send('lumia:proposal', {
+        id: 'outside_settings', projectId: p.id, baseRevision: p.revision, actor: 'agent',
+        summary: '调整代理', intent: '调整代理', createdAt: new Date().toISOString(),
+        operations: [{ type: 'settings', settings: { ...p.settings, proxy: p.settings.proxy === 540 ? 720 : 540 } }],
+      })
+    }, reverted)
+    await expect(page.locator('.toast')).toContainText('只能调整磁吸')
+    await expect(page.locator('.review')).toHaveCount(0)
   }finally{await app.close()}
+})
+
+test('MCP follows a new edit during continuous playback and matches the paused frame', async ({}, info) => {
+  const profile = info.outputPath('profile')
+  const { app, page } = await launch(profile)
+  try {
+    const call = await enableMcp(page, profile)
+    const selection = () => call('get_timeline_selection')
+    await button(page, '添加文字').click()
+    await button(page, '播放').click()
+    await expect.poll(async () => (await selection()).tick, { timeout: 2000 }).toBeGreaterThan(SECOND / 4)
+    const current = await call('get_project_summary')
+    expect(current.clips).toMatchObject([{ kind: 'text' }])
+    const moving = await selection()
+    expect(moving.selected).toEqual([current.clips[0].id])
+    await expect.poll(async () => (await selection()).tick, { timeout: 1100 }).toBeGreaterThan(moving.tick)
+    await button(page, '暂停').click()
+    const stopped = await page.locator('.counter strong').innerText()
+    await expect.poll(async () => timecode((await selection()).tick, current.fps)).toBe(stopped)
+  } finally {
+    await app.close()
+  }
+})
+
+test('frame capture restores playback, ignores late completions after a seek and rejects obstructed frames', async ({}, info) => {
+  const { app, page } = await launch(info.outputPath('profile'))
+  try {
+    await button(page, '添加文字').click()
+    const counter = page.locator('.counter strong')
+    const capture = (requestId: string) => app.evaluate(async ({ BrowserWindow, ipcMain }, input) => {
+      const win = BrowserWindow.getAllWindows()[0]
+      const ready = new Promise<string>((resolve) => {
+        ipcMain.once('lumia:captureFrameReady', async (_event, id, rect, error) => {
+          if (error || id !== input.requestId) return resolve(error ?? 'wrong request')
+          const image = await win.webContents.capturePage(rect)
+          resolve(image.isEmpty() ? 'empty frame' : 'ok')
+        })
+      })
+      win.webContents.send('lumia:captureFrame', input)
+      return ready
+    }, { requestId, at: 2 * SECOND })
+    const done = async (requestId: string) => {
+      await app.evaluate(({ BrowserWindow }, id) =>
+        BrowserWindow.getAllWindows()[0].webContents.send('lumia:captureFrameDone', id), requestId)
+      await page.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))))
+    }
+    await button(page, '播放').click()
+    await expect(button(page, '暂停')).toBeVisible()
+    expect(await capture('playing')).toBe('ok')
+    await expect(counter).toHaveText('00:00:02:00')
+    await done('playing')
+    await expect(button(page, '暂停')).toBeVisible()
+    await button(page, '暂停').click()
+    expect(await counter.textContent()).toMatch(/^00:00:0[01]:/)
+
+    expect(await capture('seeking')).toBe('ok')
+    await done('playing')
+    await expect(counter).toHaveText('00:00:02:00')
+    await button(page, '下一帧').click()
+    await done('seeking')
+    await expect(counter).toHaveText('00:00:02:01')
+    await button(page, '项目设置').click()
+    expect(await capture('dialog')).toContain('弹窗')
+    await done('dialog')
+    await expect(counter).toHaveText('00:00:02:01')
+  } finally {
+    await app.close()
+  }
 })
 test('new-track proposals render a ghost lane on an empty timeline',async ({},info)=>{
   const {app,page}=await launch(info.outputPath('ghost-lane'))
@@ -121,6 +229,60 @@ test('new-track proposals render a ghost lane on an empty timeline',async ({},in
     await button(page,'拒绝').click()
     await expect(page.locator('.ghost-lane')).toHaveCount(0)
   }finally{await app.close()}
+})
+
+test('partial previews follow the checked steps, reverse application undoes as a single change', async ({}, info) => {
+  const { app, page } = await launch(info.outputPath('review-steps'))
+  try {
+    await button(page, '添加文字').click()
+    const saved = async () => {
+      await page.keyboard.press('Control+s')
+      await expect(page.locator('.save')).toContainText('已保存')
+      return page.evaluate(async () => (await window.lumia.open()).project)
+    }
+    const base = await saved()
+    await app.evaluate(({ BrowserWindow }, p) => {
+      const lane = p.tracks.overlay[0]
+      const operations = ['第一步', '第二步'].flatMap((text, index) => {
+        const trackId = 'step_track_' + index
+        return [
+          { type: 'addTrack', track: { ...lane, id: trackId, clips: [] }, index: p.tracks.overlay.length + index },
+          { type: 'insert', clip: { ...lane.clips[0], id: 'step_clip_' + index, trackId, text } },
+        ]
+      })
+      BrowserWindow.getAllWindows()[0].webContents.send('lumia:proposal', {
+        id: 'two_titles', projectId: p.id, baseRevision: p.revision, actor: 'agent',
+        summary: '添加两层标题', intent: '添加两层标题', createdAt: new Date().toISOString(), operations,
+      })
+    }, base)
+    const first = page.getByLabel('选择修改项 1')
+    const second = page.getByLabel('选择修改项 2')
+    await second.uncheck()
+    await button(page, '接受已选 (1/2)').click()
+    await expect(button(page, '确认应用已选 (1/2)')).toBeVisible()
+    await first.uncheck()
+    await expect(page.locator('.ghost')).toHaveCount(0)
+    await second.check()
+    await expect(page.locator('[data-ghost-lane="step_track_1"] .ghost')).toHaveCount(1)
+    await button(page, '预览已选 (1/2)').click()
+    await expect(button(page, '查看原片')).toBeVisible()
+    await expect(page.locator('.preview .layer-target')).toHaveCount(0)
+    await expect(button(page, '圈选给 AI')).toBeDisabled()
+    await button(page, '接受已选 (1/2)').click()
+    await expect(page.locator('.clip.text')).toHaveCount(1)
+    await button(page, '确认应用已选 (1/2)').click()
+    await expect(first).not.toBeChecked()
+    await expect(button(page, '接受')).toBeDisabled()
+    expect((await saved()).tracks.overlay.map((t) => t.id)).toEqual([base.tracks.overlay[0].id, 'step_track_1'])
+    await first.check()
+    await button(page, '接受').click()
+    await button(page, '确认修改').click()
+    expect((await saved()).tracks.overlay.map((t) => t.id)).toEqual([base.tracks.overlay[0].id, 'step_track_0', 'step_track_1'])
+    await button(page, '撤销本次修改').click()
+    expect((await saved()).tracks).toEqual(base.tracks)
+  } finally {
+    await app.close()
+  }
 })
 
 test('Magpie local gateway discovers multi-channel models, handles empty catalog, and persists per-route protocol',async ({},info)=>{
@@ -337,9 +499,12 @@ test('built-in AI runs unified API tools, captures live preview_frame, supports 
         }))
         return
       }
-      res.end(JSON.stringify({
-        choices: [{ message: { content: '已记住你的字幕白字偏好，后续自动生效。' } }],
-      }))
+      const replies = [
+        '已记住你的字幕白字偏好，后续自动生效。',
+        '已将字幕字号调整为 48 号。',
+        '仅查看当前时间线结构。',
+      ]
+      res.end(JSON.stringify({ choices: [{ message: { content: replies[stage - 4] } }] }))
       return
     }
     res.statusCode = 404
@@ -386,14 +551,23 @@ test('built-in AI runs unified API tools, captures live preview_frame, supports 
 
     // Selective proposal acceptance: uncheck group 2 (bloom effect), apply only group 1 (title)
     await page.getByLabel('选择修改项 2').uncheck()
+    await expect(page.locator('.ghost')).toHaveCount(1)
+    await expect(page.locator('.ghost-lane.text')).toHaveCount(1)
+    await expect(page.locator('.ghost-lane.effect')).toHaveCount(0)
+    await button(page, '预览已选 (1/2)').click()
+    await expect(button(page, '查看原片')).toBeVisible()
+    await expect(page.locator('.clip.text')).toHaveCount(0)
     await button(page, '接受已选 (1/2)').click()
     await button(page, '确认应用已选 (1/2)').click()
     await expect(page.locator('.clip.text')).toHaveCount(1)
     await expect(page.locator('.clip.effect')).toHaveCount(0)
+    await expect(page.locator('.ghost')).toHaveCount(0)
     await button(page, '拒绝').click()
 
     // Turn 2: verify multi-turn conversation history + Hindsight memory persistence & recall
-    await page.getByLabel('剪辑指令').fill('记住以后字幕不要用黄色，改为简洁白字')
+    const original = '记住以后做教程的字幕统一用36号简洁白字加两像素黑色描边'
+    const correction = original.replace('36号', '48号')
+    await page.getByLabel('剪辑指令').fill(original)
     await button(page, '发送').click()
     await expect(page.getByText('已记住你的字幕白字偏好')).toBeVisible({ timeout: 15000 })
     expect(calls).toHaveLength(4)
@@ -405,7 +579,63 @@ test('built-in AI runs unified API tools, captures live preview_frame, supports 
     expect(String(turn2.messages[0].content)).toContain('Hindsight')
 
     // Verify creator memory bank persisted atomically on disk
-    await expect.poll(async () => readFile(join(profile, 'lumiacut', 'memory', 'creator.json'), 'utf8').catch(() => '')).toContain('简洁白字')
+    await expect.poll(async () => readFile(join(profile, 'lumiacut', 'memory', 'creator.json'), 'utf8').catch(() => '')).toContain(original)
+    await page.getByLabel('剪辑指令').fill(correction)
+    await button(page, '发送').click()
+    await expect(page.getByText('已将字幕字号调整为 48 号。')).toBeVisible()
+    expect(calls[4].messages[0].content).toContain(original)
+
+    // The next request must exclude earlier messages, memory and tool access after revocation.
+    await page.evaluate(async () => {
+      const { settings } = await window.lumia.aiStatus(false)
+      await window.lumia.preferences({ ...settings, shareTranscript: false, shareSkill: false, shareFrames: false })
+    })
+    await page.getByLabel('剪辑指令').fill('请检查一下时间线结构')
+    await button(page, '发送').click()
+    await expect(page.getByText('仅查看当前时间线结构。')).toBeVisible({ timeout: 15000 })
+    expect(calls).toHaveLength(6)
+    const privateTurn = calls[5]
+    expect(JSON.stringify(privateTurn.messages)).not.toMatch(/测试 片段|开场主标题|简洁白字|开场标题与柔光|字幕白字偏好|data:image/)
+    const allowed = privateTurn.tools!.map((tool) => tool.function?.name)
+    expect(allowed).toContain('get_project_summary')
+    for (const tool of ['read_transcript', 'preview_frame', 'load_skill_evidences', 'evaluate_style_fidelity']) {
+      expect(allowed).not.toContain(tool)
+    }
+    await button(page, 'AI 设置').click()
+    await page.getByText('查看与清除本地 AI 记忆', { exact: true }).click()
+    const filter = page.getByLabel('按工程筛选记忆')
+    const memories = page.getByRole('list', { name: '本地 AI 记忆' })
+    await expect(memories).toContainText('用户部分接受了提案')
+    await expect(memories).not.toContainText(correction)
+    const projectOption = await filter.inputValue()
+    expect(projectOption).toMatch(/^project:/)
+    await filter.selectOption('creator')
+    await expect(memories).toContainText(correction)
+    await expect(memories).not.toContainText(original)
+    await expect(memories).not.toContainText('用户部分接受了提案')
+    await button(page, '固定记忆').click()
+    await expect(memories).toContainText('已固定')
+    await button(page, '修改记忆').click()
+    const edited = correction.replace('48号', '42号')
+    await page.getByLabel('记忆内容').fill(edited)
+    await button(page, '保存记忆').click()
+    await expect(memories).toContainText(edited)
+    await filter.selectOption(projectOption)
+    await expect(memories).toContainText('用户部分接受了提案')
+    await expect(memories).not.toContainText(edited)
+    await filter.selectOption('creator')
+    await expect(memories).toContainText(edited)
+    await button(page, '取消固定').click()
+    await expect(button(page, '固定记忆')).toBeVisible()
+    await button(page, '删除记忆').click()
+    await button(page, '确认删除这条记忆').click()
+    await expect(page.getByRole('dialog')).toContainText('长期偏好共 0 条有效记忆')
+    await filter.selectOption(projectOption)
+    await expect(memories).toContainText('用户部分接受了提案')
+    await button(page, '清除全部本地记忆').click()
+    await button(page, '确认清除全部本地记忆').click()
+    await expect(page.getByRole('dialog')).toContainText('全部工程共 0 条有效记忆')
+    await expect(readFile(join(profile, 'lumiacut', 'memory', 'creator.json'))).rejects.toMatchObject({ code: 'ENOENT' })
   } finally {
     await app.close()
     await new Promise<void>((resolve) => server.close(() => resolve()))

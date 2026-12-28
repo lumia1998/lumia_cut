@@ -2,6 +2,7 @@ import { expect, test } from '@playwright/test'
 import { mkdir, readFile, rename } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { join } from 'node:path'
+import { SECOND } from '../packages/core-schema/src/time'
 import { button, launch, loadAssets, media, selectOutput, verifyExport } from './helpers'
 
 test('a partial dubbing retry only synthesizes failed or edited lines and reuses the same audio track', async ({}, info) => {
@@ -9,7 +10,10 @@ test('a partial dubbing retry only synthesizes failed or edited lines and reuses
   const { app, page } = await launch(dir)
   const requests: string[] = []
   const file = join(dir, 'reply.wav')
+  const longer = join(dir, 'longer.wav')
   let rejectSecond = true
+  let releaseSpeech!: () => void
+  const firstResponse = new Promise<void>((resolve) => { releaseSpeech = resolve })
   const server = createServer(async (req, res) => {
     if (req.url === '/v1/models?kind=speech')
       return res.end(JSON.stringify({ data: [{ id: 'test/voice', kind: 'speech' }] }))
@@ -18,11 +22,13 @@ test('a partial dubbing retry only synthesizes failed or edited lines and reuses
     for await (const chunk of req) body += chunk.toString()
     const { input } = JSON.parse(body)
     requests.push(input)
-    if (input === '第二句' && rejectSecond) return res.writeHead(400).end()
-    res.writeHead(200, { 'Content-Type': 'audio/wav' }).end(await readFile(file))
+    if (requests.length === 1) await firstResponse
+    if ((input === '第二句' && rejectSecond) || input === '重配第二句') return res.writeHead(400).end()
+    res.writeHead(200, { 'Content-Type': 'audio/wav' }).end(await readFile(input === '改词' ? longer : file))
   })
   try {
     media(['-y', '-f', 'lavfi', '-i', 'sine=frequency=330:duration=0.5', file])
+    media(['-y', '-f', 'lavfi', '-i', 'sine=frequency=330:duration=4', longer])
     await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
     const address = server.address()
     if (!address || typeof address === 'string') throw Error('missing port')
@@ -39,9 +45,26 @@ test('a partial dubbing retry only synthesizes failed or edited lines and reuses
     }
     const submit = button(page, '批量合成配音并入轨')
     await submit.click()
+    await expect.poll(() => requests).toEqual(['第一句'])
+    await expect(button(page, '关闭')).toBeDisabled()
+    await expect(page.getByRole('tab', { name: '模板工程' })).toBeDisabled()
+    await page.keyboard.press('Escape')
+    await expect(page.getByLabel('第 1 句配音台词')).toHaveValue('第一句')
+    await button(page, '本句完成后停止').click()
+    releaseSpeech()
+    await expect(submit).toBeEnabled()
+    await expect(page.locator('.dub-badge.done')).toHaveCount(1)
+    expect(requests).toEqual(['第一句'])
+    await submit.click()
     await expect(page.locator('.dub-badge.failed')).toHaveCount(1)
     await expect(page.locator('.dub-badge.done')).toHaveCount(1)
     expect(requests).toEqual(['第一句', '第二句'])
+    await page.getByRole('tab', { name: '模板工程' }).click()
+    await expect(page.getByLabel('第 1 句配音台词')).toBeHidden()
+    await page.getByRole('tab', { name: '智能配音' }).click()
+    await button(page, '同步字幕').click()
+    await expect(page.getByLabel('第 2 句配音台词')).toHaveValue('第二句')
+    await expect(page.locator('.dub-badge.done')).toHaveCount(1)
     rejectSecond = false
     await submit.click()
     await expect(page.locator('.dub-badge.done')).toHaveCount(2)
@@ -51,16 +74,60 @@ test('a partial dubbing retry only synthesizes failed or edited lines and reuses
     await expect(page.locator('.dub-badge.done')).toHaveCount(2)
     expect(requests).toEqual(['第一句', '第二句', '第二句'])
     await page.getByLabel('第 1 句配音台词').fill('改词')
+    await page.getByLabel('第 2 句配音台词').fill('重配第二句')
     await submit.click()
-    await expect(page.locator('.dub-badge.done')).toHaveCount(2)
-    expect(requests).toEqual(['第一句', '第二句', '第二句', '改词'])
+    await expect(page.locator('.dub-badge.failed')).toHaveCount(1)
+    await expect(page.locator('.dub-badge.done')).toHaveCount(1)
+    const sent = ['第一句', '第二句', '第二句', '改词', '重配第二句']
+    expect(requests).toEqual(sent)
     await button(page, '关闭').click()
     await page.keyboard.press('Control+s')
     await expect(page.locator('.save')).toContainText('已保存')
     const tracks = await page.evaluate(async () => (await window.lumia.open()).project.tracks.audio)
     expect(tracks).toHaveLength(1)
     expect(tracks[0].clips.map((clip) => clip.transform.volume)).toEqual([0.7, 0.7])
+    const [extended, retained] = tracks[0].clips
+    expect(extended.end).toBe(4 * SECOND)
+    expect(retained.start).toBe(extended.end)
+    expect(retained.end - retained.start).toBe(SECOND / 2)
+
+    // Editing an imported subtitle does not turn it into a manually added line.
+    await button(page, '添加文字').click()
+    await page.getByLabel('文字内容').fill('工程字幕原文')
+    await page.getByLabel('文字内容').blur()
+    await button(page, '创作工作台').click()
+    await page.getByRole('tab', { name: '智能配音' }).click()
+    await page.getByLabel('批量配音引擎').selectOption('magpie')
+    await page.getByLabel('第 1 句配音台词').fill('工程字幕改写后')
+    await submit.click()
+    await expect(page.locator('.dub-badge.failed')).toHaveAttribute('title', /允许发送逐字稿/)
+    expect(requests).toEqual(sent)
+    await page.evaluate(async () => {
+      const { settings } = await window.lumia.aiStatus(false)
+      await window.lumia.preferences({ ...settings, shareTranscript: true })
+    })
+    await submit.click()
+    await expect(page.locator('.dub-badge.done')).toHaveCount(1)
+    expect(requests.at(-1)).toBe('工程字幕改写后')
+    await button(page, '删除配音行 1').click()
+    await button(page, '同步字幕').click()
+    await expect(page.getByLabel('第 1 句配音台词')).toHaveValue('工程字幕原文')
+    await submit.click()
+    await expect(page.locator('.dub-badge.done')).toHaveCount(1)
+    expect(requests.at(-1)).toBe('工程字幕原文')
+    const submitted = requests.length
+    await button(page, '删除配音行 1').click()
+    await button(page, '同步字幕').click()
+    await submit.click()
+    await expect(page.locator('.dub-badge.done')).toHaveCount(1)
+    expect(requests).toHaveLength(submitted)
+    await button(page, '关闭').click()
+    await page.keyboard.press('Control+s')
+    await expect(page.locator('.save')).toContainText('已保存')
+    const finalTracks = await page.evaluate(async () => (await window.lumia.open()).project.tracks.audio)
+    expect(finalTracks.map((track) => track.clips.length).sort()).toEqual([1, 2])
   } finally {
+    releaseSpeech()
     server.close()
     await app.close()
   }
@@ -125,6 +192,22 @@ test('smart batch dubbing, 2D digital human with transparent background, express
     const barsCount = await page.locator('.mouth-bar').count()
     expect(barsCount).toBeGreaterThan(10)
     await button(page, '平滑口型').click()
+    const bar = page.locator('.mouth-bar').nth(3)
+    await bar.click()
+    const mouth = await bar.getAttribute('title')
+    const pressed = page.getByRole('group', { name: '口型状态预览' }).locator('[aria-pressed=true]')
+    const state = await pressed.innerText()
+    await page.getByRole('tab', { name: '智能配音' }).click()
+    await expect(page.locator('.dub-badge.done')).toHaveCount(1)
+    await page.getByRole('tab', { name: '数字人与口型' }).click()
+    await expect(page.getByLabel('选择数字人角色')).toHaveValue('cat')
+    await expect(page.getByLabel('选择数字人表情')).toHaveValue('happy')
+    await expect(voices.locator('option:checked')).toHaveText('speech-pause.wav')
+    await expect(bar).toHaveAttribute('title', mouth!)
+    await expect(pressed).toHaveText(state)
+    await expect.poll(() => page.getByLabel('数字人透明背景预览').evaluate((canvas: HTMLCanvasElement) =>
+      canvas.getContext('2d')!.getImageData(canvas.width / 2, canvas.height / 2, 1, 1).data[3],
+    )).toBeGreaterThan(0)
     await button(page, '添加到时间线').click()
     await expect(page.locator('.modal')).toBeHidden()
 

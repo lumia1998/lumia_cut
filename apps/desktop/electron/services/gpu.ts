@@ -8,6 +8,7 @@ import type { PicturePlan } from '../../shared/picture'
 import { readCube } from './lut'
 import { inputFile, seconds, type Progress } from './media'
 import type { MediaTools } from './tools'
+import type { ExportWork } from './exportWork'
 
 interface Setup {
   width: number
@@ -146,7 +147,7 @@ export function shaderFrameSize(
   }
 }
 
-export async function preparePictures(tools: MediaTools, p: Project, options: ExportOptions, work: string,
+export async function preparePictures(tools: MediaTools, p: Project, options: ExportOptions, work: ExportWork,
   signal: AbortSignal, report: Progress, host: RenderHost | undefined,
   timing: (clip: PicturePlan['clip'], rate: string) => string[]) {
   const result = new Map<string, string>()
@@ -178,12 +179,12 @@ export async function preparePictures(tools: MediaTools, p: Project, options: Ex
       : ['-ss', seconds(clip.in), '-t', seconds(clip.out - clip.in)]
     const filters = [...timing(clip, rate), 'scale=' + width + ':' + height, 'format=rgba', 'tpad=stop_mode=clone:stop=-1']
     const args = [...source, ...inputFile(asset.sourcePath), '-vf', filters.join(',')]
-    const file = join(work, 'picture-' + clip.id + '.mkv')
-    await streamFrames(host, tools, { width, height, plan }, args, file, rate, count, first, step, signal,
-      (n) => {
-        if (n === count || n % 4 === 1) report(.01 + .48 * (i + n / count) / plans.length,
-          `画面渲染 ${i + 1}/${plans.length} · ${n}/${count} 帧`)
-      })
+    const { file } = await work.encode('picture-' + clip.id + '.mkv', (target) =>
+      streamFrames(host, tools, { width, height, plan }, args, target, rate, count, first, step, signal,
+        (n) => {
+          if (n === count || n % 4 === 1) report(.01 + .48 * (i + n / count) / plans.length,
+            `画面渲染 ${i + 1}/${plans.length} · ${n}/${count} 帧`)
+        }))
     result.set(clip.id, file)
     plan.lut = undefined
   }

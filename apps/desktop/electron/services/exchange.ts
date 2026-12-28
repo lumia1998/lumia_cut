@@ -138,6 +138,7 @@ export class Exchange {
             const a = assets.get(c.assetId)!
             if (
               c.keyframes?.length ||
+              ('stretch' in c && c.stretch && c.stretch.x !== c.stretch.y) ||
               (format !== 'otio' && JSON.stringify(c.transform) !== JSON.stringify(initialTransform))
             )
               warnings.add('部分变换、音量或关键帧需在目标软件中调整')

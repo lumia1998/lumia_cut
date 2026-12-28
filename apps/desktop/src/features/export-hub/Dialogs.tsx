@@ -2,7 +2,6 @@ import { useEffect, useMemo, useState, type ReactNode } from 'react'
 import {
   AlertTriangle,
   Check,
-  CircleX,
   FileUp,
   FolderOpen,
   FolderPlus,
@@ -43,18 +42,20 @@ import {
   type StorageStats,
 } from '@lumia/core-schema'
 import { estimateExport } from '../../../shared/exportEstimate'
-import { Button, Modal, Tool } from '../../components/ui'
+import { Button, MessageToast, Modal, Tool } from '../../components/ui'
 import {
   acceptRecovery,
   allPasteCategories,
   commit,
   dismissRecovery,
-  hydrateLoadedProject,
+  switchProject,
   isBusy,
   notify,
+  pasteCategories,
   pasteClipAttributes,
   relinkMissingFolder,
   restoreDefaultShortcuts,
+  restoreSnapshot,
   saveNow,
   set,
   state,
@@ -72,6 +73,7 @@ import {
   cancelActiveQueueItem,
   clearFinishedQueue,
   enqueueScenes,
+  latestCompletedExport,
   pauseQueue,
   removeQueueItem,
   retryFailedQueue,
@@ -309,7 +311,8 @@ function Export() {
   const hasFailed = queue.items.some((it) => it.status === 'failed' || it.status === 'cancelled')
   const hasQueued = queue.items.some((it) => it.status === 'queued')
   const hasActiveItem = queue.items.some((it) => it.status === 'running')
-  const lastDone = queue.items.findLast((it) => it.status === 'succeeded')
+  const hasSucceeded = queue.items.some((it) => it.status === 'succeeded')
+  const lastDone = latestCompletedExport(queue.items)
   return (
     <Modal title="导出视频与队列" className={tab === 'queue' ? 'export-modal modal-wide' : 'export-modal'}>
       <div className="ai-tabs" role="tablist" aria-label="导出模式">
@@ -585,7 +588,7 @@ function Export() {
                   重试失败项
                 </Button>
               )}
-              {lastDone && (
+              {hasSucceeded && (
                 <Button className="small" onClick={clearFinishedQueue}>
                   清除已完成
                 </Button>
@@ -629,71 +632,65 @@ function ProjectsModal() {
   const [list, setList] = useState<ProjectSummary[]>([])
   const [name, setName] = useState('')
   const [presetKey, setPresetKey] = useState('9:16-1080')
-  const [busy, setBusy] = useState(false)
+  const [operation, setOperation] = useState<'switch' | 'delete'>()
+  const busy = !!operation
+  const switching = operation === 'switch'
   useEffect(() => {
     void window.lumia.listProjects().then(setList).catch(notify)
   }, [])
-  const createNew = async () => {
-    setBusy(true)
-    try {
-      if (!(await saveNow())) return
-      await flushQueue()
-      const chosen = canvasPresets.find((c) => c.key === presetKey) ?? canvasPresets[0]
-      const res = await window.lumia.createProject(name.trim() || '未命名项目', {
-        width: chosen.width,
-        height: chosen.height,
-      } as CanvasSize)
-      hydrateLoadedProject(res)
-      notify('已新建工程', 'ok')
-    } catch (error) {
-      notify(error)
-    } finally {
-      setBusy(false)
-    }
+  const createNew = () => {
+    const chosen = canvasPresets.find((c) => c.key === presetKey) ?? canvasPresets[0]
+    return window.lumia.createProject(name.trim() || '未命名项目', {
+      width: chosen.width,
+      height: chosen.height,
+    } as CanvasSize)
   }
-  const openProject = async (id: string) => {
-    setBusy(true)
+  const changeProject = async (id?: string) => {
+    const project = state().project
+    setOperation('switch')
     try {
       if (!(await saveNow())) return
       await flushQueue()
-      const res = await window.lumia.switchProject(id)
-      hydrateLoadedProject(res)
-      if (!res.warning) notify('已切换工程', 'ok')
+      if (state().modal !== 'projects') return
+      if (state().project !== project) return notify('工程已更新，请重新操作')
+      const res = await switchProject(id ? () => window.lumia.switchProject(id) : createNew)
+      if (!res.warning) notify(id ? '已切换工程' : '已新建工程', 'ok')
     } catch (error) {
       notify(error)
     } finally {
-      setBusy(false)
+      setOperation(undefined)
     }
   }
   const removeProject = async (id: string) => {
-    setBusy(true)
+    setOperation('delete')
     try {
       setList(await window.lumia.deleteProject(id))
     } catch (error) {
       notify(error)
     } finally {
-      setBusy(false)
+      setOperation(undefined)
     }
   }
   return (
-    <Modal title="项目草稿箱" className="modal-wide">
+    <Modal title="项目草稿箱" className="modal-wide" closeDisabled={switching}>
       <div className="flex flex-col gap-2 min-h-0">
-        <div className="flex gap-2 shrink-0">
+        <div className="new-project flex gap-2 shrink-0">
           <input
             aria-label="新工程名"
             placeholder="新建项目名称"
             className="grow"
+            disabled={switching}
             value={name}
             onChange={(e) => setName(e.target.value)}
           />
-          <select aria-label="新工程画布" value={presetKey} onChange={(e) => setPresetKey(e.target.value)}>
+          <select aria-label="新工程画布" disabled={switching} value={presetKey} onChange={(e) => setPresetKey(e.target.value)}>
             {canvasPresets.map((c) => (
               <option key={c.key} value={c.key}>
                 {c.label}
               </option>
             ))}
           </select>
-          <Button className="primary small" disabled={busy} onClick={() => void createNew()}>
+          <Button className="primary small" disabled={busy} onClick={() => void changeProject()}>
             <FolderPlus size={14} />
             新建
           </Button>
@@ -711,7 +708,7 @@ function ProjectsModal() {
               </div>
               {!p.current && (
                 <>
-                  <Button className="secondary small" disabled={busy} onClick={() => void openProject(p.id)}>
+                  <Button className="secondary small" disabled={busy} onClick={() => void changeProject(p.id)}>
                     打开
                   </Button>
                   <Tool icon={Trash2} label="删除项目" disabled={busy} onClick={() => void removeProject(p.id)} />
@@ -802,7 +799,10 @@ function PasteModal() {
   const project = useEditor((s) => s.project)
   const targetIds = useEditor((s) => s.pasteTargets) ?? []
   const copied = useEditor((s) => s.copiedStyle)
-  const [selected, setSelected] = useState<PasteCategory[]>(allPasteCategories)
+  const targets = allClips(project.tracks).filter((c) => targetIds.includes(c.id))
+  const available = new Set(targets.flatMap((clip) => pasteCategories(copied, clip)))
+  const choices = allPasteCategories.filter((key) => available.has(key))
+  const [selected, setSelected] = useState<PasteCategory[]>(choices)
 
   const toggle = (cat: PasteCategory) => {
     setSelected((prev) => (prev.includes(cat) ? prev.filter((c) => c !== cat) : [...prev, cat]))
@@ -819,7 +819,6 @@ function PasteModal() {
   ]
 
   const applySelected = () => {
-    const targets = allClips(project.tracks).filter((c) => targetIds.includes(c.id))
     pasteClipAttributes(targets, selected)
     set({ modal: null })
   }
@@ -830,15 +829,17 @@ function PasteModal() {
         <p className="text-xs text-[var(--muted)]">尚未复制片段属性。</p>
       ) : (
         <>
-          <div className="flex flex-wrap gap-1">
-            <Button className="small" onClick={() => setSelected(allPasteCategories)}>全选</Button>
-            <Button className="small" onClick={() => setSelected(['color'])}>仅调色</Button>
-            <Button className="small" onClick={() => setSelected(['transform'])}>仅变换</Button>
-            <Button className="small" onClick={() => setSelected(['keyframes'])}>仅关键帧</Button>
-            <Button className="small" onClick={() => setSelected(['audio'])}>仅音频</Button>
-          </div>
+          {choices.length > 1 && (
+            <div className="flex flex-wrap gap-1">
+              <Button className="small" onClick={() => setSelected(choices)}>全选</Button>
+              {available.has('color') && <Button className="small" onClick={() => setSelected(['color'])}>仅调色</Button>}
+              {available.has('transform') && <Button className="small" onClick={() => setSelected(['transform'])}>仅变换</Button>}
+              {available.has('keyframes') && <Button className="small" onClick={() => setSelected(['keyframes'])}>仅关键帧</Button>}
+              {available.has('audio') && <Button className="small" onClick={() => setSelected(['audio'])}>仅音频</Button>}
+            </div>
+          )}
           <div className="flex flex-col gap-2">
-            {options.map((opt) => (
+            {options.filter((opt) => available.has(opt.id)).map((opt) => (
               <label key={opt.id} className="flex items-start gap-2 text-xs cursor-pointer">
                 <input
                   type="checkbox"
@@ -867,15 +868,21 @@ function PasteModal() {
 
 function StorageModal() {
   const [stats, setStats] = useState<StorageStats>()
-  const [snaps, setSnaps] = useState<SnapshotInfo[]>([])
-  const [busy, setBusy] = useState(false)
+  const [snaps, setSnaps] = useState<SnapshotInfo[]>()
+  const [busy, setBusy] = useState(true)
+  const [restoring, setRestoring] = useState(false)
 
   const refreshData = async () => {
     setBusy(true)
     try {
-      const [info, list] = await Promise.all([window.lumia.cacheInfo(false), window.lumia.snapshots()])
-      setStats(info)
-      setSnaps(list)
+      // Saving rotates the oldest snapshot. List only versions still available.
+      await saveNow()
+      // An unreadable project can block safe cache cleanup while backups are still accessible.
+      const [info, list] = await Promise.allSettled([window.lumia.cacheInfo(false), window.lumia.snapshots()])
+      setStats(info.status === 'fulfilled' ? info.value : undefined)
+      setSnaps(list.status === 'fulfilled' ? list.value : undefined)
+      if (list.status === 'rejected') notify(list.reason)
+      else if (info.status === 'rejected') notify(info.reason)
     } catch (error) {
       notify(error)
     } finally {
@@ -903,13 +910,14 @@ function StorageModal() {
 
   const restore = async (name: string) => {
     setBusy(true)
+    setRestoring(true)
     try {
-      const res = await window.lumia.restoreSnapshot(name)
-      hydrateLoadedProject(res)
-      notify('已恢复到所选历史版本', 'ok')
+      await restoreSnapshot(name)
+      if (state().modal === 'storage') setSnaps(await window.lumia.snapshots())
     } catch (error) {
       notify(error)
     } finally {
+      setRestoring(false)
       setBusy(false)
     }
   }
@@ -922,15 +930,21 @@ function StorageModal() {
   ]
 
   return (
-    <Modal title="存储、缓存管理与工程备份" className="modal-wide">
+    <Modal title="存储、缓存管理与工程备份" className="modal-wide" closeDisabled={restoring}>
       <div className="config-list">
         <div className="flex items-center justify-between gap-2">
           <h3>分类缓存统计</h3>
-          <Button className="secondary small" disabled={busy} onClick={() => void clean(true)}>
+          <Button className="secondary small shrink-0" disabled={busy || !stats} onClick={() => void clean(true)}>
             <Trash2 size={13} />
             清理全部安全缓存
           </Button>
         </div>
+        {!busy && (!stats || !snaps) && (
+          <div className="flex items-center justify-between gap-2" role="alert">
+            <p>{!stats ? '缓存统计读取失败，已暂停清理。' : '备份列表读取失败。'}</p>
+            <Button className="secondary small shrink-0" onClick={() => void refreshData()}>重新读取</Button>
+          </div>
+        )}
         {rows.map((row) => {
           const item = stats?.[row.key]
           return (
@@ -940,10 +954,10 @@ function StorageModal() {
                 <p>{row.desc}</p>
               </div>
               <span className="time shrink-0">
-                {item ? `${item.count} 项 · ${formatBytes(item.bytes)}` : '统计中…'}
+                {item ? `${item.count} 项 · ${formatBytes(item.bytes)}` : busy ? '统计中…' : '不可用'}
               </span>
               <Button
-                className="small"
+                className="small shrink-0"
                 disabled={busy || !item?.removable}
                 onClick={() => void clean([row.key])}
               >
@@ -954,19 +968,21 @@ function StorageModal() {
         })}
 
         <div className="flex items-center justify-between gap-2 pt-2 border-t border-[var(--slate-5)]">
-          <div>
+          <div className="min-w-0">
             <h3>缺失素材批量重新链接</h3>
-            <p>原片整体移动到新文件夹时，一键按文件校验和批量重新链接。</p>
+            <p>选择原片所在文件夹，按文件内容匹配素材。</p>
           </div>
-          <Button className="secondary small" disabled={busy} onClick={() => void relinkMissingFolder()}>
+          <Button className="secondary small shrink-0" disabled={busy} onClick={() => void relinkMissingFolder()}>
             <Link2 size={13} />
             按文件夹批量重链
           </Button>
         </div>
 
         <div className="pt-2 border-t border-[var(--slate-5)]">
-          <h3>工程历史备份快照（最近 {snaps.length} 个版本）</h3>
-          {snaps.length === 0 ? (
+          <h3>工程历史备份快照{snaps && `（最近 ${snaps.length} 个版本）`}</h3>
+          {!snaps ? (
+            <p className="text-xs text-[var(--muted)]">{busy ? '读取中…' : '备份列表不可用。'}</p>
+          ) : snaps.length === 0 ? (
             <p className="text-xs text-[var(--muted)]">暂无历史快照。</p>
           ) : (
             <div className="flex flex-col gap-1.5 mt-2">
@@ -976,7 +992,7 @@ function StorageModal() {
                     <History size={12} className="inline mr-1" />
                     版本 rev {snap.revision} · {new Date(snap.updatedAt).toLocaleString()}
                   </span>
-                  <Button className="small" disabled={busy} onClick={() => void restore(snap.name)}>
+                  <Button className="small shrink-0" disabled={busy} onClick={() => void restore(snap.name)}>
                     恢复此版本
                   </Button>
                 </div>
@@ -1121,9 +1137,10 @@ function Errors() {
 function Status() {
   const job = useEditor((s) => s.job)
   const hasMissing = useEditor((s) => s.missing.length > 0)
-  const message = useEditor((s) => s.message)
-  const messageTone = useEditor((s) => s.messageTone)
+  const modal = useEditor((s) => s.modal)
   const recovery = useEditor((s) => s.recovery)
+  const restoring = useEditor((s) => s.restoring)
+  const queueActive = useEditor((s) => s.queueActive)
   const busy = isBusy(job)
   const failed = job?.status === 'failed'
   const Icon = busy ? LoaderCircle : failed ? AlertTriangle : Check
@@ -1136,21 +1153,15 @@ function Status() {
             <h3>检测到异常退出前的未保存编辑</h3>
             <p>检查点时间：{new Date(recovery.savedAt).toLocaleString()}（rev {recovery.project.revision}）</p>
           </div>
-          <Button className="primary small" onClick={() => void acceptRecovery()}>
-            立即恢复
+          <Button className="primary small" disabled={busy || queueActive || restoring} onClick={() => void acceptRecovery()}>
+            {restoring ? '恢复中…' : '立即恢复'}
           </Button>
-          <Button className="small" onClick={() => void dismissRecovery()}>
+          <Button className="small" disabled={restoring} onClick={() => void dismissRecovery()}>
             忽略
           </Button>
         </div>
       )}
-      {message && (
-        <div className="toast">
-          {messageTone === 'ok' ? <Check size={16} /> : <CircleX size={16} />}
-          <span>{message}</span>
-          <Tool icon={X} label="忽略" onClick={() => set({ message: undefined, messageTone: undefined })} />
-        </div>
-      )}
+      {!modal && <MessageToast />}
       {job && (
         <div className="toast">
           <Icon size={16} />

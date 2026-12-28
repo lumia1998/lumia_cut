@@ -4,7 +4,6 @@ import {
   averageSpeed,
   bubbleTemplate,
   defaultStyleTuning,
-  duration as sceneDuration,
   filterCatalog,
   frame,
   fxTemplate,
@@ -715,7 +714,8 @@ export function planStyleCompare(
 export interface StyleFidelityReport {
   skillId: string
   skillName: string
-  overallScore: number
+  overallScore: number | null
+  scoredDimensions: number
   metrics: {
     actualMeanShotSeconds: number
     targetMeanShotSeconds?: number
@@ -743,18 +743,26 @@ export interface StyleFidelityReport {
  */
 export function evaluateStyleFidelity(project: Project, skill: SkillManifest): StyleFidelityReport {
   const rules = (skill.profile?.rules ?? []).filter((r) => r.enabled)
-  const mainPictures = project.tracks.main.clips.filter((c): c is Picture => c.kind === 'video' || c.kind === 'image')
-  const totalSec = Math.max(0.1, sceneDuration(project.tracks) / SECOND)
+  const main = project.tracks.main
+  const mainPictures = main.hidden ? [] : main.clips.filter((c): c is Picture => c.kind === 'video' || c.kind === 'image')
+  const totalSec = mainPictures.reduce((sum, clip) => sum + clip.end - clip.start, 0) / SECOND
   const minutes = Math.max(1 / 60, totalSec / 60)
   const actualMeanShot = mainPictures.length ? totalSec / mainPictures.length : 0
   const actualCpm = mainPictures.length > 1 ? Math.round(((mainPictures.length - 1) / minutes) * 10) / 10 : 0
 
-  const all = lanes(project.tracks).filter((t) => !t.hidden).flatMap((t) => t.clips)
+  const tracks = lanes(project.tracks)
+  const all = tracks.filter((t) => !t.hidden).flatMap((t) => t.clips)
   const motionAndFxClips =
     mainPictures.filter((c) => (c.keyframes?.length ?? 0) >= 2 || (c.kind === 'video' && !!c.speedCurve)).length +
     all.filter((c) => c.kind === 'effect').length
   const transitionClips = mainPictures.filter((c) => c.transitionIn || c.transitionOut).length
-  const sfxClips = project.tracks.audio.filter((t) => !t.hidden && !t.muted).flatMap((t) => t.clips).length
+  const solo = tracks.some((track) => track.solo)
+  const builtins = new Set(project.assets.filter((asset) => asset.origin?.provider === 'LumiaCut').map((asset) => asset.id))
+  const sfxClips = project.tracks.audio
+    .filter((track) => !track.hidden && !track.muted && track.gain !== 0 && (!solo || track.solo))
+    .flatMap((track) => track.clips)
+    .filter((clip) => clip.kind === 'audio' && (clip.sfx ?? builtins.has(clip.assetId)) &&
+      clip.transform.volume > 0 && (!clip.volumeKeys?.length || clip.volumeKeys.some((key) => key.value > 0))).length
   const gradedClips = mainPictures.filter((c) => !!c.filter).length
   const captionClips = all.filter((c): c is TextClip => c.kind === 'text' && (isSubtitle(c) || !!c.caption))
 
@@ -861,11 +869,15 @@ export function evaluateStyleFidelity(project: Project, skill: SkillManifest): S
     }
   }
 
-  const overallScore = scores.length ? Math.round(scores.reduce((a, b) => a + b, 0) / scores.length) : 100
+  const overallScore = scores.length ? Math.round(scores.reduce((a, b) => a + b, 0) / scores.length) : null
+  if (overallScore === null) {
+    gaps.push(mainPictures.length ? '风格中暂无可评分的目标，请启用风格规则或设置镜头节奏' : '暂无可评分的内容，请检查主轨画面和风格规则')
+  }
   return {
     skillId: skill.id,
     skillName: skill.name,
     overallScore,
+    scoredDimensions: scores.length,
     metrics: {
       actualMeanShotSeconds: Number(actualMeanShot.toFixed(2)),
       ...(targetMeanShot ? { targetMeanShotSeconds: Number(targetMeanShot.toFixed(2)) } : {}),

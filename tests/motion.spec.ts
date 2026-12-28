@@ -156,6 +156,187 @@ function analyzeBlue(path: string, at: string) {
   }
   return { x: (left + right) / 2, y: (top + bottom) / 2, width: right - left, height: bottom - top, peak }
 }
+test('each curve drag has one undo step and panning does not move the selected layer', async ({}, info) => {
+  const dir = info.outputPath('gestures')
+  const { app, page } = await launch(dir, ['--force-device-scale-factor=1'])
+  try {
+    const source = join(dir, 'test.png')
+    media(['-f', 'lavfi', '-i', 'color=blue:s=480x480', '-frames:v', '1', source])
+    await loadAssets(app, page, [source])
+    await button(page, '添加 test.png').click()
+    await page.locator('summary').filter({ hasText: '滤镜与调色' }).click()
+    await page.locator('summary').filter({ hasText: 'HSL 7色' }).click()
+    const point = page.locator('.curve-graph:visible circle').nth(2)
+    async function drag(delta: number) {
+      await point.scrollIntoViewIfNeeded()
+      const box = (await point.boundingBox())!
+      const x = box.x + box.width / 2
+      const y = box.y + box.height / 2
+      await page.mouse.move(x, y)
+      await page.mouse.down()
+      await page.mouse.move(x, y + delta, { steps: 8 })
+      await page.mouse.up()
+    }
+    const original = (await point.getAttribute('cy'))!
+    await drag(-18)
+    const first = (await point.getAttribute('cy'))!
+    expect(Number(first)).toBeLessThan(Number(original))
+    await drag(26)
+    expect(Number(await point.getAttribute('cy'))).toBeGreaterThan(Number(original))
+    await page.keyboard.press('Control+z')
+    await expect(point).toHaveAttribute('cy', first)
+    await page.keyboard.press('Control+z')
+    await expect(point).toHaveAttribute('cy', original)
+    await page.getByLabel('预览缩放').selectOption('1.5')
+    const layer = page.locator('.layer-target')
+    const screen = page.locator('.screen')
+    const start = (await layer.boundingBox())!
+    const x = start.x + start.width / 2
+    const y = start.y + start.height / 2
+    const left = (await screen.boundingBox())!.x
+    await page.mouse.move(x, y)
+    await page.keyboard.down('Alt')
+    await page.mouse.down()
+    await page.mouse.move(x + 36, y, { steps: 4 })
+    await page.mouse.up()
+    await page.keyboard.up('Alt')
+    await expect.poll(async () => (await screen.boundingBox())!.x - left).toBeCloseTo(36, 0)
+    expect((await layer.boundingBox())!.x - start.x).toBeCloseTo(36, 0)
+    await page.mouse.down()
+    await page.mouse.move(x + 80, y)
+    await page.evaluate(() => window.dispatchEvent(new Event('blur')))
+    await page.mouse.up()
+    expect((await layer.boundingBox())!.x - start.x).toBeCloseTo(36, 0)
+  } finally {
+    await app.close()
+  }
+})
+
+test('unlocked horizontal scale rotates with the picture and survives undo, save and export', async ({}, info) => {
+  const dir = info.outputPath('axes')
+  const { app, page } = await launch(dir, ['--force-device-scale-factor=1'])
+  try {
+    const source = join(dir, 'axes.png')
+    media(['-f', 'lavfi', '-i', 'color=blue:s=480x480', '-frames:v', '1', source])
+    await loadAssets(app, page, [source])
+    await button(page, '添加 axes.png').click()
+    await button(page, '解锁宽高比').click()
+    await page.getByLabel('横向缩放', { exact: true }).fill('50')
+    await expect(page.getByLabel('纵向缩放', { exact: true })).toHaveValue('100')
+    await page.getByLabel('旋转', { exact: true }).fill('90')
+    await button(page, '锁定宽高比').click()
+    await button(page, '添加关键帧').click()
+    await button(page, '还原变换').click()
+    await expect(page.getByLabel('旋转', { exact: true })).toHaveValue('0')
+    await page.keyboard.press('Control+z')
+    await expect(page.getByLabel('旋转', { exact: true })).toHaveValue('90')
+    await page.keyboard.press('Control+s')
+    await expect(page.locator('.save')).toContainText('已保存')
+    await page.reload()
+    await expect(page.locator('.layer-target')).toHaveCount(1)
+    const preview = info.outputPath('axes-preview.png')
+    await page.locator('.screen').screenshot({ path: preview, style: '.layer-target { visibility: hidden }' })
+    const file = join(dir, 'axes.mp4')
+    await selectOutput(app, file)
+    await button(page, '导出').click()
+    await page.getByLabel('分辨率').selectOption('720')
+    await page.getByLabel('硬件加速').uncheck()
+    await button(page, '开始导出').click()
+    await verifyExport(page)
+    for (const sample of [preview, file]) {
+      const region = analyzeBlue(sample, '0')
+      expect(Math.abs(region.width - 180)).toBeLessThan(4)
+      expect(Math.abs(region.height - 90)).toBeLessThan(4)
+      expect(Math.abs(region.x - 160)).toBeLessThan(3)
+      expect(Math.abs(region.y - 90)).toBeLessThan(3)
+    }
+  } finally {
+    await app.close()
+  }
+})
+
+test('glitch entrance keeps its horizontal motion and fade in the exported frames', async ({}, info) => {
+  const dir = info.outputPath('glitch')
+  const { app, page } = await launch(dir, ['--force-device-scale-factor=1'])
+  try {
+    const source = join(dir, 'square.png')
+    media(['-f', 'lavfi', '-i', 'color=blue:s=480x480', '-frames:v', '1', source])
+    await button(page, '项目设置').click()
+    await page.getByLabel('帧率').selectOption('24')
+    await button(page, '保存设置').click()
+    await loadAssets(app, page, [source])
+    await button(page, '添加 square.png').click()
+    await page.locator('.properties summary').filter({ hasText: /^转场$/ }).click()
+    await page.getByLabel('入场转场').selectOption('glitch')
+    await button(page, '下一帧').click()
+    await button(page, '下一帧').click()
+    const preview = info.outputPath('glitch-preview.png')
+    await page.locator('.screen').screenshot({ path: preview, style: '.layer-target { visibility: hidden }' })
+    const file = join(dir, 'glitch.mp4')
+    await selectOutput(app, file)
+    await button(page, '导出').click()
+    await page.getByLabel('分辨率').selectOption('720')
+    await page.getByLabel('帧率').selectOption('24')
+    await page.getByLabel('硬件加速').uncheck()
+    await button(page, '开始导出').click()
+    await verifyExport(page)
+    const screen = analyzeBlue(preview, '0')
+    const encoded = analyzeBlue(file, '0.08333')
+    const steady = analyzeBlue(file, '0.5')
+    expect(screen.x - steady.x).toBeGreaterThan(4)
+    expect(Math.abs(encoded.x - screen.x)).toBeLessThan(2)
+    expect(Math.abs(encoded.peak - screen.peak)).toBeLessThan(20)
+  } finally {
+    await app.close()
+  }
+})
+
+test('canvas fill follows the current video frame and covers the screen independently of foreground transforms', async ({}, info) => {
+  const dir = info.outputPath('fill')
+  const { app, page } = await launch(dir, ['--force-device-scale-factor=1'])
+  try {
+    const source = join(dir, 'fill.mp4')
+    media(['-f', 'lavfi', '-i', 'color=red:s=240x480:d=1:r=30', '-f', 'lavfi', '-i', 'color=blue:s=240x480:d=1:r=30',
+      '-filter_complex', '[0:v][1:v]concat=n=2:v=1:a=0', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', source])
+    await loadAssets(app, page, [source])
+    await button(page, '添加 fill.mp4').click()
+    await page.getByLabel('缩放', { exact: true }).fill('40')
+    await page.getByLabel('水平', { exact: true }).fill('20')
+    await page.getByLabel('旋转', { exact: true }).fill('45')
+    for (const mode of ['blur', 'extend']) {
+      await button(page, '项目设置').click()
+      await page.getByLabel('画布背景填充').selectOption(mode)
+      await button(page, '保存设置').click()
+      await expect(page.locator('.screen video')).toHaveCount(1)
+      const background = page.locator('.canvas-fill canvas')
+      const currentColor = () => background.evaluate((canvas: HTMLCanvasElement) => {
+        const [r, , b] = canvas.getContext('2d')!.getImageData(3, 3, 1, 1).data
+        return b - r
+      })
+      await page.locator('.ruler-hit').click({ position: { x: 42, y: 12 } })
+      await expect.poll(currentColor).toBeLessThan(-190)
+      await page.locator('.ruler-hit').click({ position: { x: 126, y: 12 } })
+      await expect.poll(currentColor).toBeGreaterThan(190)
+      const preview = info.outputPath(mode + '.png')
+      await page.locator('.screen').screenshot({ path: preview, style: '.layer-target { visibility: hidden }' })
+      const file = join(dir, mode + '.mp4')
+      await selectOutput(app, file)
+      await button(page, '导出').click()
+      await page.getByLabel('分辨率').selectOption('720')
+      await page.getByLabel('硬件加速').uncheck()
+      await button(page, '开始导出').click()
+      await verifyExport(page)
+      expect(analyzeBlue(file, '0.5').peak).toBe(0)
+      for (const region of [analyzeBlue(preview, '0'), analyzeBlue(file, '1.5')]) {
+        expect(region.width).toBeGreaterThan(315)
+        expect(region.height).toBeGreaterThan(175)
+      }
+    }
+  } finally {
+    await app.close()
+  }
+})
+
 test('asymmetric crop after mirroring matches exported pixels and rotated fit/fill updates the current key', async ({}, info) => {
   const dir = info.outputPath('frame')
   const { app, page } = await launch(dir, ['--force-device-scale-factor=1'])
@@ -361,6 +542,37 @@ test('keyframe editor matches encoded position, alpha, scale and rotation', asyn
     await expect(page.getByLabel('水平', { exact: true })).toBeDisabled()
     await page.locator('.ruler-hit').click({ position: { x: 42, y: 12 } })
     await expect(page.getByLabel('水平', { exact: true })).toBeEnabled()
+    await button(page, '上一关键帧').click()
+    const easing = page.getByLabel('出帧曲线')
+    await button(page, '透明 2').click()
+    await easing.selectOption('hold')
+    await button(page, '位置 X 2').click()
+    await expect(easing).toHaveValue('linear')
+    await easing.selectOption('bezier')
+    const handle = page.getByLabel('贝塞尔前段控制点')
+    await handle.scrollIntoViewIfNeeded()
+    const initial = await handle.inputValue()
+    const box = await handle.boundingBox()
+    if (!box) throw Error('缺少贝塞尔手柄')
+    const y = box.y + box.height / 2
+    await page.mouse.move(box.x + box.width * 0.2, y)
+    await page.mouse.down()
+    await page.mouse.move(box.x + box.width * 0.75, y, { steps: 8 })
+    await page.mouse.up()
+    expect(Number(await handle.inputValue())).toBeGreaterThan(0.65)
+    await button(page, '撤销 Ctrl+Z').click()
+    await expect(handle).toHaveValue(initial)
+    await easing.selectOption('linear')
+    await button(page, '全部 (2)').click()
+    await expect(easing).toHaveValue('mixed')
+    await page.keyboard.press('Control+s')
+    await expect(page.locator('.save')).toContainText('已保存')
+    await page.reload()
+    await page.locator('.clip.shape').click()
+    await page.locator('.ruler-hit').click({ position: { x: 42, y: 12 } })
+    await expect(page.getByLabel('水平', { exact: true })).toHaveValue('0')
+    await expect(page.getByLabel('旋转', { exact: true })).toHaveValue('45')
+    await expect(page.getByLabel('不透明度', { exact: true })).toHaveValue('100')
     await page.screenshot({ path: info.outputPath('keyframes.png') })
     const file = join(dir, 'keys.mp4')
     await selectOutput(app, file)
@@ -384,8 +596,22 @@ test('keyframe editor matches encoded position, alpha, scale and rotation', asyn
       [end.height, 50],
     ])
       expect(Math.abs(value - expected)).toBeLessThan(3)
+    expect(mid.peak / start.peak).toBeGreaterThan(0.9)
     expect(end.peak / start.peak).toBeGreaterThan(0.41)
     expect(end.peak / start.peak).toBeLessThan(0.62)
+    await button(page, '透明 2').click()
+    await button(page, '复制全部关键帧').click()
+    await page.locator('.ruler-hit').click({ position: { x: 252, y: 12 } })
+    await button(page, '添加图形').click()
+    await expect(page.locator('.clip.shape')).toHaveCount(2)
+    await page.getByLabel('水平', { exact: true }).fill('7')
+    await button(page, '粘贴关键帧').click()
+    await page.locator('.ruler-hit').click({ position: { x: 294, y: 12 } })
+    await expect(page.getByLabel('水平', { exact: true })).toHaveValue('7')
+    await expect(page.getByLabel('不透明度', { exact: true })).toHaveValue('100')
+    await page.locator('.ruler-hit').click({ position: { x: 336, y: 12 } })
+    await expect(page.getByLabel('不透明度', { exact: true })).toHaveValue('50')
+    await expect(page.getByLabel('旋转', { exact: true })).toHaveValue('0')
   } finally {
     await app.close()
   }

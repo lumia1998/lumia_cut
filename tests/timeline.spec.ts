@@ -226,6 +226,52 @@ test('multi-duration proposal keeps detached sound and captions through reopen a
   }
 })
 
+test('timeline drag cancels on blur and only the initiating pointer can commit', async ({}, info) => {
+  const { app, page } = await launch(info.outputPath('timeline-pointer'))
+  try {
+    await button(page, '添加文字').click()
+    const clip = page.locator('.clip.text')
+    const guide = page.locator('.track-inner .drop-guide')
+    const before = await readSavedProject(page)
+    const box = (await clip.boundingBox())!
+    const x = box.x + box.width / 2
+    const y = box.y + box.height / 2
+    const startDrag = async () => {
+      await page.mouse.move(x, y)
+      await page.mouse.down()
+      await page.mouse.move(x + 42, y)
+      await expect(guide).toBeVisible()
+    }
+
+    await startDrag()
+    await page.evaluate(() => window.dispatchEvent(new Event('blur')))
+    await expect(guide).toBeHidden()
+    await expect(clip).toHaveCSS('opacity', '1')
+    await page.mouse.move(x + 84, y)
+    await page.mouse.up()
+    const canceled = await readSavedProject(page)
+    expect(canceled.revision).toBe(before.revision)
+    expect(canceled.tracks).toEqual(before.tracks)
+
+    await startDrag()
+    await page.evaluate(() => {
+      window.dispatchEvent(new PointerEvent('pointerup', { pointerId: 77 }))
+      window.dispatchEvent(new PointerEvent('pointermove', { pointerId: 88, clientX: 0, clientY: 0 }))
+      window.dispatchEvent(new PointerEvent('pointercancel', { pointerId: 88 }))
+    })
+    await expect(guide).toBeVisible()
+    await expect(clip).toHaveCSS('left', '0px')
+    await page.mouse.move(x + 84, y)
+    await page.mouse.up()
+    await expect(guide).toBeHidden()
+    const moved = await readSavedProject(page)
+    expect(moved.revision).toBe(before.revision + 1)
+    expect(moved.tracks.overlay[0].clips[0].start).toBe(SECOND)
+  } finally {
+    await app.close()
+  }
+})
+
 test('precision timeline editing: single-undo slider, detachSound inheritance, snap guide, locked track, deep copy, selective paste, reload fidelity', async ({}, info) => {
   const dir = info.outputPath('timeline')
   await mkdir(dir, { recursive: true })

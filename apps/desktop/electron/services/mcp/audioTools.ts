@@ -59,7 +59,10 @@ export const audioTools: McpToolDef[] = [
       }
       const asset = p.assets.find((a) => a.id === args.assetId)
       if (asset?.kind !== 'audio') throw Error('音频不存在')
-      return assistantPatch(p, '添加音效', insert(p, asset, args.at))
+      const ops = insert(p, asset, args.at)
+      const last = ops.at(-1)
+      if (last?.type === 'insert' && last.clip.kind === 'audio') last.clip.sfx = true
+      return assistantPatch(p, '添加音效', ops)
     },
   }),
   defineTool({

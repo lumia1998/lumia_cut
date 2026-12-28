@@ -494,6 +494,7 @@ describe('Priority 1–4 Pro Timeline, Audio, and AI Filmmaking Operations', () 
     )
 
     const beforeFidelity = evaluateStyleFidelity(proj, manifest)
+    if (beforeFidelity.overallScore === null) throw Error('预期有可评分的风格规则')
     expect(beforeFidelity.overallScore).toBeLessThan(50)
     expect(beforeFidelity.gaps.length).toBeGreaterThanOrEqual(2)
 

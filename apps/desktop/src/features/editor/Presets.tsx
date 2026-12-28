@@ -8,6 +8,7 @@ import {
   filterCatalog,
   filterPreset,
   initialTransform,
+  isAdjustmentLayer,
   isGpuTransition,
   savedTextStyle,
   transitionCatalog,
@@ -45,7 +46,7 @@ export function TransitionsPanel() {
   const [side, setSide] = useState<'in' | 'out' | 'bridge'>('in')
   const [seconds, setSeconds] = useState(0.5)
   const activeClip = allClips(project.tracks).find(
-    (c): c is VisualClip => c.kind !== 'audio' && c.kind !== 'effect' && selected.includes(c.id),
+    (c): c is VisualClip => c.kind !== 'audio' && c.kind !== 'effect' && !isAdjustmentLayer(c) && selected.includes(c.id),
   )
   const currentType = activeClip
     ? side !== 'out'
@@ -54,15 +55,18 @@ export function TransitionsPanel() {
     : undefined
 
   const applyTransition = (type: TransitionType | null) => {
-    const targets = resolveTargetClips().filter((clip) => {
+    const field = side === 'out' ? 'transitionOut' : 'transitionIn'
+    const candidates = resolveTargetClips()
+    const targets = candidates.filter((clip) => {
+      if (isAdjustmentLayer(clip)) return !type && side !== 'bridge' && Boolean(clip[field])
       const picture = clip.kind === 'image' || clip.kind === 'video'
       if (side !== 'bridge') return picture || !isGpuTransition(type ?? undefined)
       const track = [project.tracks.main, ...project.tracks.overlay].find((t) => t.id === clip.trackId)
       return picture && track?.clips.some((c) => c.end === clip.start)
     })
+    if (!targets.length && candidates.some(isAdjustmentLayer)) return notify('调节图层仅用于调色，请选择画面片段应用转场')
     if (!targets.length && side === 'bridge') return notify('请选中紧接上一段的画面片段')
     if (!targets.length) return notify('请先在时间线上添加视频或图片片段')
-    const field = side === 'out' ? 'transitionOut' : 'transitionIn'
     const tr = type ? { type, durationTicks: Math.round(seconds * SECOND), bridge: side === 'bridge' } : undefined
     const label = { in: '入场', out: '退场', bridge: '片间' }[side]
     const ops = targets.map((c) => replace({ ...c, [field]: tr }))

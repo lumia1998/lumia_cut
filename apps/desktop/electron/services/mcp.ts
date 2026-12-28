@@ -8,15 +8,15 @@ import {
   allClips,
   duration,
   SECOND,
+  selectionRegion,
   type PatchProposal,
   type Project,
-  type StoredTemplate,
   type WorkshopChatContext,
 } from '@lumia/core-schema'
 import type { Studio } from './studio'
 import type { AgentToolSpec } from './agent'
-import type { HindsightMemory } from './memory'
-import type { CapturedFrame, McpToolDef, PrivacyFlags } from './mcp/types'
+import { sharingKey, type HindsightMemory } from './memory'
+import type { CapturedFrame, McpRuntime, McpToolDef, PrivacyFlags } from './mcp/types'
 import { workshopTools } from './mcp/workshopTools'
 import { timelineTools } from './mcp/timelineTools'
 import { visualTools } from './mcp/visualTools'
@@ -34,6 +34,8 @@ const allTools: McpToolDef[] = [
 ]
 
 const toolRegistry = new Map<string, McpToolDef>(allTools.map((tool) => [tool.name, tool]))
+const privateDefaults: PrivacyFlags = { shareTranscript: false, shareSkill: false, shareFrames: false }
+const regionMetadata = selectionRegion.omit({ thumbnail: true })
 
 function safeToken(header: string | undefined, secret: string) {
   if (!header || !secret) return false
@@ -59,22 +61,81 @@ function privacyBlocked(tool: McpToolDef, prefs?: PrivacyFlags): string | null {
 export class Mcp {
   studio?: Studio
   memory?: HindsightMemory
-  loadTemplates?: () => Promise<StoredTemplate[]>
+  loadTemplates?: McpRuntime['loadTemplates']
   captureFrame?: (at: number, project: Project, maxWidth?: number) => Promise<CapturedFrame>
   privacy?: () => PrivacyFlags
   private server?: Server
   private secret = ''
   port?: number
-  project?: Project
+  private activeProject?: Project
+  private contextRevision = 0
+  private regionCapture?: { context: string; image: string; layers: Map<string, string> }
+  get project() {
+    return this.activeProject
+  }
+  set project(project: Project | undefined) {
+    if (project?.id !== this.activeProject?.id || project?.sceneId !== this.activeProject?.sceneId) {
+      this.invalidateRequests()
+      this.selection = { selected: [], tick: 0 }
+    }
+    this.activeProject = project
+  }
+  invalidateRequests() {
+    this.contextRevision++
+    this.regionCapture = undefined
+  }
+  get contextKey() {
+    return JSON.stringify([
+      this.contextRevision, this.project?.id, this.studio?.skills.attached?.id,
+      this.memory?.revision, sharingKey(this.privacy?.()),
+    ])
+  }
+
+  rememberRegion(context: string, image: string) {
+    if (context !== this.contextKey) throw Error('圈选画面已失效，请在当前工程重新圈选')
+    if (!this.project) return
+    const layers = new Map(allClips(this.project.tracks).map((clip) => [clip.id, clip.kind]))
+    this.regionCapture = { context, image, layers }
+  }
+
+  regionContext(image: string, text: string, shareTranscript: boolean) {
+    const capture = this.regionCapture
+    if (!capture || capture.context !== this.contextKey || capture.image !== image)
+      throw Error('圈选画面已失效，请在当前工程重新圈选')
+    const suffix = text.match(/\n选区 (\{[^\r\n]*\})$/)?.[1]
+    let metadata: unknown
+    try {
+      metadata = JSON.parse(suffix ?? '')
+    } catch {
+      throw Error('圈选信息无效，请重新圈选')
+    }
+    const region = regionMetadata.safeParse(metadata)
+    if (!region.success || region.data.ids.some((id) => !capture.layers.has(id)))
+      throw Error('圈选图层已变化，请重新圈选')
+    if (!shareTranscript && region.data.ids.some((id) => capture.layers.get(id) === 'text'))
+      throw Error('圈选包含可编辑文字，请移除圈选或允许发送逐字稿')
+    return region.data
+  }
+
+  // A caller may further restrict sharing, never expand the desktop policy.
+  permissions(requested: PrivacyFlags): PrivacyFlags {
+    const current = this.privacy?.() ?? requested
+    return {
+      shareTranscript: requested.shareTranscript === true && current.shareTranscript === true,
+      shareSkill: requested.shareSkill === true && current.shareSkill === true,
+      shareFrames: requested.shareFrames === true && current.shareFrames === true,
+    }
+  }
+
   selection = { selected: [] as string[], tick: 0 }
   constructor(
     private root: string,
     private publish: (change: PatchProposal) => void,
   ) {}
 
-  toolSpecs(proposalsOnly = false) {
+  toolSpecs(proposalsOnly = false, prefs = this.privacy?.()) {
     return allTools
-      .filter((tool) => !proposalsOnly || tool.name.startsWith('propose_'))
+      .filter((tool) => (!proposalsOnly || tool.name.startsWith('propose_')) && !privacyBlocked(tool, prefs))
       .map((tool) => ({
         name: tool.name,
         description: tool.description,
@@ -85,9 +146,9 @@ export class Mcp {
       }))
   }
 
-  agentToolSpecs(scope: 'editor' | 'workshop'): AgentToolSpec[] {
+  agentToolSpecs(scope: 'editor' | 'workshop', prefs = this.privacy?.()): AgentToolSpec[] {
     return allTools
-      .filter((tool) => tool.scopes.includes(scope))
+      .filter((tool) => tool.scopes.includes(scope) && !privacyBlocked(tool, prefs))
       .map((tool) => ({
         name: tool.name,
         description: tool.description,
@@ -97,8 +158,13 @@ export class Mcp {
   }
 
   summary(includeSkill = true, workshop?: WorkshopChatContext, includeTranscript = true) {
+    const prefs = this.privacy?.()
+    if (prefs) {
+      includeSkill = includeSkill && prefs.shareSkill === true
+      includeTranscript = includeTranscript && prefs.shareTranscript === true
+    }
     const p = this.project
-    const ref = workshop?.referenceId ? this.studio?.media.getReference(workshop.referenceId) : undefined
+    const ref = includeSkill && workshop?.referenceId ? this.studio?.media.getReference(workshop.referenceId) : undefined
     const skillInfo = includeSkill
       ? workshop?.skillId
         ? { id: workshop.skillId, name: this.studio?.skills.attached?.id === workshop.skillId ? this.studio?.skills.attached.name : workshop.skillId }
@@ -110,15 +176,15 @@ export class Mcp {
     return {
       ...(p
         ? {
-            name: p.name,
+            ...(includeTranscript ? { name: p.name } : {}),
             revision: p.revision,
             canvas: p.canvas,
             fps: p.fps,
             settings: p.settings,
             ticksPerSecond: 120000,
             duration: duration(p.tracks),
-            selection: this.selection,
-            assets: p.assets.map(({ id, kind, name }) => ({ id, kind, name })),
+            selection: { selected: [...this.selection.selected], tick: this.selection.tick },
+            assets: p.assets.map(({ id, kind, name }) => ({ id, kind, ...(includeTranscript ? { name } : {}) })),
             clips: allClips(p.tracks).map((c) => ({
               id: c.id,
               kind: c.kind,
@@ -140,7 +206,7 @@ export class Mcp {
         ? {
             referenceVideo: {
               id: ref.id,
-              name: ref.name,
+              ...(includeTranscript ? { name: ref.name } : {}),
               durationSeconds: Math.round((ref.duration / SECOND) * 100) / 100,
               candidates: ref.candidates.map((c) => ({
                 atSeconds: Math.round((c.at / SECOND) * 100) / 100,
@@ -149,17 +215,27 @@ export class Mcp {
             },
           }
         : {}),
-      ...(workshop?.evidenceId ? { evidenceId: workshop.evidenceId } : {}),
+      ...(includeSkill && workshop?.evidenceId ? { evidenceId: workshop.evidenceId } : {}),
     }
   }
 
-  call(name: string, input: unknown, overrideProject?: Project, workshop?: WorkshopChatContext) {
+  call(name: string, input: unknown, overrideProject?: Project, workshop?: WorkshopChatContext, requested = this.privacy?.()) {
     const tool = toolRegistry.get(name)
     if (!tool) throw Error('未知工具')
+    const prefs = requested && this.permissions(requested)
+    const blocked = privacyBlocked(tool, prefs)
+    if (blocked) throw Error(blocked)
+    const { studio, memory, captureFrame, loadTemplates, selection } = this
+    if (prefs && tool.privacy === 'skill' && input && typeof input === 'object') {
+      const activeSkill = workshop?.skillId ?? studio?.skills.attached?.id
+      if ('skillId' in input && input.skillId && input.skillId !== activeSkill) throw Error('仅可访问当前风格')
+      if ('referenceId' in input && input.referenceId && input.referenceId !== workshop?.referenceId)
+        throw Error('仅可访问当前参考视频')
+    }
     return tool.execute(input, {
-      runtime: this,
+      runtime: { studio, memory, captureFrame, loadTemplates, selection, privacy: prefs ? () => prefs : undefined },
       project: overrideProject ?? this.project,
-      workshop,
+      workshop: prefs && !prefs.shareSkill ? undefined : workshop,
     })
   }
 
@@ -190,6 +266,10 @@ export class Mcp {
         return
       }
       let messageId: unknown = null
+      const context = this.contextKey
+      const prefs = this.permissions(this.privacy?.() ?? privateDefaults)
+      const stale = () => context !== this.contextKey || this.server !== server
+      let calledTool: McpToolDef | undefined
       res.setHeader('Content-Type', 'application/json')
       try {
         let body = ''
@@ -212,35 +292,18 @@ export class Mcp {
           return
         } else if (message.method === 'ping') result = {}
         else if (message.method === 'tools/list') {
-          const prefs = this.privacy?.()
-          const filtered = allTools
-            .filter((tool) => !privacyBlocked(tool, prefs))
-            .map((tool) => ({
-              name: tool.name,
-              description: tool.description,
-              inputSchema: z.toJSONSchema(tool.schema),
-              annotations: { readOnlyHint: tool.readOnly },
-            }))
-          result = { tools: filtered }
+          result = { tools: this.toolSpecs(false, this.privacy?.() ?? privateDefaults) }
         } else if (message.method === 'tools/call') {
           const { name, arguments: args } = message.params
-          const tool = toolRegistry.get(name)
-          const prefs = this.privacy?.()
-          const blocked = tool ? privacyBlocked(tool, prefs) : null
-          if (blocked) throw Error(blocked)
-          let value: unknown = await this.call(name, args)
-          if (prefs && !prefs.shareTranscript && name === 'get_project_summary' && value && typeof value === 'object' && 'clips' in value) {
-            const summaryObj = value as { clips: Record<string, unknown>[] }
-            value = {
-              ...summaryObj,
-              clips: summaryObj.clips.map((c) =>
-                c.kind === 'text' && (c.caption || c.subtitle)
-                  ? { ...c, text: '[已隐藏逐字稿]', karaoke: undefined, keywords: undefined }
-                  : c,
-              ),
-            }
+          calledTool = toolRegistry.get(name)
+          if (stale()) throw Error('工程或共享设置已变化，请重新发送')
+          let value = await this.call(name, args, undefined, undefined, prefs)
+          if (stale()) throw Error('工程或共享设置已变化，请重新发送')
+          if (name.startsWith('propose_')) {
+            const proposal = value as PatchProposal
+            this.publish(proposal)
+            if (sharingKey(prefs) !== '111') value = { queued: true, operationCount: proposal.operations.length }
           }
-          if (name.startsWith('propose_')) this.publish(value as PatchProposal)
           if (name === 'preview_frame' && value && typeof value === 'object' && 'base64' in value && 'mimeType' in value) {
             const frame = value as CapturedFrame
             result = {
@@ -255,9 +318,13 @@ export class Mcp {
         } else throw Error('未知方法')
         res.end(JSON.stringify({ jsonrpc: '2.0', id: messageId, result }))
       } catch (error) {
-        res.end(
-          JSON.stringify({ jsonrpc: '2.0', id: messageId, error: { code: -32602, message: String(error).slice(0, 300) } }),
-        )
+        // Tool diagnostics may quote local names, transcript lines and paths.
+        let message = String(error).slice(0, 300)
+        if (stale()) message = '工程或共享设置已变化，请重新发送'
+        else if (calledTool && sharingKey(prefs) !== '111') {
+          message = privacyBlocked(calledTool, prefs) ?? '工具执行失败，请检查参数和共享设置'
+        }
+        res.end(JSON.stringify({ jsonrpc: '2.0', id: messageId, error: { code: -32602, message } }))
       }
     })
     server.requestTimeout = 10000

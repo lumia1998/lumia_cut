@@ -14,6 +14,7 @@ import {
   fxTemplate,
   hexColor,
   id,
+  isAdjustmentLayer,
   isGpuTransition,
   isSubtitle,
   keyframes,
@@ -105,7 +106,7 @@ export const visualTools: McpToolDef[] = [
   }),
   defineTool({
     name: 'propose_transform_keyframes',
-    description: '设置画面关键帧，at 为从片段起点计算的整数 tick，pose 包含 x、y、scale、rotation、opacity，可选 channels 指定独立属性通道',
+    description: '替换画面关键帧。at 为相对片段起点的整数 tick，每个时刻一条记录。pose 包含 x、y、scale、rotation、opacity，可用 channels 限定打点属性。easing 和 handles 为公用曲线，可用 channelCurves 为同一时刻的个别属性指定独立曲线。',
     scopes: ['editor'],
     requiresProject: true,
     schema: z.strictObject({
@@ -116,6 +117,7 @@ export const visualTools: McpToolDef[] = [
       const p = requireProject(ctx)
       const clip = allClips(p.tracks).find((c) => c.id === args.clipId)
       if (!clip || clip.kind === 'audio' || clip.kind === 'effect') throw Error('需要画面片段')
+      if (isAdjustmentLayer(clip)) throw Error('调节图层仅支持调色和蒙版，请选择其他画面片段')
       if (args.keyframes.some((key) => key.at >= clip.end - clip.start)) throw Error('关键帧超出片段范围')
       const points = args.keyframes
         .map((key) => ({ ...key, at: sourceTick(clip, clip.start + key.at) }))
@@ -125,7 +127,7 @@ export const visualTools: McpToolDef[] = [
   }),
   defineTool({
     name: 'propose_property_keyframe',
-    description: '在指定相对时间 at 对单个或多个独立变换属性（x/y/scale/rotation/opacity）打点或删点，不影响其他属性的插值曲线',
+    description: '在片段相对时间 at 对 channels 中的变换属性（x/y/scale/rotation/opacity）打点或删点。easing 和贝塞尔 handles 只作用于所选属性，省略值时沿用该属性在此处的采样值。',
     scopes: ['editor'],
     requiresProject: true,
     schema: z.strictObject({
@@ -147,6 +149,7 @@ export const visualTools: McpToolDef[] = [
       const p = requireProject(ctx)
       const clip = allClips(p.tracks).find((c) => c.id === args.clipId)
       if (!clip || clip.kind === 'audio' || clip.kind === 'effect') throw Error('需要画面片段')
+      if (isAdjustmentLayer(clip)) throw Error('调节图层仅支持调色和蒙版，请选择其他画面片段')
       if (args.at >= clip.end - clip.start) throw Error('关键帧超出片段范围')
       const absAt = clip.start + args.at
       const updated = args.remove
@@ -170,6 +173,7 @@ export const visualTools: McpToolDef[] = [
       const p = requireProject(ctx)
       const clip = allClips(p.tracks).find((c) => c.id === args.clipId)
       if (!clip || clip.kind === 'audio' || clip.kind === 'effect') throw Error('需要画面片段')
+      if (isAdjustmentLayer(clip)) throw Error('调节图层仅支持调色和蒙版，请选择其他画面片段')
       if (isGpuTransition(args.type) && clip.kind !== 'image' && clip.kind !== 'video')
         throw Error('此转场需要视频或图片片段')
       const tr = {
@@ -235,6 +239,7 @@ export const visualTools: McpToolDef[] = [
       const p = requireProject(ctx)
       const clip = allClips(p.tracks).find((c) => c.id === args.clipId)
       if (!clip || clip.kind === 'audio' || clip.kind === 'effect') throw Error('需要画面片段')
+      if (isAdjustmentLayer(clip)) throw Error('调节图层仅支持调色和蒙版，请选择其他画面片段')
       return assistantPatch(p, '调整裁剪与混合模式', [
         replace({
           ...clip,
@@ -324,6 +329,7 @@ export const visualTools: McpToolDef[] = [
       const p = requireProject(ctx)
       const clip = allClips(p.tracks).find((c) => c.id === args.clipId)
       if (!clip || clip.kind === 'audio' || clip.kind === 'effect') throw Error('色度键仅支持画面片段')
+      if (isAdjustmentLayer(clip)) throw Error('调节图层仅支持调色和蒙版，请选择其他画面片段')
       return assistantPatch(p, args.chromaKey.enabled ? '启用色度键抠像' : '关闭色度键抠像', [
         replace({ ...clip, chromaKey: args.chromaKey }),
       ])

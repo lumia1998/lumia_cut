@@ -50,8 +50,8 @@ export function Control({
   const nudgeRef = useRef<(direction: number, large: boolean) => void>(() => {})
 
   useEffect(() => {
-    const clear = (event: PointerEvent) => {
-      if (dragging.current !== event.pointerId) return
+    const clear = (event: PointerEvent | FocusEvent) => {
+      if (dragging.current === undefined || ('pointerId' in event && dragging.current !== event.pointerId)) return
       const active = gesture.current
       const pending = draftRef.current
       dragging.current = undefined
@@ -67,11 +67,13 @@ export function Control({
     }
     window.addEventListener('pointerup', clear)
     window.addEventListener('pointercancel', clear)
+    window.addEventListener('blur', clear)
     return () => {
       window.clearTimeout(nudgeTimer.current)
       window.clearTimeout(clickTimer.current)
       window.removeEventListener('pointerup', clear)
       window.removeEventListener('pointercancel', clear)
+      window.removeEventListener('blur', clear)
     }
   }, [])
 

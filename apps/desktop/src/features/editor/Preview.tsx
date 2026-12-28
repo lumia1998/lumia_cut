@@ -1,4 +1,6 @@
 import {
+  createRef,
+  Fragment,
   memo,
   useEffect,
   useLayoutEffect,
@@ -13,6 +15,7 @@ import {
   SECOND,
   duration,
   frame,
+  isAdjustmentLayer,
   karaokeStops,
   lanes,
   mouthAt,
@@ -27,18 +30,25 @@ import {
   type Project,
 } from '@lumia/core-schema'
 import { Tool } from '../../components/ui'
+import { trackPointer } from '../../components/pointer'
 import { choose, notify, seek, set, state, toggle, update, useEditor } from './state'
 import { layerSize, paint, type Graphic } from './graphics'
+import { TextContent } from './TextContent'
 import { Motion } from './Effects'
 import { useAI, aiSet } from './assistantState'
-import { activeLayers, cropWindow, editText, needsShader, pictureEffects, pictureLayout, resolveMaskAt, sourceTick, transformAt, updateTransform, visualLayers, volumeFactorAt } from '@lumia/editor-core'
+import { activeLayers, cropWindow, needsShader, pictureEffects, pictureLayout, resolveMaskAt, scaleAxes, sourceTick, transformAt, transitionPreview, updateTransform, visualLayers, volumeFactorAt } from '@lumia/editor-core'
 import { pictureRenderer } from '../../../shared/picture'
 import { instantaneousSpeed } from '@lumia/core-schema'
-import { createAudioFxGraph, type AudioFxGraph } from './audioFx'
+import { createAudioFxGraph, prepareAudioFx, scheduleAudioGain, type AudioFxGraph } from './audioFx'
+import audioWorkletUrl from './audioFx.ts?worker&url'
 
 let clock: AudioContext
 function audio() {
-  return (clock ??= new AudioContext())
+  if (!clock) {
+    clock = new AudioContext({ sampleRate: 48000 })
+    prepareAudioFx(clock, audioWorkletUrl)
+  }
+  return clock
 }
 const sources = new WeakMap<HTMLMediaElement, AudioFxGraph>()
 
@@ -116,33 +126,25 @@ const Playback = memo(function Playback({
       nodes = createAudioFxGraph(context, media)
       sources.set(media, nodes)
     }
-    nodes.apply(clip.audioFx, trackPan)
-
-    const computeGain = (tick: number) => {
-      if (muted || trackGain <= 0) return 0
-      let vol = clip.transform.volume * volumeFactorAt(clip.volumeKeys, tick - clip.start) * trackGain
-      const fade = clip.audioFade
-      if (fade) {
-        const fromStart = tick - clip.start
-        const toEnd = clip.end - tick
-        if (fade.fadeIn > 0 && fromStart < fade.fadeIn) vol *= Math.max(0, fromStart / fade.fadeIn)
-        if (fade.fadeOut > 0 && toEnd < fade.fadeOut) vol *= Math.max(0, toEnd / fade.fadeOut)
-      }
-      return Math.max(0, vol)
+    const graph = nodes
+    const volume = playing && !reversed && !muted ? clip.transform.volume * trackGain : 0
+    const schedule = (tick: number) => {
+      const local = Math.max(0, tick - clip.start)
+      graph.apply(volume > 0 ? clip.audioFx : undefined, trackPan)
+      scheduleAudioGain(graph, context.currentTime, clip, local, SECOND, volume, volumeFactorAt(clip.volumeKeys, local))
     }
-    nodes.gain.gain.value = computeGain(state().tick)
-    const sync = (tick: number, force: boolean) => {
+    const sync = (tick: number, force: boolean, initial = false) => {
       const rate = clip.speedCurve ? instantaneousSpeed(clip.speedCurve, (tick - clip.start) / (clip.end - clip.start)) : speed
       const supportedRate = Math.max(0.25, Math.min(8, rate))
       if (Math.abs(media.playbackRate - supportedRate) > 0.001) media.playbackRate = supportedRate
-      if (nodes) nodes.gain.gain.value = computeGain(tick)
       const at = tick >= clip.end ? Math.max(clip.start, clip.end - frame(state().project.fps)) : tick
       const sourcePos = sourceTick(clip, at)
       const target = Math.max(0, sourcePos / SECOND)
-      if (force || reversed || (!media.seeking && Math.abs(target - media.currentTime) > 0.055 * supportedRate))
-        media.currentTime = target
+      const seek = force || reversed || (!media.seeking && Math.abs(target - media.currentTime) > 0.055 * supportedRate)
+      if (seek) media.currentTime = target
+      if (initial || (seek && volume > 0)) schedule(tick)
     }
-    sync(state().tick, !playing)
+    sync(state().tick, !playing, true)
     if (playing && !reversed)
       void media.play().catch((e) => {
         if (e.name !== 'AbortError') notify(e)
@@ -155,6 +157,7 @@ const Playback = memo(function Playback({
     return () => {
       stop()
       media.pause()
+      graph.gain.gain.cancelScheduledValues(0).setValueAtTime(0, context.currentTime)
       // React may still have the element mounted during layout cleanup.
       // Keep its graph on a pause or prop update, release it after unmount.
       queueMicrotask(() => {
@@ -178,12 +181,50 @@ const Playback = memo(function Playback({
   return clip.kind === 'audio' ? <audio {...props} /> : <video {...props} playsInline />
 })
 
+type Backdrop = {
+  ref: React.RefObject<HTMLCanvasElement | null>
+  mode: 'blur' | 'extend'
+  radius: number
+  size: CanvasSize
+}
+
+function drawBackdrop(
+  backdrop: Backdrop,
+  clip: PictureClip,
+  source: CanvasImageSource,
+  width: number,
+  height: number,
+) {
+  const canvas = backdrop.ref.current
+  const context = canvas?.getContext('2d')
+  if (!canvas || !context) return
+  const region = cropWindow(clip.crop)
+  let w = width * region.width
+  let h = height * region.height
+  const cx = width * (clip.flipH ? 1 - region.left - region.width / 2 : region.left + region.width / 2)
+  const cy = height * (clip.flipV ? 1 - region.top - region.height / 2 : region.top + region.height / 2)
+  if (backdrop.mode === 'blur') {
+    const aspect = backdrop.size.width / backdrop.size.height
+    if (w / h > aspect) w = h * aspect
+    else h = w / aspect
+  }
+  const { width: dw, height: dh } = canvas
+  context.setTransform(clip.flipH ? -1 : 1, 0, 0, clip.flipV ? -1 : 1, clip.flipH ? dw : 0, clip.flipV ? dh : 0)
+  context.clearRect(0, 0, dw, dh)
+  context.drawImage(source, cx - w / 2, cy - h / 2, w, h, 0, 0, dw, dh)
+}
+
+type AdjustmentClip = Extract<Clip, { kind: 'shape' }>
+
 const Picture = memo(function Picture({
-  clip, effects, version, shader, ...playback
+  clip, effects, version, shader, backdrop, adjustment, compositeBackground, ...playback
 }: {
   clip: PictureClip
+  adjustment?: AdjustmentClip
+  compositeBackground?: string
   effects: EffectClip[]
   shader: boolean
+  backdrop?: Backdrop
   version: number
   muted: boolean
   playing: boolean
@@ -194,7 +235,7 @@ const Picture = memo(function Picture({
   const canvas = useRef<HTMLCanvasElement>(null)
   const [gpu, setGpu] = useState<ReturnType<typeof pictureRenderer>>()
   const [lut, setLut] = useState<{ path: string; cube: CubeLut }>()
-  const path = clip.filter?.lutPath
+  const path = (adjustment ?? clip).filter?.lutPath
   useEffect(() => {
     if (!path) return
     let active = true
@@ -240,20 +281,28 @@ const Picture = memo(function Picture({
   useLayoutEffect(() => {
     const node = source.current?.querySelector('video, img') as HTMLVideoElement | HTMLImageElement | undefined
     const target = canvas.current
-    if (!target || !gpu || !node) return
+    if (!node || (!backdrop && (!target || !gpu))) return
+    // Use the adjustment's own time origin and mask, never a legacy shape's crop or chroma key.
+    const grade = adjustment ? {
+      ...adjustment, localGrade: true, chromaKey: undefined, flipH: false, flipV: false, crop: undefined,
+    } : clip
     let failed = false
     const draw = () => {
-      if (failed || gpu.isLost()) return
+      if (failed || gpu?.isLost()) return
       const width = node instanceof HTMLVideoElement ? node.videoWidth : node.naturalWidth
       const height = node instanceof HTMLVideoElement ? node.videoHeight : node.naturalHeight
       if (!width || !height || (node instanceof HTMLVideoElement && node.readyState < 2)) return
-      if (target.width !== width || target.height !== height) {
-        target.width = width
-        target.height = height
-      }
       try {
-        gpu.draw(node, { clip, effects, lut: lut?.path === path ? lut?.cube : undefined },
-          Math.max(clip.start, Math.min(clip.end - frame(state().project.fps), state().tick)))
+        if (gpu && target) {
+          if (target.width !== width || target.height !== height) {
+            target.width = width
+            target.height = height
+          }
+          const { tick, project } = state()
+          const drawTick = adjustment ? tick : Math.max(clip.start, Math.min(clip.end - frame(project.fps), tick))
+          gpu.draw(node, { clip: grade, effects, compositeBackground, lut: lut?.path === path ? lut?.cube : undefined }, drawTick)
+        }
+        if (backdrop) drawBackdrop(backdrop, clip, gpu && target ? target : node, width, height)
       } catch (error) {
         failed = true
         notify(error)
@@ -263,13 +312,13 @@ const Picture = memo(function Picture({
     const events = ['load', 'loadeddata', 'seeked', 'canplay']
     for (const event of events) node.addEventListener(event, draw)
     const unsubscribe = useEditor.subscribe((next, prev) => {
-      if (next.tick !== prev.tick) draw()
+      if (next.tick !== prev.tick && (gpu || node instanceof HTMLVideoElement)) draw()
     })
     return () => {
       unsubscribe()
       for (const event of events) node.removeEventListener(event, draw)
     }
-  }, [clip, effects, gpu, version, path, lut])
+  }, [clip, effects, gpu, version, path, lut, backdrop, adjustment, compositeBackground])
   return (
     <>
       <div ref={source} style={{ position: 'absolute', inset: 0, opacity: shader && gpu ? 0 : 1 }}>
@@ -463,7 +512,6 @@ function cssFilter(f?: ClipFilter): string | undefined {
   const hslAll = f.hsl?.find((h) => h.channel === 'all')
   const bright =
     1 +
-    f.brightness +
     (f.highlights ?? 0) * 0.25 +
     (f.shadows ?? 0) * 0.25 +
     (f.fade ?? 0) * 0.08 +
@@ -473,68 +521,19 @@ function cssFilter(f?: ClipFilter): string | undefined {
   const sat = Math.max(0, f.saturation * (1 + (hslAll?.saturation ?? 0)))
   if (Math.abs(bright - 1) > 0.005) parts.push(`brightness(${bright.toFixed(3)})`)
   if (Math.abs(cont - 1) > 0.005) parts.push(`contrast(${cont.toFixed(3)})`)
+  // FFmpeg eq adds a luma offset. Scale and invert in pairs so black can also be lifted.
+  if (f.brightness) {
+    const factor = 1 + Math.abs(f.brightness) * 255 / 219
+    const shrink = `brightness(${1 / factor})`
+    const expand = `brightness(${factor})`
+    if (f.brightness > 0) parts.push('invert(1)', shrink, 'invert(1)', expand)
+    else parts.push(shrink, 'invert(1)', expand, 'invert(1)')
+  }
   if (Math.abs(sat - 1) > 0.005) parts.push(`saturate(${sat.toFixed(3)})`)
   if (f.temperature > 0.01) parts.push(`sepia(${(f.temperature * 0.7).toFixed(3)})`)
   const hueDeg = Math.round((f.temperature < -0.01 ? f.temperature * 60 : 0) + (f.tint ?? 0) * 45 + (hslAll?.hue ?? 0))
   if (Math.abs(hueDeg) > 1) parts.push(`hue-rotate(${hueDeg}deg)`)
   return parts.length ? parts.join(' ') : undefined
-}
-
-function transitionPreview(clip: Clip, tick: number): {
-  opacityFactor: number
-  offsetXPercent: number
-  scaleFactor: number
-  wipe?: string
-  flashColor?: string
-  flashOpacity?: number
-} {
-  let opacityFactor = 1
-  let offsetXPercent = 0
-  let scaleFactor = 1
-  let wipe: string | undefined
-  let flashColor: string | undefined
-  let flashOpacity = 0
-  const applyTr = (tr: NonNullable<Extract<Clip, { kind: 'video' }>['transitionIn']>, progress: number) => {
-    const p = Math.max(0, Math.min(1, progress))
-    switch (tr.type) {
-      case 'crossfade':
-        opacityFactor *= p
-        break
-      case 'fade-black':
-        flashColor = '#000'
-        flashOpacity = Math.max(flashOpacity, 1 - p)
-        break
-      case 'fade-white':
-        flashColor = '#fff'
-        flashOpacity = Math.max(flashOpacity, 1 - p)
-        break
-      case 'slide-left':
-        offsetXPercent += (1 - p) * 100
-        opacityFactor *= p
-        break
-      case 'wipe-left':
-        wipe = 'inset(0 0 0 ' + (1 - p) * 100 + '%)'
-        break
-      case 'wipe-right':
-        wipe = 'inset(0 ' + (1 - p) * 100 + '% 0 0)'
-        break
-      case 'zoom':
-        scaleFactor *= 1 + (1 - p) * 0.35
-        opacityFactor *= p
-        break
-      case 'glitch':
-        opacityFactor *= p
-        offsetXPercent += Math.sin(p * 42) * (1 - p) * 3
-        break
-    }
-  }
-  if ('transitionIn' in clip && clip.transitionIn && tick - clip.start < clip.transitionIn.durationTicks) {
-    applyTr(clip.transitionIn, (tick - clip.start) / Math.min((clip.end - clip.start) * 0.48, clip.transitionIn.durationTicks))
-  }
-  if ('transitionOut' in clip && clip.transitionOut && clip.end - tick < clip.transitionOut.durationTicks) {
-    applyTr(clip.transitionOut, (clip.end - tick) / Math.min((clip.end - clip.start) * 0.48, clip.transitionOut.durationTicks))
-  }
-  return { opacityFactor, offsetXPercent, scaleFactor, flashColor, flashOpacity, wipe }
 }
 
 function moveLayer(
@@ -552,12 +551,17 @@ function moveLayer(
   }
   const layer = e.currentTarget.parentElement!
   const rect = layer.parentElement!.getBoundingClientRect()
-  const at = state().tick
+  const { project, tick: at } = state()
+  const stale = () => !layer.isConnected || state().project !== project || state().tick !== at
   const t = transformAt(item, at)
+  const transition = transitionPreview(item, at)
   const start = { x: e.clientX, y: e.clientY }
   const next = { ...t }
   const handle = (e.target as HTMLElement).dataset.handle
-  const center = { x: rect.left + rect.width * (0.5 + t.x), y: rect.top + rect.height * (0.5 + t.y) }
+  const center = {
+    x: rect.left + rect.width * (0.5 + t.x + transition.offsetXPercent / 100),
+    y: rect.top + rect.height * (0.5 + t.y),
+  }
   const polar = (x: number, y: number) => Math.atan2(y - center.y, x - center.x)
   const distance = (x: number, y: number) => Math.hypot(x - center.x, y - center.y)
   choose([item.id])
@@ -565,6 +569,7 @@ function moveLayer(
   const fit = (n: number) =>
     Math.abs(n) < 0.012 && state().project.settings.snapping ? 0 : Math.max(-2, Math.min(2, n))
   const move = (event: globalThis.PointerEvent) => {
+    if (stale()) return
     if (handle === 'rotate') {
       const delta = polar(event.clientX, event.clientY) - polar(start.x, start.y)
       const angle = Math.round(t.rotation + (delta * 180) / Math.PI)
@@ -577,22 +582,24 @@ function moveLayer(
       next.y = fit(t.y + (event.clientY - start.y) / rect.height)
       onSnap?.({ x: next.x === 0, y: next.y === 0 })
     }
-    layer.style.translate = next.x * 100 + '% ' + next.y * 100 + '%'
-    layer.style.transform = 'rotate(' + next.rotation + 'deg) scale(' + next.scale + ')'
+    const scale = scaleAxes(item, next.scale * transition.scaleFactor)
+    layer.style.setProperty('--drag-offset', next.x * 100 + transition.offsetXPercent + '% ' + next.y * 100 + '%')
+    layer.style.setProperty('--drag-transform', `rotate(${next.rotation}deg) scale(${scale.x}, ${scale.y})`)
   }
-  const finish = () => {
-    window.removeEventListener('pointermove', move)
+  trackPointer(e.pointerId, move, (event) => {
+    layer.style.removeProperty('--drag-offset')
+    layer.style.removeProperty('--drag-transform')
     onSnap?.({ x: false, y: false })
+    if (!event || stale()) return
     if (next.x !== t.x || next.y !== t.y || next.scale !== t.scale || next.rotation !== t.rotation)
       update(updateTransform(item, at, next))
-  }
-  window.addEventListener('pointermove', move)
-  window.addEventListener('pointerup', finish, { once: true })
+  })
 }
-function marquee(e: PointerEvent<HTMLDivElement>) {
+function marquee(e: PointerEvent<HTMLDivElement>, onOpenAssistant: () => void) {
   if (e.button !== 0) return
   set({ playing: false })
   const frame = e.currentTarget
+  const { project, tick } = state()
   const rect = frame.getBoundingClientRect()
   const area = frame.querySelector<HTMLElement>('.marquee')!
   const start = { x: e.clientX, y: e.clientY }
@@ -616,47 +623,43 @@ function marquee(e: PointerEvent<HTMLDivElement>) {
       })
       .map((el) => el.dataset.layer!)
   }
-  window.addEventListener('pointermove', move)
-  window.addEventListener(
-    'pointerup',
-    (event) => {
-      window.removeEventListener('pointermove', move)
-      area.style.display = 'none'
-      if (useAI.getState().selecting) {
-        aiSet({ selecting: false })
-        const x = Math.max(rect.left, Math.min(start.x, event.clientX))
-        const y = Math.max(rect.top, Math.min(start.y, event.clientY))
-        const width = Math.min(rect.right, Math.max(start.x, event.clientX)) - x
-        const height = Math.min(rect.bottom, Math.max(start.y, event.clientY)) - y
-        if (width < 5 || height < 5) return
-        const tick = state().tick
-        set({ panel: 'ai' })
-        void window.lumia
-          .thumbnail({ x: Math.round(x), y: Math.round(y), width: Math.round(width), height: Math.round(height) })
-          .then((thumbnail) => {
-            aiSet({
-              region: {
-                tick,
-                ids: keys,
-                x: (x - rect.left) / rect.width,
-                y: (y - rect.top) / rect.height,
-                width: width / rect.width,
-                height: height / rect.height,
-                thumbnail,
-              },
-            })
+  trackPointer(e.pointerId, move, (event) => {
+    area.style.display = 'none'
+    if (!event || !frame.isConnected || state().project !== project || state().tick !== tick) return
+    if (useAI.getState().selecting) {
+      aiSet({ selecting: false })
+      const x = Math.max(rect.left, Math.min(start.x, event.clientX))
+      const y = Math.max(rect.top, Math.min(start.y, event.clientY))
+      const width = Math.min(rect.right, Math.max(start.x, event.clientX)) - x
+      const height = Math.min(rect.bottom, Math.max(start.y, event.clientY)) - y
+      if (width < 5 || height < 5) return
+      onOpenAssistant()
+      void window.lumia
+        .thumbnail({ x: Math.round(x), y: Math.round(y), width: Math.round(width), height: Math.round(height) })
+        .then((thumbnail) => {
+          if (state().project !== project) return
+          aiSet({
+            region: {
+              tick,
+              ids: keys,
+              x: (x - rect.left) / rect.width,
+              y: (y - rect.top) / rect.height,
+              width: width / rect.width,
+              height: height / rect.height,
+              thumbnail,
+            },
           })
-          .catch(notify)
-        return
-      }
-      choose(keys)
-    },
-    { once: true },
-  )
+        })
+        .catch(notify)
+      return
+    }
+    choose(keys)
+  })
 }
 const Layers = memo(function Layers({
   p,
   playing,
+  readOnly,
   onSnap,
   editingTextId,
   onStartEditText,
@@ -664,6 +667,7 @@ const Layers = memo(function Layers({
 }: {
   p: Project
   playing: boolean
+  readOnly: boolean
   onSnap: (guides: { x: boolean; y: boolean }) => void
   editingTextId?: string
   onStartEditText: (id: string) => void
@@ -673,6 +677,7 @@ const Layers = memo(function Layers({
   const selected = useEditor((s) => s.selected)
   const missing = useEditor((s) => s.missing)
   const version = useEditor((s) => s.mediaVersion)
+  const bg = p.settings.background
   const items = useMemo(
     () =>
       lanes(p.tracks)
@@ -680,17 +685,46 @@ const Layers = memo(function Layers({
         .map((lane) => visualLayers(lane).map(({ clip, hold }) => ({
           lane, clip, hold, size: layerSize(clip, p),
           effects: clip.kind === 'video' || clip.kind === 'image' ? pictureEffects(p, clip) : [],
+          backdrop: (bg?.mode === 'blur' || bg?.mode === 'extend') && lane.id === p.tracks.main.id &&
+            (clip.kind === 'video' || clip.kind === 'image')
+            ? {
+                ref: createRef<HTMLCanvasElement>(),
+                mode: bg.mode,
+                radius: bg.mode === 'extend' ? 14 : (bg.blur ?? 24),
+                size: p.canvas,
+              } satisfies Backdrop
+            : undefined,
         }))),
-    [p],
+    [p, bg],
   )
-  return items
+  const active = items
     .flatMap((lane) => activeLayers(lane, tick))
     .filter(({ clip }) => !('assetId' in clip && missing.includes(clip.assetId)))
-    .map(({ lane, clip, size, effects }) => {
+  // A single full-canvas source and its solid background can be composited inside the shader.
+  // All other stacks keep the adjustment above the composite in track order.
+  const visuals = active.filter(({ clip }) => clip.kind !== 'audio' && clip.kind !== 'effect')
+  const [base, overlay] = visuals
+  const canvasColor = bg?.mode === 'color' && bg.color ? bg.color : '#000000'
+  const candidate = overlay?.clip
+  let directGrade: AdjustmentClip | undefined
+  if (candidate?.kind === 'shape' && isAdjustmentLayer(candidate) && candidate.filter &&
+      (base.clip.kind === 'video' || base.clip.kind === 'image')) {
+    const source = base.clip
+    const t = source.transform
+    if (base.size.width === '100%' && base.size.height === '100%' && !base.backdrop &&
+        !source.crop && !source.flipH && !source.flipV && !source.stretch && !source.keyframes?.length &&
+        !source.transitionIn && !source.transitionOut && (!source.blendMode || source.blendMode === 'normal') &&
+        !t.x && !t.y && !t.rotation && t.opacity === 1 && t.scale === 1 && !needsShader(source, base.effects))
+      directGrade = candidate
+  }
+  return active.map(({ lane, clip, size, effects, backdrop }) => {
       if (clip.kind === 'effect') return null
-      const shader = (clip.kind === 'video' || clip.kind === 'image') && needsShader(clip, effects)
+      const adjustment = clip === base?.clip ? directGrade : undefined
+      const shader = !!adjustment || ((clip.kind === 'video' || clip.kind === 'image') && needsShader(clip, effects))
       const t = transformAt(clip, tick)
       const tr = transitionPreview(clip, tick)
+      const scale = scaleAxes(clip, t.scale * tr.scaleFactor)
+      const handleStyle = { scale: `${1 / scale.x} ${1 / scale.y}` }
       const crop = 'crop' in clip ? clip.crop : undefined
       const region = cropWindow(crop)
       const picture = clip.kind === 'video' || clip.kind === 'image'
@@ -700,8 +734,8 @@ const Layers = memo(function Layers({
         height: bitmap.height / p.canvas.height * 100 + '%',
       }
       const maskStyle = !picture && 'mask' in clip ? cssMaskStyle(clip.mask, tick - clip.start) : {}
-      const isAdjustment = clip.kind === 'shape' && !!clip.adjustment
-      if (isAdjustment) {
+      if (clip.kind === 'shape' && isAdjustmentLayer(clip)) {
+        if (!clip.filter || clip === directGrade) return null
         const filterStr = cssFilter(clip.filter)
         return (
           <div
@@ -711,13 +745,17 @@ const Layers = memo(function Layers({
               pointerEvents: 'none',
               backdropFilter: filterStr,
               WebkitBackdropFilter: filterStr,
+              background: clip.filter.vignette
+                ? `radial-gradient(ellipse at center, transparent 20%, rgb(0 0 0 / ${clip.filter.vignette}) 100%)`
+                : undefined,
+              clipPath: maskStyle.clipPath,
               maskImage: maskStyle.maskImage,
               maskSize: maskStyle.maskSize,
             }}
           />
         )
       }
-      const isLocalGrade = Boolean('localGrade' in clip && clip.localGrade && clip.filter && clip.mask && clip.mask.shape !== 'none')
+      const isLocalGrade = Boolean('localGrade' in clip && clip.localGrade && clip.mask && clip.mask.shape !== 'none')
       const mixBlendMode =
         'blendMode' in clip && clip.blendMode && clip.blendMode !== 'normal'
           ? (clip.blendMode as CSSProperties['mixBlendMode'])
@@ -725,48 +763,31 @@ const Layers = memo(function Layers({
       const flipH = 'flipH' in clip && clip.flipH ? -1 : 1
       const flipV = 'flipV' in clip && clip.flipV ? -1 : 1
       const inlineEditing = clip.kind === 'text' && editingTextId === clip.id && !playing
-      const bg = p.settings.background
-      const showBlurBg =
-        (bg?.mode === 'blur' || bg?.mode === 'extend') &&
-        lane.id === p.tracks.main.id &&
-        (clip.kind === 'video' || clip.kind === 'image')
+      const downsample = 480 / Math.max(p.canvas.width, p.canvas.height)
       return (
+        <Fragment key={clip.id}>
+        {backdrop && (
+          <div className="canvas-fill" aria-hidden style={{ opacity: t.opacity * tr.opacityFactor, clipPath: tr.wipe }}>
+            <canvas ref={backdrop.ref}
+              width={Math.round(p.canvas.width * downsample)}
+              height={Math.round(p.canvas.height * downsample)}
+              style={{
+                filter: `blur(${80 * backdrop.radius / p.canvas.width}cqw)` +
+                  (backdrop.mode === 'extend' ? ' saturate(0.92) brightness(0.96)' : ''),
+                scale: 1 + 4 * backdrop.radius / Math.min(p.canvas.width, p.canvas.height),
+              }}
+            />
+          </div>
+        )}
         <div
-          key={clip.id}
-          className={'plane ' + (selected.includes(clip.id) && !playing ? 'current' : '')}
+          className={'plane ' + (selected.includes(clip.id) && !playing && !readOnly ? 'current' : '')}
           style={{
-            translate: t.x * 100 + tr.offsetXPercent + '% ' + t.y * 100 + '%',
-            transform: `rotate(${t.rotation}deg) scale(${t.scale * tr.scaleFactor})`,
+            translate: `var(--drag-offset, ${t.x * 100 + tr.offsetXPercent}% ${t.y * 100}%)`,
+            transform: `var(--drag-transform, rotate(${t.rotation}deg) scale(${scale.x}, ${scale.y}))`,
             mixBlendMode,
             clipPath: tr.wipe,
           }}
         >
-          {showBlurBg && (
-            <div
-              aria-hidden
-              style={{
-                position: 'absolute',
-                inset: '-10%',
-                filter: `blur(${Math.round((bg?.blur ?? 24) * 0.7)}px) brightness(0.75)`,
-                pointerEvents: 'none',
-                overflow: 'hidden',
-              }}
-            >
-              {clip.kind === 'image' ? (
-                <img
-                  src={'lumia://preview/' + clip.assetId + '?v=' + version}
-                  alt=""
-                  style={{ width: '100%', height: '100%', objectFit: 'cover' }}
-                />
-              ) : (
-                <img
-                  src={'lumia://thumbnail/' + clip.assetId + '?v=' + version}
-                  alt=""
-                  style={{ width: '100%', height: '100%', objectFit: 'cover' }}
-                />
-              )}
-            </div>
-          )}
           <div
             style={{
               opacity: t.opacity * tr.opacityFactor,
@@ -801,7 +822,8 @@ const Layers = memo(function Layers({
                 }
               />
             ) : clip.kind === 'video' || clip.kind === 'image' ? (
-              <Picture clip={clip} effects={effects} shader={shader} version={version}
+              <Picture clip={clip} effects={effects} shader={shader} version={version} backdrop={backdrop} adjustment={adjustment}
+                compositeBackground={adjustment ? canvasColor : undefined}
                 muted={lane.muted || (lanes(p.tracks).some((l) => l.solo) && !lane.solo)}
                 playing={playing && tick < clip.end} trackGain={lane.gain} trackPan={lane.pan} />
             ) : (
@@ -826,7 +848,7 @@ const Layers = memo(function Layers({
               />
             )}
           </div>
-          {!lane.locked && clip.kind !== 'audio' && !playing && tick < clip.end && (
+          {!lane.locked && clip.kind !== 'audio' && !playing && !readOnly && tick < clip.end && (
             <div
               className="layer-target"
               data-layer={clip.id}
@@ -847,45 +869,22 @@ const Layers = memo(function Layers({
               }}
             >
               {inlineEditing && clip.kind === 'text' ? (
-                <textarea
-                  className="inline-text-editor"
-                  aria-label="画布内编辑文字"
-                  autoFocus
-                  defaultValue={clip.text}
-                  maxLength={500}
-                  onPointerDown={(e) => e.stopPropagation()}
-                  onKeyDown={(e) => {
-                    e.stopPropagation()
-                    if (e.nativeEvent.isComposing) return
-                    if (e.key === 'Escape') {
-                      onEndEditText()
-                    } else if (e.key === 'Enter' && (e.ctrlKey || !e.shiftKey)) {
-                      e.preventDefault()
-                      const val = e.currentTarget.value
-                      if (val !== clip.text) update(editText(clip, val))
-                      onEndEditText()
-                    }
-                  }}
-                  onBlur={(e) => {
-                    const val = e.currentTarget.value
-                    if (val !== clip.text) update(editText(clip, val))
-                    onEndEditText()
-                  }}
-                />
+                <TextContent clip={clip} onEnd={onEndEditText} />
               ) : (
                 selected.includes(clip.id) && (
                   <>
-                    <i data-handle="scale-nw" title="缩放" style={{ scale: 1 / t.scale }} />
-                    <i data-handle="scale-ne" title="缩放" style={{ scale: 1 / t.scale }} />
-                    <i data-handle="scale-sw" title="缩放" style={{ scale: 1 / t.scale }} />
-                    <i data-handle="scale" title="缩放" style={{ scale: 1 / t.scale }} />
-                    <i data-handle="rotate" title="旋转" style={{ scale: 1 / t.scale }} />
+                    <i data-handle="scale-nw" title="缩放" style={handleStyle} />
+                    <i data-handle="scale-ne" title="缩放" style={handleStyle} />
+                    <i data-handle="scale-sw" title="缩放" style={handleStyle} />
+                    <i data-handle="scale" title="缩放" style={handleStyle} />
+                    <i data-handle="rotate" title="旋转" style={handleStyle} />
                   </>
                 )
               )}
             </div>
           )}
         </div>
+        </Fragment>
       )
     })
 })
@@ -905,7 +904,7 @@ function ratioLabel(c: CanvasSize) {
   if (Math.abs(c.width / c.height - 4 / 3) < 0.05) return '4:3'
   return '16:9'
 }
-export function Preview() {
+export function Preview({ onOpenAssistant }: { onOpenAssistant: () => void }) {
   const selecting = useAI((s) => s.selecting)
   const original = useEditor((s) => s.project)
   const preview = useAI((store) =>
@@ -913,7 +912,10 @@ export function Preview() {
       ? store.preview
       : undefined,
   )
-  const p = preview ?? original
+  const capture = useAI((s) =>
+    s.capture?.id === original.id && s.capture.sceneId === original.sceneId ? s.capture : undefined,
+  )
+  const p = capture ?? preview ?? original
   const playing = useEditor((s) => s.playing)
   const [zoom, setZoom] = useState(1)
   const [pan, setPan] = useState({ x: 0, y: 0 })
@@ -934,7 +936,7 @@ export function Preview() {
   const aspect = p.canvas.width / p.canvas.height
   const bg = p.settings.background
   const screenStyle: CSSProperties = {
-    transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`,
+    transform: capture ? 'none' : `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`,
     aspectRatio: `${p.canvas.width} / ${p.canvas.height}`,
     width: `min(100cqw, ${(aspect * 100).toFixed(4)}cqh)`,
     ...(bg?.mode === 'color' && bg.color ? { background: bg.color } : {}),
@@ -948,8 +950,9 @@ export function Preview() {
     const move = (ev: globalThis.PointerEvent) => {
       setPan({ x: origin.px + (ev.clientX - origin.x), y: origin.py + (ev.clientY - origin.y) })
     }
-    window.addEventListener('pointermove', move)
-    window.addEventListener('pointerup', () => window.removeEventListener('pointermove', move), { once: true })
+    trackPointer(e.pointerId, move, (event) => {
+      if (!event) setPan(pan)
+    })
   }
   return (
     <section className="panel preview" ref={panel} aria-label="播放器">
@@ -961,13 +964,13 @@ export function Preview() {
           icon={Scan}
           label="圈选给 AI"
           aria-pressed={selecting}
-          disabled={!end}
+          disabled={!end || !!preview || !!capture}
           onClick={() => {
             set({ playing: false })
             aiSet({ selecting: !selecting })
           }}
         >
-          圈选给 AI
+          <span className="region-label">圈选给 AI</span>
         </Tool>
         <button className="format" onClick={() => set({ modal: 'settings' })} title="工程设置">
           <Monitor size={14} />
@@ -976,18 +979,23 @@ export function Preview() {
           {+(p.fps.num / p.fps.den).toFixed(2)} fps
         </button>
       </div>
-      <div className={'viewport' + (zoom > 1 ? ' zoomed' : '')} onPointerDown={startPan}>
-        <div className={'screen' + (selecting ? ' selecting' : '')} style={{ ...screenStyle, pointerEvents: preview ? 'none' : undefined }} onPointerDown={marquee}>
+      <div className={'viewport' + (zoom > 1 ? ' zoomed' : '')} onPointerDownCapture={startPan}>
+        <div
+          className={'screen' + (selecting ? ' selecting' : '')}
+          style={{ ...screenStyle, pointerEvents: preview ? 'none' : undefined }}
+          onPointerDown={(event) => marquee(event, onOpenAssistant)}
+        >
           <Layers
             p={p}
             playing={playing}
+            readOnly={!!preview || !!capture}
             onSnap={setGuides}
             editingTextId={editingTextId}
             onStartEditText={setEditingTextId}
             onEndEditText={() => setEditingTextId(undefined)}
           />
-          {guides.x && <div className="snap-guide-x" aria-hidden />}
-          {guides.y && <div className="snap-guide-y" aria-hidden />}
+          {!capture && guides.x && <div className="snap-guide-x" aria-hidden />}
+          {!capture && guides.y && <div className="snap-guide-y" aria-hidden />}
           <div className="marquee" />
           {!end && (
             <button

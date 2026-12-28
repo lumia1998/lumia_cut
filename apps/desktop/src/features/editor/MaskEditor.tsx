@@ -10,7 +10,8 @@ import {
   type MaskShape,
   type PictureClip,
 } from '@lumia/core-schema'
-import { maskKeyAt, resolveMaskAt } from '@lumia/editor-core'
+import { maskKeyAt, resolveMaskAt, uid } from '@lumia/editor-core'
+import { trackPointer } from '../../components/pointer'
 import { Button } from '../../components/ui'
 import { Control } from './Control'
 import { seek, update } from './state'
@@ -144,11 +145,11 @@ function PenMaskPanel({
             strokeWidth={1.5}
             style={{ cursor: 'grab' }}
             onPointerDown={(ev) => {
-              if (ev.button !== 0 || locked) return
+              if (ev.button !== 0 || !ev.isPrimary || locked) return
               ev.preventDefault()
               ev.stopPropagation()
               setDraggingVertex(idx)
-              const group = 'pen-v-' + idx
+              const group = uid()
               const move = (me: PointerEvent) => {
                 const svg = svgRef.current
                 if (!svg) return
@@ -158,12 +159,7 @@ function PenMaskPanel({
                 const updated = pts.map((pt, i): [number, number] => (i === idx ? [nx, ny] : [pt[0], pt[1]]))
                 commitPoints(updated, group)
               }
-              const up = () => {
-                setDraggingVertex(null)
-                window.removeEventListener('pointermove', move)
-              }
-              window.addEventListener('pointermove', move)
-              window.addEventListener('pointerup', up, { once: true })
+              trackPointer(ev.pointerId, move, () => setDraggingVertex(null))
             }}
             onContextMenu={(ev) => {
               ev.preventDefault()
