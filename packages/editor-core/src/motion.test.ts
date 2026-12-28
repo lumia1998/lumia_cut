@@ -1,8 +1,8 @@
 import { expect, test } from 'vitest'
 import { allClips, clipMask, frame, initialTransform, keyframes, SECOND, videoEffect, type Keyframe } from '@lumia/core-schema'
 import {
-  apply, createProject, cut, drag, effectSeconds, effectStrength, insert, insertEffect, patch,
-  remapKeyframes, remapTimedKeys, replace, resolveMaskAt, setKey, sourceTick, transformAt, updateTransform,
+  apply, createProject, cut, drag, effectSeconds, effectStrength, expression, insert, insertEffect, patch,
+  remapKeyframes, remapTimedKeys, removePropertyKey, replace, resolveMaskAt, setKey, setPropertyKey, sourceTick, transformAt, updateTransform,
 } from './index'
 
 const empty = createProject()
@@ -178,4 +178,74 @@ test('clamps HyperFrames motion clip right-edge drag to 60 seconds', () => {
   const [ntscExtended] = drag(ntsc, [motion.id], allClips(ntsc.tracks)[0], 'end', 120 * SECOND, 0, 0)
   expect(ntscExtended.out).toBeLessThanOrEqual(60 * SECOND)
   expect(() => apply(ntsc, patch(ntsc, '拉长', [replace(ntscExtended)]))).not.toThrow()
+})
+
+test('per-property independent keyframes interpolate channels separately and emit channel-specific FFmpeg expressions', () => {
+  // Opacity ramps 0 -> 1 across [1s, 3s] while scale pulses 1 -> 2 at 2s independently
+  let animated = setPropertyKey(clip, SECOND, ['opacity'], { opacity: 0 }, 'linear')
+  animated = setPropertyKey(animated, 3 * SECOND, ['opacity'], { opacity: 1 }, 'linear')
+  animated = setPropertyKey(animated, SECOND, ['scale'], { scale: 1 }, 'linear')
+  animated = setPropertyKey(animated, 2 * SECOND, ['scale'], { scale: 2 }, 'linear')
+
+  // At 2s: opacity must still be mid-way (0.5) — not pinned by the scale keyframe!
+  const mid = transformAt(animated, 2 * SECOND)
+  expect(mid.scale).toBeCloseTo(2, 6)
+  expect(mid.opacity).toBeCloseTo(0.5, 6)
+  expect(mid.x).toBe(0)
+
+  // Updating x via updateTransform at 1.5s only keys x without pinning opacity or scale
+  const movedX = updateTransform(animated, 1.5 * SECOND, { ...transformAt(animated, 1.5 * SECOND), x: 0.4 })
+  expect(transformAt(movedX, 2 * SECOND).opacity).toBeCloseTo(0.5, 6)
+  expect(transformAt(movedX, 2 * SECOND).scale).toBeCloseTo(2, 6)
+  expect(transformAt(movedX, 1.5 * SECOND).x).toBeCloseTo(0.4, 6)
+
+  // FFmpeg expression for x is constant 0.4 while opacity has only its 2 keys
+  expect(expression(movedX, 'x', 't')).toBe('0.4')
+  expect(expression(animated, 'opacity', 't')).toContain('if(lt(')
+  expect(expression(animated, 'rotation', 't')).toBe('0')
+
+  // Removing scale channel at 2s leaves other channels intact
+  const cleaned = removePropertyKey(animated, 2 * SECOND, ['scale'])
+  expect(transformAt(cleaned, 2 * SECOND).scale).toBeCloseTo(1, 6)
+  expect(transformAt(cleaned, 2 * SECOND).opacity).toBeCloseTo(0.5, 6)
+})
+
+test('pen mask keyframes interpolate polygon vertices and multi-mask boolean layers survive split', () => {
+  const mask = clipMask.parse({
+    shape: 'pen',
+    feather: 0.04,
+    points: [[0.1, 0.1], [0.5, 0.1], [0.5, 0.5], [0.1, 0.5]],
+    keys: [
+      { at: 0, centerX: 0.5, centerY: 0.5, angle: 0, radius: 0.85, feather: 0.02, aspect: 1, points: [[0.1, 0.1], [0.5, 0.1], [0.5, 0.5], [0.1, 0.5]] },
+      { at: 2 * SECOND, centerX: 0.5, centerY: 0.5, angle: 0, radius: 0.85, feather: 0.1, aspect: 1, points: [[0.5, 0.5], [0.9, 0.5], [0.9, 0.9], [0.5, 0.9]] },
+    ],
+    layers: [
+      {
+        shape: 'circle',
+        combine: 'subtract',
+        centerX: 0.5,
+        centerY: 0.5,
+        radius: 0.2,
+        feather: 0.04,
+        keys: [
+          { at: 0, centerX: 0.3, centerY: 0.5, angle: 0, radius: 0.2, feather: 0.04, aspect: 1 },
+          { at: 2 * SECOND, centerX: 0.7, centerY: 0.5, angle: 0, radius: 0.4, feather: 0.04, aspect: 1 },
+        ],
+      },
+    ],
+  })
+  const mid = resolveMaskAt(mask, SECOND)!
+  expect(mid.feather).toBeCloseTo(0.06, 6)
+  expect(mid.points?.[0][0]).toBeCloseTo(0.3, 6)
+  expect(mid.points?.[0][1]).toBeCloseTo(0.3, 6)
+  expect(mid.layers?.[0].centerX).toBeCloseTo(0.5, 6)
+  expect(mid.layers?.[0].radius).toBeCloseTo(0.3, 6)
+
+  const original = { ...clip, kind: 'video' as const, assetId: 'sample', mask }
+  const [left, right] = cut(original, clip.start + SECOND, 'split')
+  if (left.type !== 'replace' || right.type !== 'insert' || left.clip.kind !== 'video' || right.clip.kind !== 'video') {
+    throw Error('missing split video')
+  }
+  expect(right.clip.mask?.keys?.[0].points?.[0][0]).toBeCloseTo(0.3, 6)
+  expect(right.clip.mask?.layers?.[0].keys?.[0].centerX).toBeCloseTo(0.5, 6)
 })

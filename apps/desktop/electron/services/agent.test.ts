@@ -623,3 +623,75 @@ test('runAgentLoop parses SSE text/event-stream deltas and streamed tool calls c
   expect(partials.at(-1)).toBe('已为你匹配音效。')
   expect(traces.some((t) => t.some((line) => line.includes('✓ 查看内置 CC0 音效库')))).toBe(true)
 })
+
+test('runAgentLoop threads priorHistory and feeds preview_frame images back into multimodal tool turns', async () => {
+  const send = vi.fn()
+  vi.stubGlobal('fetch', send)
+  const sampleImage = 'data:image/jpeg;base64,/9j/4AAQSkZJRg=='
+
+  // OpenAI chat-completions path: turn 1 calls preview_frame, turn 2 receives multimodal image feedback
+  send.mockResolvedValueOnce(
+    Response.json({
+      choices: [{
+        message: {
+          content: '',
+          tool_calls: [{ id: 'c1', type: 'function', function: { name: 'preview_frame', arguments: '{"at":120000}' } }],
+        },
+      }],
+    }),
+  )
+  send.mockResolvedValueOnce(
+    Response.json({
+      choices: [{ message: { content: '已检查画面，文字居中且无遮挡。' } }],
+    }),
+  )
+
+  const res = await runAgentLoop({
+    settings: { ...baseSettings, protocol: 'chat-completions' },
+    systemPrompt: 'sys',
+    priorHistory: [
+      { role: 'user', text: '开头加个标题' },
+      { role: 'assistant', text: '已生成标题提案。' },
+    ],
+    userText: '帮我看下第 1 秒画面有没有遮挡',
+    tools: [{ name: 'preview_frame', description: '截帧', inputSchema: { type: 'object' }, readOnly: true }],
+    signal: new AbortController().signal,
+    executeTool: async () => ({ at: 120000, width: 640, height: 360, __images: [sampleImage] }),
+  })
+  expect(res.answer).toBe('已检查画面，文字居中且无遮挡。')
+  const turn1Body = JSON.parse(String(send.mock.calls[0][1].body))
+  expect(turn1Body.messages.map((m: { role: string }) => m.role)).toEqual(['system', 'user', 'assistant', 'user'])
+  const turn2Body = JSON.parse(String(send.mock.calls[1][1].body))
+  const multimodalMsg = turn2Body.messages.at(-1)
+  expect(multimodalMsg.role).toBe('user')
+  expect(multimodalMsg.content.some((part: { type: string; image_url?: { url: string } }) =>
+    part.type === 'image_url' && part.image_url?.url === sampleImage)).toBe(true)
+
+  // Anthropic messages path: embeds image directly inside tool_result content block
+  send.mockReset()
+  send.mockResolvedValueOnce(
+    Response.json({
+      content: [{ type: 'tool_use', id: 'tu_1', name: 'preview_frame', input: { at: 0 } }],
+    }),
+  )
+  send.mockResolvedValueOnce(
+    Response.json({
+      content: [{ type: 'text', text: '已确认构图正常。' }],
+    }),
+  )
+  const claude = await runAgentLoop({
+    settings: { ...baseSettings, provider: 'anthropic', protocol: 'messages', model: 'claude-sonnet-4-6' },
+    apiKey: 'sk-test',
+    systemPrompt: 'sys',
+    userText: '检查首帧',
+    tools: [{ name: 'preview_frame', description: '截帧', inputSchema: { type: 'object' }, readOnly: true }],
+    signal: new AbortController().signal,
+    executeTool: async () => ({ at: 0, width: 640, height: 360, __images: [sampleImage] }),
+  })
+  expect(claude.answer).toBe('已确认构图正常。')
+  const claudeTurn2 = JSON.parse(String(send.mock.calls[1][1].body))
+  const toolResultBlock = claudeTurn2.messages.at(-1).content[0]
+  expect(toolResultBlock.type).toBe('tool_result')
+  expect(Array.isArray(toolResultBlock.content)).toBe(true)
+  expect(toolResultBlock.content.some((b: { type: string }) => b.type === 'image')).toBe(true)
+})

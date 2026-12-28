@@ -23,6 +23,7 @@ import {
   createProject,
   distillStyle,
   drag,
+  evaluateStyleFidelity,
   generateCutdownVersions,
   insert,
   linkClips,
@@ -390,5 +391,126 @@ describe('Priority 1–4 Pro Timeline, Audio, and AI Filmmaking Operations', () 
     const ass = subtitleFile(p, main.id, 'ass', 'Microsoft YaHei')
     expect(ass).toContain('Style: Default,OPPO Sans,')
     expect(ass).not.toContain('Microsoft YaHei')
+  })
+
+  test('structured VLM/pixel style distillation extracts continuous color, custom caption typography, GPU effects, cameraMove, speedRamp and scores style fidelity', () => {
+    const ev: Evidence = readEvidence({
+      schemaVersion: 1,
+      id: 'ev_vlm_structured',
+      title: '结构化视觉蒸馏样片',
+      tags: ['柔光', '暖调', '漫画气泡'],
+      sourceGroup: 'vid_structured_1',
+      source: { platform: '本地', startTicks: 0, endTicks: 10 * SECOND },
+      notes: { userNote: '', aiObservation: '', updatedAt: new Date().toISOString() },
+      analysisPath: 'evidences/ev_vlm_structured.md',
+      extractedAssets: { sfx: [], fx: [], stickers: [] },
+      cuts: [2.5 * SECOND, 5 * SECOND, 7.5 * SECOND],
+      transitions: [2.5 * SECOND],
+      annotations: [
+        {
+          id: 'a_color',
+          atTicks: 0,
+          category: 'color',
+          technique: '视觉实测调色',
+          params: { preset: 'warm', brightness: 0.08, contrast: 1.18, saturation: 1.12, temperature: 0.21, tint: -0.05, vignette: 0.22 },
+          note: '像素拟合暖色电影感',
+          source: 'ai',
+        },
+        {
+          id: 'a_cap',
+          atTicks: 0,
+          category: 'text',
+          technique: '视觉实测字幕样式',
+          params: { size: 68, hexColor: '#f8fafc', keywordColor: '#38bdf8', strokeColor: '#0f172a', strokeWidth: 3, y: 0.36, bubble: 'comic', highlight: true },
+          note: '漫画气泡配蓝色高亮关键词',
+          source: 'ai',
+        },
+        {
+          id: 'a_vfx',
+          atTicks: 2 * SECOND,
+          category: 'other',
+          technique: '柔光氛围',
+          params: { effectType: 'bloom', intensity: 0.72, speed: 1.2, durationMs: 1800 },
+          note: '高光段叠加柔光',
+          source: 'ai',
+        },
+        {
+          id: 'a_cam',
+          atTicks: 3 * SECOND,
+          category: 'motion',
+          technique: '缓慢推进',
+          params: { cameraMove: 'push', strength: 0.9 },
+          note: '推进运镜',
+          source: 'ai',
+        },
+        {
+          id: 'a_ramp',
+          atTicks: 5 * SECOND,
+          category: 'pacing',
+          technique: '变速卡点',
+          params: { speeds: '1,2,0.5,1' },
+          note: '音乐节拍曲线变速',
+          source: 'ai',
+        },
+      ],
+    })
+    const baseManifest = readManifest({
+      schemaVersion: 1,
+      id: 'structured_style',
+      name: '结构化视觉风格',
+      version: '1.0.0',
+      summary: '',
+      revision: 1,
+      evidenceIds: [ev.id],
+      defaults: { fontFamily: 'OPPO Sans', aspectRatio: '9:16' },
+    })
+    const prof = distillStyle(baseManifest, '# 结构化视觉风格', [ev])
+    const manifest = readManifest({ ...baseManifest, profile: prof })
+    expect(prof.rules.some((r) => r.action.type === 'color' && r.action.temperature === 0.21 && r.action.vignette === 0.22)).toBe(true)
+    expect(prof.rules.some((r) => r.action.type === 'caption' && r.action.bubble === 'comic' && r.action.keywordColor === '#38bdf8')).toBe(true)
+    expect(prof.rules.some((r) => r.action.type === 'videoEffect' && r.action.effect === 'bloom')).toBe(true)
+    expect(prof.rules.some((r) => r.action.type === 'cameraMove' && r.action.move === 'push')).toBe(true)
+    expect(prof.rules.some((r) => r.action.type === 'speedRamp')).toBe(true)
+
+    const raw = makeVideoAsset('unseen_structured', 16)
+    let proj = createProject('结构化风格测试', { width: 1080, height: 1920 })
+    const tr: Transcript = {
+      assetId: raw.id,
+      language: 'zh',
+      source: 'WhisperX',
+      segments: [
+        { start: 0, end: 4 * SECOND, text: '重点来了！这是第一条关键结论！', words: [] },
+        { start: 4.2 * SECOND, end: 9 * SECOND, text: '其实核心原理非常重要，注意看细节！', words: [] },
+        { start: 9.5 * SECOND, end: 15 * SECOND, text: '最后总结一下核心要点！', words: [] },
+      ],
+    }
+    proj = apply(
+      proj,
+      patch(proj, '导入', [
+        { type: 'addAsset', asset: raw },
+        ...insert(proj, raw, 0),
+        { type: 'transcript', record: tr },
+      ]),
+    )
+
+    const beforeFidelity = evaluateStyleFidelity(proj, manifest)
+    expect(beforeFidelity.overallScore).toBeLessThan(50)
+    expect(beforeFidelity.gaps.length).toBeGreaterThanOrEqual(2)
+
+    const plan = planStyle(proj, manifest)
+    const applied = apply(proj, { ...plan, operations: plan.operations.filter((op) => op.type !== 'builtinSound') })
+    const all = allClips(applied.tracks)
+    expect(all.some((c) => c.kind === 'effect' && c.fx.type === 'bloom')).toBe(true)
+    const gradedMain = applied.tracks.main.clips.find((c) => c.kind === 'video' && c.filter)
+    expect(gradedMain && gradedMain.kind === 'video' ? gradedMain.filter?.temperature : undefined).toBe(0.21)
+    expect(gradedMain && gradedMain.kind === 'video' ? gradedMain.filter?.vignette : undefined).toBe(0.22)
+    const styledText = all.find((c) => c.kind === 'text')
+    expect(styledText && styledText.kind === 'text' ? styledText.bubble?.template : undefined).toBe('comic')
+    expect(styledText && styledText.kind === 'text' ? styledText.transform.y : undefined).toBe(0.36)
+
+    const afterFidelity = evaluateStyleFidelity(applied, manifest)
+    expect(afterFidelity.overallScore).toBeGreaterThan(beforeFidelity.overallScore + 25)
+    expect(afterFidelity.dimensions.color).toBe(100)
+    expect(afterFidelity.dimensions.caption).toBe(100)
   })
 })

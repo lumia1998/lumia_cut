@@ -151,10 +151,30 @@ export class Online {
   }
   async save(settings: AssistantSettings) {
     const path = join(this.root, 'assistant.json')
-    const temp = path + '.' + randomUUID()
-    await writeFile(temp, JSON.stringify({ settings, credentials: this.credentials }))
-    await rename(temp, path)
-    this.settings = settings
+    const temp = path + '.' + randomUUID() + '.tmp'
+    await mkdir(this.root, { recursive: true })
+    const handle = await open(temp, 'wx')
+    let closed = false
+    try {
+      await handle.writeFile(JSON.stringify({ settings, credentials: this.credentials }))
+      await handle.sync()
+      await handle.close()
+      closed = true
+      for (let attempt = 0; ; attempt++) {
+        try {
+          await rename(temp, path)
+          break
+        } catch (error) {
+          const code = (error as NodeJS.ErrnoException).code
+          if ((code !== 'EPERM' && code !== 'EBUSY' && code !== 'EACCES') || attempt >= 4) throw error
+          await new Promise((resolve) => setTimeout(resolve, 20 * 2 ** attempt))
+        }
+      }
+      this.settings = settings
+    } finally {
+      if (!closed) await handle.close().catch(() => {})
+      await rm(temp, { force: true }).catch(() => {})
+    }
   }
   async setKey(name: ServiceName, rawKey: string) {
     const trimmed = rawKey.trim()
@@ -559,16 +579,34 @@ export class Online {
 
     const isWorkshop = input.scope === 'workshop'
     const includeSkill = !!this.settings.shareSkill
+    const includeFrames = !!this.settings.shareFrames
     if (isWorkshop && !includeSkill) throw Error('请先在 AI 设置中允许发送风格资料')
-    if (input.image && !this.settings.shareFrames) throw Error('请先在 AI 设置中允许发送参考画面')
+    if (input.image && !includeFrames) throw Error('请先在 AI 设置中允许发送参考画面')
     const ctx = mcp?.summary(includeSkill, includeSkill ? input.workshop : undefined, shareTranscript)
     const allowed = (name: string) => {
       if (!shareTranscript && ['get_project_summary', 'read_transcript'].includes(name)) return false
-      if (!includeSkill && ['get_skill_recipe', 'load_skill_evidences', 'search_sfx_semantic'].includes(name)) return false
+      if (!includeFrames && name === 'preview_frame') return false
+      if (!includeSkill && ['get_skill_recipe', 'load_skill_evidences', 'search_sfx_semantic', 'propose_apply_style', 'evaluate_style_fidelity'].includes(name)) return false
       return true
     }
     const specs = mcp?.agentToolSpecs(isWorkshop ? 'workshop' : 'editor').filter((tool) => allowed(tool.name)) ?? []
     const accumulator = mcp?.project ? new ProposalAccumulator(mcp.project) : null
+
+    // Recall relevant Hindsight memories (creator preferences + current project/workshop facts & experiences).
+    const memoryBanks = [
+      mcp?.project ? 'project:' + mcp.project.id : undefined,
+      isWorkshop && input.workshop?.skillId ? 'workshop:' + input.workshop.skillId : undefined,
+      'creator',
+    ].filter((b): b is string => Boolean(b))
+    const recalledMemories = mcp?.memory
+      ? await mcp.memory
+          .recall(memoryBanks, input.text, {
+            limit: 6,
+            entities: mcp.selection.selected,
+          })
+          .catch(() => [])
+      : []
+    const memoryBlock = mcp?.memory ? mcp.memory.formatForPrompt(recalledMemories) : ''
 
     const imageProvider = this.settings.imageProvider ?? 'magpie'
     const cachedImageModels = this.discoveredCatalog.get(imageProvider)?.imageModels ?? []
@@ -584,15 +622,20 @@ export class Online {
 
     const systemPrompt = isWorkshop
       ? '你是 LumiaCut 风格技能坊 AI 助手。你可以用自然语言理解用户想从参考视频中学习哪些剪辑/转场/节奏/字幕/音效技巧。\n' +
-        '你可以使用只读工具查看参考视频和已有凭证，也可以使用 learn_reference_segment（从当前参考视频截取 5-15 秒区间并保存为带结构化技巧标记的凭证）、annotate_evidence_technique（给凭证追加时间点技巧标注）、update_skill_guide（更新技能总纲规则）。\n' +
+        '你可以使用只读工具查看参考视频和已有凭证，也可以使用 learn_reference_segment（从当前参考视频截取 5-15 秒区间并保存为带结构化技巧标记的凭证）、annotate_evidence_technique（给凭证追加时间点技巧标注）、update_skill_guide（更新技能总纲规则），以及 memory_recall/memory_retain/memory_reflect 存取长期偏好。\n' +
         'AI 学习与手动打标是平行关系：用户用自然语言描述目标片段或技巧时，请主动调用工具直接落盘凭证与结构化技巧标注，再用简洁中文汇报结果。\n' +
-        (ctx ? '当前上下文：' + JSON.stringify(ctx) : '')
-      : '你是 LumiaCut 专业智能剪辑助手。你可以先调用只读工具（load_skill_evidences / get_skill_recipe / read_transcript / search_sfx_semantic / list_builtin_sfx / search_fx_templates）查看挂载的博主风格配方和素材，再连续调用多个 propose_* 工具（分割、裁剪、转场、变速、滤镜、花字、关键帧、音效、透明贴纸生成等）编排完整剪辑方案。\n' +
-        '需要字幕、对白气泡时优先用本地模板（search_fx_templates 搜索气泡），将 bubble 参数用于添加文字、花字或批量字幕样式。复杂插画和透明贴纸可用生图。' +
-        '所有 propose_* 修改都会合并为一个可审核提案供用户一键确认，切勿声称已直接改盘，而是说明生成了哪些修改提案以及引用了哪条风格凭证。' +
+        memoryBlock +
+        (ctx ? '\n当前上下文：' + JSON.stringify(ctx) : '')
+      : '你是 LumiaCut 专业内置 AI 剪辑师，可以通过统一 API 工具直接编排 LumiaCut 的剪辑能力。\n' +
+        '工作方式：\n' +
+        '1. 先按需查看上下文、模板与记忆（get_project_summary / read_transcript / get_clips_bounds / list_templates / load_skill_evidences / get_skill_recipe / memory_recall / list_builtin_sfx / search_fx_templates）。\n' +
+        '2. 连续调用 propose_* 工具编排全套剪辑能力（素材入轨 propose_add_clip、移动/换轨 propose_move、建轨 propose_add_track、主轨磁吸开关/单片段脱离联动 propose_magnetic_settings、主轨磁吸联动删除 propose_magnetic_delete、分割/裁剪/变速/曲线变速、分属性独立关键帧 propose_property_keyframe、16种 GPU 画面特效 propose_video_effect、8种运镜 propose_camera_move、绿幕抠像 propose_chroma_key、人像美颜 propose_face_beauty、音量包络 propose_volume_envelope、实时音频特效 propose_audio_fx、几何/钢笔关键帧及多蒙版布尔叠加 propose_mask/propose_mask_keyframes、文字/气泡/花字/图形与2D数字人、转场、调色/HSL/曲线、音效、书签、智能包装 propose_smart_packaging、多机位 propose_multicam、模板套用 propose_apply_template、批量成片 propose_batch_scenes 以及透明贴纸）。\n' +
+        '3. 风格闭环与视觉自检：挂载风格技能时，可用 propose_apply_style 套用蒸馏后的真实色彩指纹/字幕排版/特效/运镜/变速曲线，再调用 evaluate_style_fidelity 量化核验还原度（0-100分与差距项）并针对性修补；修改文字、贴纸、画中画或蒙版后，优先调用 get_clips_bounds 检查越界与遮挡，若已开启画面共享可调用 preview_frame 查看暂存修改后的真实合成帧。\n' +
+        '4. 长期记忆：当用户明确表达偏好或项目约定时，调用 memory_retain 记入 Hindsight 记忆库；若发现过往偏好冲突可调用 memory_reflect 整理。\n' +
+        '5. 需要字幕、对白气泡时优先用本地模板（search_fx_templates 搜索气泡），复杂插画和透明贴纸可用生图。所有 propose_* 修改都会合并为一个可审核提案供用户勾选确认，切勿声称已直接改盘。' +
         imageHint +
-        '\n' +
-        (ctx ? '当前工程上下文：' + JSON.stringify(ctx) : '')
+        memoryBlock +
+        (ctx ? '\n当前工程上下文：' + JSON.stringify(ctx) : '')
 
     const { model: discoveredModel, isMagpieGateway } = this.currentDiscoveredModel()
     const sessionKey = isWorkshop
@@ -606,17 +649,18 @@ export class Online {
       apiKey,
       systemPrompt,
       userText: input.text.slice(0, 60000),
+      priorHistory: input.history,
       images: input.image ? [input.image] : undefined,
       tools: specs,
       signal,
-      maxSteps: 8,
+      maxSteps: 16,
       discoveredModel,
       isMagpieGateway,
       sessionId: this.sessionFor(sessionKey),
       onStep: (step, stage, trace) => {
         latestStage = stage
-        latestProgress = Math.min(0.92, 0.1 + step * 0.1)
-        if (trace) latestTrace = trace.slice(-20)
+        latestProgress = Math.min(0.92, 0.08 + step * 0.05)
+        if (trace) latestTrace = trace.slice(-24)
         report?.(latestProgress, stage, { trace: latestTrace })
       },
       onDelta: (partialText) => {
@@ -625,9 +669,19 @@ export class Online {
       executeTool: async (name, args) => {
         if (!mcp || !specs.some((tool) => tool.name === name)) throw Error('当前授权范围内没有此工具')
         if (includeSkill && !this.settings.shareSkill || shareTranscript && !this.settings.shareTranscript) throw Error('共享设置已变化，请重新发送')
+        if (name === 'preview_frame' && !this.settings.shareFrames) throw Error('画面共享已关闭，请先开启后再截取预览帧')
         if (args.skillId && args.skillId !== (input.workshop?.skillId ?? mcp.studio?.skills.attached?.id))
           throw Error('仅可访问当前风格')
         const value = await mcp.call(name, args, accumulator?.working, input.workshop)
+        if (name === 'preview_frame' && value && typeof value === 'object' && 'dataUrl' in value) {
+          const frame = value as { at: number; width: number; height: number; dataUrl: string }
+          return {
+            at: frame.at,
+            width: frame.width,
+            height: frame.height,
+            __images: [frame.dataUrl],
+          }
+        }
         if (name === 'load_skill_evidences' && Array.isArray(value)) {
           return value.flatMap((entry) => {
             if (!('annotations' in entry)) return []
@@ -651,6 +705,10 @@ export class Online {
 
     const finalProposal = accumulator?.build()
     if (finalProposal && publish) publish(finalProposal)
+    // Retain explicit user preferences/facts into Hindsight memory asynchronously without blocking reply.
+    if (mcp?.memory) {
+      void mcp.memory.retainUserTurn(mcp.project?.id, input.text, mcp.selection.selected).catch(() => {})
+    }
     const answer =
       result.answer ||
       (finalProposal ? '已生成修改提案：' + finalProposal.summary : '已完成分析。')

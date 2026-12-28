@@ -273,26 +273,56 @@ function maskKeyExpr(keys: NonNullable<ClipMask['keys']>, field: 'centerX' | 'ce
   return `if(lt(${tTicks},${sorted[0].at}),${sorted[0][field]},${expr})`
 }
 
-function maskFilter(mask?: ClipMask): string[] {
-  if (!mask || mask.shape === 'none') return []
+function maskPointExpr(keys: NonNullable<ClipMask['keys']>, vertexIndex: number, axis: 0 | 1): string {
+  const sorted = [...keys].sort((a, b) => a.at - b.at)
+  const tTicks = 'T*' + SECOND
+  const val = (k: NonNullable<ClipMask['keys']>[number]) => k.points![vertexIndex][axis]
+  let expr = val(sorted[sorted.length - 1]).toFixed(5)
+  for (let i = sorted.length - 2; i >= 0; i--) {
+    const a = sorted[i]
+    const b = sorted[i + 1]
+    const span = Math.max(1, b.at - a.at)
+    const va = val(a)
+    const vb = val(b)
+    const seg = Math.abs(vb - va) < 1e-6 ? va.toFixed(5) : `(${va.toFixed(5)}+(${(vb - va).toFixed(5)})*(${tTicks}-${a.at})/${span})`
+    expr = `if(lt(${tTicks},${b.at}),${seg},${expr})`
+  }
+  return `if(lt(${tTicks},${sorted[0].at}),${val(sorted[0]).toFixed(5)},${expr})`
+}
+
+function singleMaskFactorExpr(
+  mask: Pick<ClipMask, 'shape' | 'points' | 'keys' | 'radius' | 'feather' | 'invert' | 'centerX' | 'centerY' | 'angle' | 'aspect'>,
+): string | null {
+  if (mask.shape === 'none') return null
   if (mask.shape === 'pen') {
-    const pts = mask.points && mask.points.length >= 3
+    const basePts = mask.points && mask.points.length >= 3
       ? mask.points
       : [[0.25, 0.25], [0.75, 0.25], [0.75, 0.75], [0.25, 0.75]]
-    // Ray-casting point-in-polygon test in normalized coordinates (X/W, Y/H)
+    const penKeys = mask.keys?.length && mask.keys.every((k) => k.points && k.points.length === basePts.length)
+      ? mask.keys
+      : undefined
     const crossings: string[] = []
-    for (let i = 0; i < pts.length; i++) {
-      const [x1, y1] = pts[i]
-      const [x2, y2] = pts[(i + 1) % pts.length]
-      if (Math.abs(y2 - y1) < 1e-6) continue
-      const yMin = Math.min(y1, y2).toFixed(5)
-      const yMax = Math.max(y1, y2).toFixed(5)
-      const slope = ((x2 - x1) / (y2 - y1)).toFixed(6)
-      crossings.push(`(gte(Y/H,${yMin})*lt(Y/H,${yMax})*lt(X/W,${x1.toFixed(5)}+(Y/H-${y1.toFixed(5)})*(${slope})))`)
+    for (let i = 0; i < basePts.length; i++) {
+      const next = (i + 1) % basePts.length
+      if (penKeys) {
+        const x1 = maskPointExpr(penKeys, i, 0)
+        const y1 = maskPointExpr(penKeys, i, 1)
+        const x2 = maskPointExpr(penKeys, next, 0)
+        const y2 = maskPointExpr(penKeys, next, 1)
+        const dy = `(${y2}-${y1})`
+        crossings.push(`(gt(abs(${dy}),0.00001)*gte(Y/H,min(${y1},${y2}))*lt(Y/H,max(${y1},${y2}))*lt(X/W,${x1}+(Y/H-${y1})*(${x2}-${x1})/if(gt(abs(${dy}),0.00001),${dy},1)))`)
+      } else {
+        const [x1, y1] = basePts[i]
+        const [x2, y2] = basePts[next]
+        if (Math.abs(y2 - y1) < 1e-6) continue
+        const yMin = Math.min(y1, y2).toFixed(5)
+        const yMax = Math.max(y1, y2).toFixed(5)
+        const slope = ((x2 - x1) / (y2 - y1)).toFixed(6)
+        crossings.push(`(gte(Y/H,${yMin})*lt(Y/H,${yMax})*lt(X/W,${x1.toFixed(5)}+(Y/H-${y1.toFixed(5)})*(${slope})))`)
+      }
     }
     const inside = crossings.length ? `mod(${crossings.join('+')},2)` : '1'
-    const factor = mask.invert ? `(1-${inside})` : inside
-    return [`geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='alpha(X,Y)*${factor}'`]
+    return mask.invert ? `(1-${inside})` : inside
   }
   const animated = !!mask.keys?.length
   const r = animated ? `clip(${maskKeyExpr(mask.keys!, 'radius')},0.05,1)` : Math.max(0.05, Math.min(1, mask.radius)).toFixed(3)
@@ -317,8 +347,23 @@ function maskFilter(mask?: ClipMask): string[] {
     mirror: `abs(${down})`,
   }[mask.shape]
   const expr = `clip((${r}-${distance})/${feather},0,1)`
-  const factor = mask.invert ? `(1-${expr})` : expr
-  return [`geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='alpha(X,Y)*${factor}'`]
+  return mask.invert ? `(1-${expr})` : expr
+}
+
+function maskFilter(mask?: ClipMask): string[] {
+  if (!mask || mask.shape === 'none') return []
+  let factor = singleMaskFactorExpr(mask)
+  if (!factor) return []
+  const layers = (mask.layers ?? []).filter((layer) => layer.shape !== 'none')
+  for (const layer of layers) {
+    const next = singleMaskFactorExpr(layer)
+    if (!next) continue
+    if (layer.combine === 'subtract') factor = `(${factor}*(1-${next}))`
+    else if (layer.combine === 'intersect') factor = `min(${factor},${next})`
+    else factor = `max(${factor},${next})`
+  }
+  const finalFactor = layers.length ? `clip(${factor},0,1)` : factor
+  return [`geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='alpha(X,Y)*${finalFactor}'`]
 }
 
 function transitionFilters(

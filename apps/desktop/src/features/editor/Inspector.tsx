@@ -46,11 +46,8 @@ import {
   type BlendMode,
   type ChannelFill,
   type Clip,
-  type ClipMask,
   type FilterPreset,
-  type MaskKey,
   type MaskShape,
-  type PictureClip,
   type PresenterExpression,
   type TextBubble,
   type TextClip,
@@ -71,10 +68,8 @@ import {
   followMedia,
   frameScale,
   insert,
-  maskKeyAt,
   pictureLayout,
   replace,
-  resolveMaskAt,
   setClipSpeed,
   slipEdit,
   speedRamp,
@@ -85,6 +80,7 @@ import {
 import { FxProperties, PortraitControls, BatchControls } from './VisualTools'
 import { Keyframes } from './Keyframes'
 import { CurveGraph } from './CurveGraph'
+import { MaskEditor, maskLabels } from './MaskEditor'
 import { Button, Tool } from '../../components/ui'
 import {
   commit,
@@ -108,16 +104,6 @@ import { applyProposalWithMedia, useAI } from './assistantState'
 import { studio } from '../style-skills/client'
 
 export const titles = { effect: '画面特效', text: '文字', video: '视频', image: '图片', audio: '音频', shape: '图形' }
-const maskLabels: Record<MaskShape, string> = {
-  none: '无蒙版',
-  circle: '圆形 / 椭圆',
-  rect: '矩形画框',
-  rounded: '圆角矩形',
-  linear: '线性渐变遮罩',
-  diamond: '菱形',
-  mirror: '镜面条带',
-  pen: '钢笔自由蒙版',
-}
 const blendLabels: Record<BlendMode, string> = {
   normal: '正常',
   screen: '滤色 (去黑底光效)',
@@ -180,65 +166,6 @@ export function Colors({
   )
 }
 import { Control } from './Control'
-
-const maskControls = [
-  ['centerX', '横向位置', 0, 100, 50],
-  ['centerY', '纵向位置', 0, 100, 50],
-  ['aspect', '蒙版宽度', 10, 300, 100],
-  ['angle', '蒙版角度', -180, 180, 0],
-  ['radius', '范围', 5, 100, 85],
-  ['feather', '羽化', 0, 50, 6],
-] as const
-
-function MaskControls({ item, mask, tick, locked }: {
-  item: PictureClip
-  mask: ClipMask
-  tick: number
-  locked: boolean
-}) {
-  const local = tick - item.start
-  const keys = mask.keys ?? []
-  const current = maskKeyAt(mask, local)
-  const keyed = keys.some((k) => k.at === local)
-  const previous = keys.findLast((k) => k.at < local)
-  const next = keys.find((k) => k.at > local && k.at < item.end - item.start)
-  const full = keys.length >= 64 && !keyed
-  const blocked = locked || tick < item.start || tick >= item.end || full
-  const save = (value: ClipMask, group?: string) =>
-    update({ ...item, mask: value }, group ? item.id + ':' + group : undefined)
-  const put = (key: MaskKey, group?: string) => {
-    if (blocked) return
-    const ordered = [...keys.filter((k) => k.at !== local), key].sort((a, b) => a.at - b.at)
-    save({ ...mask, keys: ordered }, group)
-  }
-  const clear = () => save({ ...resolveMaskAt(mask, local)!, keys: undefined })
-  return <>
-    {maskControls.map(([field, label, min, max, defaultValue]) => {
-      const factor = field === 'angle' ? 1 : 100
-      return <Control key={field} label={label} value={current[field] * factor}
-        min={min} max={max} defaultValue={defaultValue} disabled={keys.length ? blocked : locked}
-        unit={field === 'angle' ? '°' : '%'} onChange={(number, group) => {
-          const value = number / factor
-          if (keys.length) put({ ...current, [field]: value }, group)
-          else save({ ...mask, [field]: value }, group)
-        }} />
-    })}
-    <div className="flex items-center flex-wrap gap-1 pt-1 border-t border-[var(--slate-4)] text-xs">
-      <span className="grow">蒙版关键帧 ({keys.length})</span>
-      <Button className="small" aria-label="上一蒙版关键帧" disabled={!previous}
-        onClick={() => previous && seek(item.start + previous.at)}>‹</Button>
-      {keyed ? <Button className="small" disabled={blocked} onClick={() => {
-        if (keys.length === 1) clear()
-        else save({ ...mask, keys: keys.filter((k) => k.at !== local) })
-      }}>删点</Button> :
-        <Button className="small" disabled={blocked} onClick={() => put(current)}>+ 打点</Button>}
-      <Button className="small" aria-label="下一蒙版关键帧" disabled={!next}
-        onClick={() => next && seek(item.start + next.at)}>›</Button>
-      {!!keys.length && <Button className="small" disabled={locked} onClick={clear}>清空</Button>}
-    </div>
-    {full && <span className="text-xs">已达 64 个关键帧，请先选择已有帧修改或删点。</span>}
-  </>
-}
 
 function VolumeControls({ item, tick, locked }: {
   item: Extract<Clip, { kind: 'video' | 'audio' }>
@@ -1414,101 +1341,7 @@ function Properties({ item }: { item: Exclude<Clip, { kind: 'effect' }> }) {
                     ))}
                   </select>
                   {item.mask && item.mask.shape !== 'none' && (
-                    <>
-                      {item.mask.shape !== 'pen' &&
-                        <MaskControls item={item} mask={item.mask} tick={currentTick} locked={locked} />}
-                      <label className="flex items-center gap-2">
-                        <input
-                          type="checkbox"
-                          checked={!!item.mask.invert}
-                          disabled={locked}
-                          onChange={(e) => update({ ...item, mask: { ...item.mask!, invert: e.target.checked } })}
-                        />
-                        反转蒙版区域
-                      </label>
-                      <label className="flex items-center gap-2">
-                        <input
-                          type="checkbox"
-                          checked={!!item.localGrade}
-                          disabled={locked}
-                          onChange={(e) => update({ ...item, localGrade: e.target.checked || undefined })}
-                        />
-                        仅在蒙版区域局部调色 (Local Grade)
-                      </label>
-                      {item.mask.shape === 'pen' && (
-                        <fieldset disabled={locked} className="min-w-0 flex flex-col gap-1.5 p-2 rounded border border-[var(--slate-5)] bg-[var(--base)]">
-                          <Control label="羽化" value={item.mask.feather * 100} min={0} max={50} unit="%"
-                            defaultValue={6} disabled={locked} onChange={(n, g) =>
-                              update({ ...item, mask: { ...item.mask!, feather: n / 100 } }, g ? item.id + ':' + g : undefined)} />
-                          <span className="text-xs text-[var(--muted)]">钢笔多边形顶点（点击画板加点 / 右键删点）</span>
-                          <svg
-                            viewBox="0 0 160 100"
-                            preserveAspectRatio="none"
-                            style={{ width: '100%', height: 100, background: 'var(--slate-2)', borderRadius: 4, cursor: 'crosshair' }}
-                            onClick={(e) => {
-                              const rect = e.currentTarget.getBoundingClientRect()
-                              const x = Math.max(0.02, Math.min(0.98, Number(((e.clientX - rect.left) / rect.width).toFixed(3))))
-                              const y = Math.max(0.02, Math.min(0.98, Number(((e.clientY - rect.top) / rect.height).toFixed(3))))
-                              if (locked) return
-                              const cur = item.mask?.points ?? [[.25, .25], [.75, .25], [.75, .75], [.25, .75]]
-                              if (cur.length >= 64) return
-                              update({ ...item, mask: { ...item.mask!, points: [...cur, [x, y]] } })
-                            }}
-                          >
-                            {(() => {
-                              const pts = item.mask?.points ?? [[.25, .25], [.75, .25], [.75, .75], [.25, .75]]
-                              return (
-                                <>
-                                  <polygon
-                                    points={pts.map(([x, y]) => `${x * 160},${y * 100}`).join(' ')}
-                                    fill="rgba(45,212,191,0.22)"
-                                    stroke="var(--mint-9)"
-                                    strokeWidth={1.5}
-                                  />
-                                  {pts.map(([x, y], idx) => (
-                                    <circle
-                                      key={idx}
-                                      cx={x * 160}
-                                      cy={y * 100}
-                                      r={4}
-                                      fill="#fff"
-                                      stroke="var(--mint-9)"
-                                      strokeWidth={1.5}
-                                      onContextMenu={(ev) => {
-                                        ev.preventDefault()
-                                        ev.stopPropagation()
-                                        if (locked || pts.length <= 3) return
-                                        update({ ...item, mask: { ...item.mask!, points: pts.filter((_, i) => i !== idx) } })
-                                      }}
-                                    />
-                                  ))}
-                                </>
-                              )
-                            })()}
-                          </svg>
-                          <div className="flex gap-1">
-                            <Button
-                              className="small grow"
-                              onClick={() => update({ ...item, mask: { ...item.mask!, points: [[0.5, 0.12], [0.88, 0.85], [0.12, 0.85]] } })}
-                            >
-                              三角形
-                            </Button>
-                            <Button
-                              className="small grow"
-                              onClick={() => update({ ...item, mask: { ...item.mask!, points: [[0.25, 0.15], [0.75, 0.15], [0.9, 0.85], [0.1, 0.85]] } })}
-                            >
-                              梯形
-                            </Button>
-                            <Button
-                              className="small grow"
-                              onClick={() => update({ ...item, mask: { ...item.mask!, points: [[0.3, 0.1], [0.7, 0.1], [0.9, 0.5], [0.7, 0.9], [0.3, 0.9], [0.1, 0.5]] } })}
-                            >
-                              六边形
-                            </Button>
-                          </div>
-                        </fieldset>
-                      )}
-                    </>
+                    <MaskEditor item={item} mask={item.mask} tick={currentTick} locked={locked} />
                   )}
                   <label className="flex items-center gap-2 pt-1 border-t border-[var(--slate-5)]">
                     <input

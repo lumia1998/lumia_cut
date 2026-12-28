@@ -1,9 +1,15 @@
 import {
   SECOND,
+  bubbleTemplate,
   defaultStyleTuning,
   filterCatalog,
+  filterPreset,
+  fxTemplate,
   styleTriggerLabels,
   transitionCatalog,
+  transitionType,
+  videoEffects,
+  videoEffectType,
   type Evidence,
   type LearningQuality,
   type RuleConflict,
@@ -15,6 +21,7 @@ import {
   type StyleTuning,
   type TechniqueAnnotation,
 } from '@lumia/core-schema'
+import { cameraMoves, type CameraMove } from './visual'
 
 const transitions = {
   'fade-white': /闪白|白场|白闪|fade-white/i,
@@ -25,7 +32,44 @@ const transitions = {
   'slide-left': /推拉|滑入|滑动|slide-left/i,
   zoom: /缩放(冲击|转场)|^zoom$|zoom transition/i,
   crossfade: /叠化|交叉淡化|crossfade/i,
+  iris: /圆形开幕|iris/i,
+  diagonal: /斜切擦除|diagonal/i,
+  whip: /甩镜横移|甩镜|whip/i,
+  'spin-zoom': /旋转拉近|spin-zoom/i,
+  pixelate: /像素溶解|pixelate/i,
+  'flash-blur': /虚焦闪光|flash-blur/i,
+  blinds: /百叶窗|blinds/i,
+  wave: /波纹转场|wave/i,
 }
+const effectPatterns: Record<keyof typeof videoEffects, RegExp> = {
+  bloom: /柔光|辉映|bloom/i,
+  prism: /棱镜|色差|rgb分离|prism/i,
+  leak: /漏光|暖光漏光|light\s*leak/i,
+  sparkle: /星芒|微尘|闪星|sparkle/i,
+  snow: /雪花|下雪|snow/i,
+  rain: /斜雨|下雨|rain/i,
+  film: /老电影|胶片划痕|film/i,
+  scan: /模拟电视|扫描线|crt|scan/i,
+  mosaic: /马赛克|像素化|mosaic/i,
+  mirror: /万花筒|镜像万花筒|mirror/i,
+  ripple: /水波折射|水波|ripple/i,
+  swirl: /旋涡|漩涡|swirl/i,
+  shake: /手持抖动|画面抖动|震动|shake/i,
+  impact: /节奏冲击|重拍冲击|impact/i,
+  radial: /径向拉焦|径向模糊|radial/i,
+  split: /四格分屏|分屏|split/i,
+}
+const cameraMovePatterns: Record<CameraMove, RegExp> = {
+  push: /缓慢推进|镜头推进|push/i,
+  pull: /缓慢拉远|镜头拉远|pull/i,
+  left: /向左横移|左移运镜/i,
+  right: /向右横移|右移运镜/i,
+  up: /向上摇镜|上摇/i,
+  down: /向下摇镜|下摇/i,
+  punch: /冲击回弹|回弹运镜|punch/i,
+  tilt: /倾斜回正|旋转回正|tilt/i,
+}
+const hexPattern = /^#[0-9a-fA-F]{6}([0-9a-fA-F]{2})?$/
 const filters = {
   bw: /黑白|\bbw\b/i,
   cyber: /霓虹|赛博|cyber/i,
@@ -82,6 +126,12 @@ function inferTrigger(action: StyleAction, text: string): { trigger: StyleTrigge
   switch (action.type) {
     case 'zoom':
       return { trigger: 'emphasis', context: '核心观点、重音或表情强调瞬间' }
+    case 'cameraMove':
+      return { trigger: 'shot', context: `镜头应用「${cameraMoves[action.move]}」运镜轨迹` }
+    case 'videoEffect':
+      return { trigger: 'emphasis', context: `高光或氛围段叠加「${videoEffects[action.effect].label}」画面特效` }
+    case 'speedRamp':
+      return { trigger: 'beat_peak', context: '节拍或情绪转折处施加曲线变速节奏' }
     case 'transition':
       return {
         trigger: action.preset === 'fade-white' || action.preset === 'glitch' ? 'topic_shift' : 'shot',
@@ -123,6 +173,27 @@ function defaultRuleMeta(action: StyleAction, trigger: StyleTrigger): {
         name: trigger === 'opening' ? '开场推近' : '重音推近',
         exclude: ['short_shot', 'already_zoomed'],
         timing: { offsetMs: -60, durationMs: Math.round(action.durationMs) },
+      }
+    case 'cameraMove':
+      return {
+        id: `${trigger}-cam-${action.move}`,
+        name: `运镜 ${cameraMoves[action.move]}`,
+        exclude: ['short_shot', 'already_zoomed'],
+        timing: { offsetMs: 0, durationMs: 1200 },
+      }
+    case 'videoEffect':
+      return {
+        id: `${trigger}-vfx-${action.effect}`,
+        name: `画面特效 ${videoEffects[action.effect].label}`,
+        exclude: ['short_shot'],
+        timing: { offsetMs: 0, durationMs: Math.round(action.durationMs) },
+      }
+    case 'speedRamp':
+      return {
+        id: `${trigger}-speed-ramp`,
+        name: '曲线变速卡点',
+        exclude: ['short_shot'],
+        timing: { offsetMs: 0, durationMs: 1500 },
       }
     case 'transition':
       return {
@@ -192,7 +263,11 @@ function interpret(text: string, annotation?: TechniqueAnnotation): { action: St
     results.push({ action, trigger: inferred.trigger, context: inferred.context, offsetMs: explicitOffset })
   }
 
-  const transition = matching(transitions, text)
+  const structuredTransition =
+    typeof params.preset === 'string' && annotation?.category === 'transition' && transitionType.safeParse(params.preset).success
+      ? (params.preset as keyof typeof transitions)
+      : undefined
+  const transition = structuredTransition ?? matching(transitions, text)
   if (transition) {
     push({
       type: 'transition',
@@ -206,8 +281,42 @@ function interpret(text: string, annotation?: TechniqueAnnotation): { action: St
       context: /段落|时间|章节/.test(text) ? '段落/时间跳跃' : /爆发|高潮|情绪/.test(text) ? '情绪爆发' : undefined,
     })
   }
-  const filter = matching(filters, text)
-  if (filter) push({ type: 'color', preset: filter })
+
+  const structuredEffectRaw = typeof params.effectType === 'string' ? params.effectType : typeof params.effect === 'string' ? params.effect : undefined
+  const structuredEffect = structuredEffectRaw && videoEffectType.safeParse(structuredEffectRaw).success
+    ? videoEffectType.parse(structuredEffectRaw)
+    : undefined
+  const matchedEffect = structuredEffect ?? matching(effectPatterns, text)
+  if (matchedEffect && annotation?.category !== 'transition') {
+    push({
+      type: 'videoEffect',
+      effect: matchedEffect,
+      intensity: bounded(params.intensity, 0.55, 0.05, 1),
+      speed: bounded(params.speed, 1, 0.1, 4),
+      durationMs: bounded(params.durationMs ?? duration, 1600, 200, 10000),
+    })
+  }
+
+  const structuredColorPreset =
+    typeof params.preset === 'string' && annotation?.category === 'color' && filterPreset.safeParse(params.preset).success
+      ? filterPreset.parse(params.preset)
+      : undefined
+  const hasContinuousColor =
+    annotation?.category === 'color' &&
+    ['brightness', 'contrast', 'saturation', 'temperature', 'tint', 'vignette'].some((k) => params[k] !== undefined)
+  const filter = structuredColorPreset ?? matching(filters, text) ?? (hasContinuousColor ? 'none' : undefined)
+  if (filter) {
+    push({
+      type: 'color',
+      preset: filter,
+      ...(params.brightness !== undefined ? { brightness: bounded(params.brightness, 0, -0.5, 0.5) } : {}),
+      ...(params.contrast !== undefined ? { contrast: bounded(params.contrast, 1, 0.2, 2.5) } : {}),
+      ...(params.saturation !== undefined ? { saturation: bounded(params.saturation, 1, 0, 2.5) } : {}),
+      ...(params.temperature !== undefined ? { temperature: bounded(params.temperature, 0, -0.5, 0.5) } : {}),
+      ...(params.tint !== undefined ? { tint: bounded(params.tint, 0, -0.5, 0.5) } : {}),
+      ...(params.vignette !== undefined ? { vignette: bounded(params.vignette, 0, 0, 1) } : {}),
+    })
+  }
 
   const offsetMatch = text.match(/(提前|延后)\s*(\d{1,4})\s*(?:ms|毫秒)/i)
   const parsedOffset = offsetMatch
@@ -227,7 +336,16 @@ function interpret(text: string, annotation?: TechniqueAnnotation): { action: St
     )
   }
 
-  if (annotation?.category === 'motion' || /推近|放大|推进|缩放卡点|zoom-in/i.test(text)) {
+  const structuredMoveRaw = typeof params.cameraMove === 'string' ? params.cameraMove : typeof params.move === 'string' ? params.move : undefined
+  const structuredMove = structuredMoveRaw && structuredMoveRaw in cameraMoves ? (structuredMoveRaw as CameraMove) : undefined
+  const matchedMove = structuredMove ?? (annotation?.category === 'motion' || !/推进/.test(text) ? matching(cameraMovePatterns, text) : undefined)
+  if (matchedMove) {
+    push({
+      type: 'cameraMove',
+      move: matchedMove,
+      strength: bounded(params.strength, 0.85, 0.1, 2),
+    })
+  } else if (annotation?.category === 'motion' || /推近|放大|推进|缩放卡点|zoom-in/i.test(text)) {
     const percent = text.match(/(\d{3})\s*%/)
     push({
       type: 'zoom',
@@ -238,12 +356,38 @@ function interpret(text: string, annotation?: TechniqueAnnotation): { action: St
     }, bounded(params.offsetMs, -60, -1500, 1500))
   }
 
+  const rawSpeeds = typeof params.speeds === 'string'
+    ? params.speeds.split(/[,，\s]+/).map(Number).filter((n) => Number.isFinite(n) && n >= 0.25 && n <= 6)
+    : []
+  if (rawSpeeds.length >= 2 || /变速曲线|先快后慢|先慢后快|速度曲线|speed.?ramp/i.test(text)) {
+    const speeds = rawSpeeds.length >= 2
+      ? rawSpeeds.slice(0, 8)
+      : /先慢后快/.test(text)
+        ? [0.65, 1.0, 2.2, 1.0]
+        : [1.0, 2.2, 0.7, 1.0]
+    push({ type: 'speedRamp', speeds })
+  }
+
   if (annotation?.category === 'text' || /字幕|花字|逐字|开场白|关键词/.test(text)) {
+    const hexColor = typeof params.hexColor === 'string' && hexPattern.test(params.hexColor) ? params.hexColor : undefined
+    const keywordColor = typeof params.keywordColor === 'string' && hexPattern.test(params.keywordColor) ? params.keywordColor : undefined
+    const strokeColor = typeof params.strokeColor === 'string' && hexPattern.test(params.strokeColor) ? params.strokeColor : undefined
+    const backgroundColor = typeof params.backgroundColor === 'string' && hexPattern.test(params.backgroundColor) ? params.backgroundColor : undefined
+    const bubble = typeof params.bubble === 'string' && bubbleTemplate.safeParse(params.bubble).success ? params.bubble : undefined
+    const fx = typeof params.fxTemplate === 'string' && fxTemplate.safeParse(params.fxTemplate).success ? params.fxTemplate : undefined
     push({
       type: 'caption',
       size: Math.round(bounded(params.size, /大字幕|放大/.test(text) ? 72 : 60, 12, 240)),
-      highlight: /逐字|高亮|卡拉|关键词|放大|情绪词|数字/.test(text),
+      highlight: typeof params.highlight === 'boolean' ? params.highlight : /逐字|高亮|卡拉|关键词|放大|情绪词|数字/.test(text),
       emphasisScale: /放大|关键词|数字|情绪词/.test(text) ? 1.22 : 1.1,
+      ...(hexColor ? { hexColor } : {}),
+      ...(keywordColor ? { keywordColor } : {}),
+      ...(strokeColor ? { strokeColor } : {}),
+      ...(params.strokeWidth !== undefined ? { strokeWidth: bounded(params.strokeWidth, 4, 0, 24) } : {}),
+      ...(backgroundColor ? { backgroundColor } : {}),
+      ...(params.y !== undefined ? { y: bounded(params.y, 0.34, -0.5, 0.5) } : {}),
+      ...(bubble ? { bubble } : {}),
+      ...(fx ? { fxTemplate: fx } : {}),
     })
   }
 
@@ -285,7 +429,17 @@ function interpret(text: string, annotation?: TechniqueAnnotation): { action: St
 
 function familyKey(action: StyleAction, trigger: StyleTrigger) {
   const variant =
-    'preset' in action ? action.preset : 'asset' in action ? action.asset : 'mode' in action ? action.mode : ''
+    'preset' in action
+      ? action.preset
+      : 'effect' in action
+        ? action.effect
+        : 'move' in action
+          ? action.move
+          : 'asset' in action
+            ? action.asset
+            : 'mode' in action
+              ? action.mode
+              : ''
   return [action.type, trigger, variant].join('/')
 }
 
@@ -435,22 +589,24 @@ export function distillStyle(manifest: SkillManifest, markdown: string, items: E
   ) {
     const resolvedTrigger =
       trigger ??
-      (action.type === 'sound' || action.type === 'zoom'
+      (action.type === 'sound' || action.type === 'zoom' || action.type === 'videoEffect'
         ? 'emphasis'
-        : action.type === 'cut'
-          ? 'interval'
-          : action.type === 'caption'
-            ? 'keyword_number'
-            : action.type === 'pause'
-              ? 'punchline_pause'
-              : action.type === 'broll'
-                ? 'jargon_dense'
-                : action.type === 'hold'
-                  ? 'sentence'
-                  : 'shot')
+        : action.type === 'speedRamp'
+          ? 'beat_peak'
+          : action.type === 'cut'
+            ? 'interval'
+            : action.type === 'caption'
+              ? 'keyword_number'
+              : action.type === 'pause'
+                ? 'punchline_pause'
+                : action.type === 'broll'
+                  ? 'jargon_dense'
+                  : action.type === 'hold'
+                    ? 'sentence'
+                    : 'shot')
     const key = familyKey(action, resolvedTrigger)
     const meta = defaultRuleMeta(action, resolvedTrigger)
-    const localized = ['sound', 'zoom', 'pause', 'broll', 'hold'].includes(action.type)
+    const localized = ['sound', 'zoom', 'cameraMove', 'videoEffect', 'speedRamp', 'pause', 'broll', 'hold'].includes(action.type)
     const rule: StyleRule = {
       id: meta.id,
       name: meta.name,
@@ -505,7 +661,7 @@ export function distillStyle(manifest: SkillManifest, markdown: string, items: E
       const parsed = interpret(text, ann)
       if (parsed.length) interpretableAnnotationCount++
       for (const entry of parsed) {
-        const timed = ['zoom', 'sound', 'transition', 'pause', 'broll'].includes(entry.action.type)
+        const timed = ['zoom', 'cameraMove', 'videoEffect', 'speedRamp', 'sound', 'transition', 'pause', 'broll'].includes(entry.action.type)
         const relative = timed ? ann.atTicks / (item.source.endTicks - item.source.startTicks) : undefined
         record(
           entry.action,
@@ -661,6 +817,12 @@ export function describeAction(action: StyleAction): string {
       return `音效 ${action.asset} (${action.offsetMs >= 0 ? '+' : ''}${Math.round(action.offsetMs)}ms / ${action.gainDb}dB)`
     case 'zoom':
       return `推近 ${Math.round(action.scale * 100)}% (${Math.round(action.durationMs)}ms)`
+    case 'cameraMove':
+      return `运镜 ${cameraMoves[action.move]} (强度 ${action.strength})`
+    case 'videoEffect':
+      return `画面特效 ${videoEffects[action.effect].label} (${Math.round(action.intensity * 100)}%)`
+    case 'speedRamp':
+      return `曲线变速 [${action.speeds.map((s) => s + 'x').join(' → ')}]`
     case 'cut':
       return (action.snapToBoundary ? '句尾硬切 ' : '平均镜长 ') + action.intervalSeconds + ' 秒'
     case 'caption':

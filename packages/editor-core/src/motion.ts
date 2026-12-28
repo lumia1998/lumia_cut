@@ -1,34 +1,73 @@
 import {
-  elapsedFraction, frame, integratedSpeed, pose, snapFrame, sourceFraction,
-  type Clip, type ClipCrop, type ClipMask, type FrameRate, type Keyframe, type MaskKey,
+  elapsedFraction, frame, integratedSpeed, pose, poseChannel, snapFrame, sourceFraction,
+  type Clip, type ClipCrop, type ClipMask, type FrameRate, type Keyframe, type MaskKey, type MaskLayer, type PoseChannel,
 } from '@lumia/core-schema'
 
+type MaskLike = Pick<
+  ClipMask,
+  'shape' | 'centerX' | 'centerY' | 'angle' | 'radius' | 'feather' | 'aspect' | 'invert' | 'points' | 'keys'
+>
+
+function lerpPoints(
+  a: [number, number][] | undefined,
+  b: [number, number][] | undefined,
+  u: number,
+): [number, number][] | undefined {
+  if (!a?.length) return b ? b.map(([x, y]) => [x, y]) : undefined
+  if (!b?.length) return a.map(([x, y]) => [x, y])
+  if (a.length !== b.length) return (u < 0.5 ? a : b).map(([x, y]) => [x, y])
+  return a.map(([ax, ay], i) => [ax + (b[i][0] - ax) * u, ay + (b[i][1] - ay) * u])
+}
+
 // Mask keys use elapsed timeline time, independent of source speed and direction.
-export function maskKeyAt(mask: ClipMask, at: number): MaskKey {
+export function maskKeyAt(mask: MaskLike, at: number): MaskKey {
   const keys = mask.keys
   if (!keys?.length) {
-    const { centerX = .5, centerY = .5, angle = 0, radius, feather, aspect = 1 } = mask
-    return { at, centerX, centerY, angle, radius, feather, aspect }
+    const { centerX = .5, centerY = .5, angle = 0, radius, feather, aspect = 1, points } = mask
+    return { at, centerX, centerY, angle, radius, feather, aspect, ...(points ? { points: points.map(([x, y]) => [x, y]) } : {}) }
   }
-  if (at <= keys[0].at) return { ...keys[0], at }
+  if (at <= keys[0].at) {
+    const k = keys[0]
+    const pts = k.points ?? mask.points
+    return { ...k, at, ...(pts ? { points: pts.map(([x, y]) => [x, y]) } : {}) }
+  }
   const i = keys.findIndex((key) => key.at > at)
-  if (i < 0) return { ...keys[keys.length - 1], at }
+  if (i < 0) {
+    const k = keys[keys.length - 1]
+    const pts = k.points ?? mask.points
+    return { ...k, at, ...(pts ? { points: pts.map(([x, y]) => [x, y]) } : {}) }
+  }
   const a = keys[i - 1]
   const b = keys[i]
   const u = (at - a.at) / (b.at - a.at)
   const lerp = (x: number, y: number) => x + (y - x) * u
+  const points = lerpPoints(a.points ?? mask.points, b.points ?? mask.points, u)
   return {
     at, centerX: lerp(a.centerX, b.centerX), centerY: lerp(a.centerY, b.centerY),
     angle: lerp(a.angle, b.angle), radius: lerp(a.radius, b.radius),
     feather: lerp(a.feather, b.feather), aspect: lerp(a.aspect, b.aspect),
+    ...(points ? { points } : {}),
   }
+}
+
+function resolveMaskShape<T extends MaskLike>(mask: T, localTick: number): T {
+  if (!mask.keys?.length) return mask
+  const key = maskKeyAt(mask, localTick)
+  if (mask.shape === 'pen') {
+    return { ...mask, feather: key.feather, points: key.points ?? mask.points }
+  }
+  const { centerX, centerY, angle, radius, feather, aspect } = key
+  return { ...mask, centerX, centerY, angle, radius, feather, aspect }
 }
 
 export function resolveMaskAt(mask: ClipMask | undefined, localTick: number): ClipMask | undefined {
   if (!mask || mask.shape === 'none') return undefined
-  if (!mask.keys?.length || mask.shape === 'pen') return mask
-  const { centerX, centerY, angle, radius, feather, aspect } = maskKeyAt(mask, localTick)
-  return { ...mask, centerX, centerY, angle, radius, feather, aspect }
+  const base = resolveMaskShape(mask, localTick)
+  if (!mask.layers?.length) return base
+  const layers: MaskLayer[] = mask.layers
+    .filter((layer) => layer.shape !== 'none')
+    .map((layer) => resolveMaskShape(layer, localTick))
+  return { ...base, layers: layers.length ? layers : undefined }
 }
 
 type Dimensions = { width: number; height: number }
@@ -101,7 +140,15 @@ export function fitLocalCurves<T extends Clip>(clip: T, duration: number, fps: F
     return [...mapped.values()]
   }
   if ('volumeKeys' in clip && clip.volumeKeys?.length) clip = { ...clip, volumeKeys: fit(clip.volumeKeys) }
-  if ('mask' in clip && clip.mask?.keys?.length) clip = { ...clip, mask: { ...clip.mask, keys: fit(clip.mask.keys) } }
+  if ('mask' in clip && clip.mask) {
+    const nextKeys = clip.mask.keys?.length ? fit(clip.mask.keys) : clip.mask.keys
+    const nextLayers = clip.mask.layers?.some((layer) => layer.keys?.length)
+      ? clip.mask.layers.map((layer) => (layer.keys?.length ? { ...layer, keys: fit(layer.keys) } : layer))
+      : clip.mask.layers
+    if (nextKeys !== clip.mask.keys || nextLayers !== clip.mask.layers) {
+      clip = { ...clip, mask: { ...clip.mask, keys: nextKeys, layers: nextLayers } }
+    }
+  }
   return clip
 }
 
@@ -150,35 +197,113 @@ export function easedProgress(x: number, key: Pick<Keyframe, 'easing' | 'handles
       return x
   }
 }
+export const poseChannels: readonly PoseChannel[] = poseChannel.options
+
+export function keyHasChannel(key: Pick<Keyframe, 'channels'>, channel: PoseChannel): boolean {
+  return !key.channels || key.channels.includes(channel)
+}
+
+export function channelKeyframes(c: Clip, channel: PoseChannel): Keyframe[] {
+  return (c.keyframes ?? []).filter((key) => keyHasChannel(key, channel))
+}
+
+function normalizeChannels(channels: PoseChannel[] | undefined): PoseChannel[] | undefined {
+  if (!channels?.length) return undefined
+  const ordered = poseChannels.filter((ch) => channels.includes(ch))
+  return ordered.length >= poseChannels.length ? undefined : ordered
+}
+
 export function transformAt(c: Clip, at: number) {
   const keys = c.keyframes
   if (!keys?.length) return c.transform
   const t = sourceTick(c, at)
-  const index = keys.findIndex((k) => k.at > t)
-  if (index <= 0) return { ...c.transform, ...keys[index === 0 ? 0 : keys.length - 1].pose }
-  const a = keys[index - 1],
-    b = keys[index]
-  const u = easedProgress((t - a.at) / (b.at - a.at), a)
   const result = { ...c.transform }
-  for (const k of pose.keyof().options) result[k] = a.pose[k] + (b.pose[k] - a.pose[k]) * u
+  for (const k of poseChannels) {
+    const track = keys.filter((key) => keyHasChannel(key, k))
+    if (!track.length) continue
+    const index = track.findIndex((item) => item.at > t)
+    if (index <= 0) {
+      result[k] = track[index === 0 ? 0 : track.length - 1].pose[k]
+      continue
+    }
+    const a = track[index - 1]
+    const b = track[index]
+    const u = easedProgress((t - a.at) / (b.at - a.at), a)
+    result[k] = a.pose[k] + (b.pose[k] - a.pose[k]) * u
+  }
   return result
 }
 export function setKey(c: Clip, at: number, value: Clip['transform'], curve?: Keyframe['easing']): Clip {
   const time = sourceTick(c, at)
   const old = c.keyframes ?? []
+  const existing = old.find((key) => key.at === time)
   const next: Keyframe = {
-    ...old.find((key) => key.at === time),
+    ...existing,
     at: time,
     pose: pose.strip().parse(value),
-    easing: curve ?? old.find((k) => k.at === time)?.easing ?? 'ease-out',
+    easing: curve ?? existing?.easing ?? 'ease-out',
   }
+  delete next.channels
   return { ...c, keyframes: [...old.filter((k) => k.at !== time), next].sort((a, b) => a.at - b.at) }
+}
+export function setPropertyKey(
+  c: Clip,
+  at: number,
+  channels: PoseChannel[],
+  value: Partial<Keyframe['pose']>,
+  curve?: Keyframe['easing'],
+  handles?: [number, number],
+): Clip {
+  const targetChannels = normalizeChannels(channels) ?? [...poseChannels]
+  const time = sourceTick(c, at)
+  const old = c.keyframes ?? []
+  const existing = old.find((key) => key.at === time)
+  const sampled = transformAt(c, at)
+  const mergedPose = pose.strip().parse({
+    ...sampled,
+    ...(existing?.pose ?? {}),
+    ...Object.fromEntries(targetChannels.filter((ch) => value[ch] !== undefined).map((ch) => [ch, value[ch]])),
+  })
+  const mergedChannels = existing && !existing.channels
+    ? undefined
+    : normalizeChannels([...(existing?.channels ?? []), ...targetChannels])
+  const next: Keyframe = {
+    ...existing,
+    at: time,
+    pose: mergedPose,
+    easing: curve ?? existing?.easing ?? 'ease-out',
+    ...(handles ? { handles } : {}),
+  }
+  if (mergedChannels) next.channels = mergedChannels
+  else delete next.channels
+  return { ...c, keyframes: [...old.filter((k) => k.at !== time), next].sort((a, b) => a.at - b.at) }
+}
+export function removePropertyKey(c: Clip, at: number, channels: PoseChannel[]): Clip {
+  const time = sourceTick(c, at)
+  const old = c.keyframes ?? []
+  const existing = old.find((key) => key.at === time)
+  if (!existing) return c
+  const currentChannels = existing.channels ?? [...poseChannels]
+  const remaining = currentChannels.filter((ch) => !channels.includes(ch))
+  if (!remaining.length) {
+    const rest = old.filter((k) => k.at !== time)
+    return {
+      ...c,
+      keyframes: rest.length ? rest : undefined,
+      transform: rest.length ? c.transform : transformAt(c, at),
+    }
+  }
+  const normalized = normalizeChannels(remaining)
+  const updated: Keyframe = { ...existing }
+  if (normalized) updated.channels = normalized
+  else delete updated.channels
+  return { ...c, keyframes: old.map((k) => (k.at === time ? updated : k)) }
 }
 export function updateTransform(c: Clip, at: number, value: Clip['transform']): Clip {
   if (!c.keyframes?.length) return { ...c, transform: value }
   const current = transformAt(c, at)
-  const poseChanged = pose.keyof().options.some((k) => current[k] !== value[k])
-  const next = poseChanged ? setKey(c, at, value) : c
+  const changed = poseChannels.filter((k) => current[k] !== value[k])
+  const next = changed.length ? setPropertyKey(c, at, changed, value) : c
   return { ...next, transform: { ...next.transform, volume: value.volume } }
 }
 export function sourceExpression(clip: Clip, clock: string) {
@@ -201,8 +326,8 @@ export function sourceExpression(clip: Clip, clock: string) {
   return 'reversed' in clip && clip.reversed ? '(' + (clip.out - 1) + '-' + delta + ')' : '(' + delta + '+' + clip.in + ')'
 }
 export function expression(c: Clip, key: keyof Keyframe['pose'], clock: string) {
-  const keys = c.keyframes
-  if (!keys?.length) return String(c.transform[key])
+  const keys = channelKeyframes(c, key)
+  if (!keys.length) return String(c.transform[key])
   if (keys.every((k) => k.pose[key] === keys[0].pose[key])) return String(keys[0].pose[key])
   const t = sourceExpression(c, clock)
   let result = String(keys[keys.length - 1].pose[key])

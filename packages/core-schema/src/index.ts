@@ -120,6 +120,12 @@ export const workshopChatContext = z.strictObject({
 })
 export type WorkshopChatContext = z.infer<typeof workshopChatContext>
 
+export const chatTurn = z.strictObject({
+  role: z.enum(['user', 'assistant']),
+  text: z.string().min(1).max(4000),
+})
+export type ChatTurn = z.infer<typeof chatTurn>
+
 export const aiInput = z.discriminatedUnion('type', [
   z.strictObject({
     type: z.literal('voice'),
@@ -130,6 +136,7 @@ export const aiInput = z.discriminatedUnion('type', [
   z.strictObject({
     type: z.literal('chat'),
     text: z.string().min(1).max(8192),
+    history: z.array(chatTurn).max(20).optional(),
     image: z.string().max(500000).startsWith('data:image/jpeg;base64,').optional(),
     scope: z.enum(['editor', 'workshop']).optional(),
     workshop: workshopChatContext.optional(),
@@ -208,6 +215,7 @@ export const assistantSettings = z.strictObject({
   hfMirror: z.string().max(300).optional(),
   mattingDevice: z.union([z.literal('auto'), z.int().min(0).max(63)]).optional(),
   proxyUrl: z.string().max(300).optional(),
+  hindsightUrl: z.string().max(300).optional(),
 })
 export type AssistantSettings = z.infer<typeof assistantSettings>
 
@@ -280,8 +288,16 @@ export const palette = z.enum(['white', 'blue', 'amber', 'green', 'red', 'violet
 export const hexColor = z.string().regex(/^#[0-9a-fA-F]{6}([0-9a-fA-F]{2})?$/)
 export const easing = z.enum(['linear', 'ease-in', 'ease-out', 'ease-in-out', 'hold', 'bezier'])
 export const pose = transform.omit({ volume: true })
+export const poseChannel = pose.keyof()
+export type PoseChannel = z.infer<typeof poseChannel>
 const unit = z.number().min(0).max(1)
-export const keyframe = z.strictObject({ at: ticks, pose, easing, handles: z.tuple([unit, unit]).optional() })
+export const keyframe = z.strictObject({
+  at: ticks,
+  pose,
+  easing,
+  handles: z.tuple([unit, unit]).optional(),
+  channels: z.array(poseChannel).min(1).max(5).optional(),
+})
 export const keyframes = z
   .array(keyframe)
   .max(128)
@@ -436,14 +452,18 @@ export const canvasBg = z.strictObject({
 export type CanvasBg = z.infer<typeof canvasBg>
 
 export const maskShape = z.enum(['none', 'circle', 'rect', 'rounded', 'linear', 'diamond', 'mirror', 'pen'])
+export const maskCombine = z.enum(['add', 'subtract', 'intersect'])
+export type MaskCombine = z.infer<typeof maskCombine>
+const maskPoints = z.array(z.tuple([unit, unit])).min(3).max(64)
 const maskKey = z.strictObject({
   at: ticks, centerX: unit, centerY: unit, angle: z.number().min(-180).max(180),
   radius: z.number().min(0.05).max(1), feather: z.number().min(0).max(0.5), aspect: z.number().min(0.1).max(3),
+  points: maskPoints.optional(),
 })
 export type MaskKey = z.infer<typeof maskKey>
 export type MaskShape = z.infer<typeof maskShape>
-export const clipMask = z.strictObject({
-  points: z.array(z.tuple([unit, unit])).min(3).max(64).optional(),
+const maskLayerShape = {
+  points: maskPoints.optional(),
   keys: z.array(maskKey).max(64).refine((keys) => keys.every((key, index) => !index || key.at > keys[index - 1].at)).optional(),
   shape: maskShape,
   radius: z.number().min(0.05).max(1).default(0.85),
@@ -453,6 +473,15 @@ export const clipMask = z.strictObject({
   centerY: z.number().min(0).max(1).optional(),
   angle: z.number().min(-180).max(180).optional(),
   aspect: z.number().min(0.1).max(3).optional(),
+}
+export const maskLayer = z.strictObject({
+  ...maskLayerShape,
+  combine: maskCombine.default('add'),
+})
+export type MaskLayer = z.infer<typeof maskLayer>
+export const clipMask = z.strictObject({
+  ...maskLayerShape,
+  layers: z.array(maskLayer).max(4).optional(),
 })
 export type ClipMask = z.infer<typeof clipMask>
 
@@ -510,6 +539,7 @@ export type SelectionRegion = z.infer<typeof selectionRegion>
 
 const base = z.strictObject({
   linkId: id.optional(),
+  unlinked: z.boolean().optional(),
   id,
   trackId: id,
   start: ticks,
@@ -734,6 +764,12 @@ export const sceneTemplate = z.strictObject({
   return template
 })
 export type SceneTemplate = z.infer<typeof sceneTemplate>
+export const storedTemplate = z.strictObject({
+  id,
+  savedAt: z.string().max(64),
+  template: sceneTemplate,
+})
+export type StoredTemplate = z.infer<typeof storedTemplate>
 export const exchangeFormat = z.enum(['otio', 'fcpxml', 'jianying'])
 export type ExchangeFormat = z.infer<typeof exchangeFormat>
 export const timelinePreview = z.strictObject({
@@ -760,6 +796,7 @@ export type ImportedTimeline = z.infer<typeof importedTimeline>
 export const settings = z.strictObject({
   snapping: z.boolean(),
   ripple: z.boolean(),
+  magnetic: z.boolean().optional(),
   proxy: proxySize,
   background: canvasBg.optional(),
 })
@@ -1049,6 +1086,8 @@ export const request = {
   exportFolder: z.tuple([]),
   exportScene: z.tuple([path, project, exportOptions, z.array(still)]),
   saveExportQueue: z.tuple([exportQueue]),
+  loadTemplates: z.tuple([]),
+  saveTemplates: z.tuple([z.array(storedTemplate).max(40)]),
   revealExport: z.tuple([id.optional()]),
   compound: z.tuple([project, z.array(still)]),
   planStyle: z.tuple([project, id, z.array(id), z.number().min(0.5).max(1.5), styleTuning.optional()]),
@@ -1061,6 +1100,15 @@ export const request = {
   ai: z.tuple([aiInput]),
   stopAi: z.tuple([id]),
   aiStatus: z.tuple([z.boolean()]),
+  memoryFeedback: z.tuple([
+    z.strictObject({
+      projectId: id.optional(),
+      summary: z.string().trim().min(1).max(400),
+      outcome: z.enum(['accepted', 'partial', 'rejected', 'reverted']),
+      detail: z.string().max(1000).optional(),
+      entities: z.array(z.string().max(120)).max(24).optional(),
+    }),
+  ]),
   manageModel: z.tuple([z.enum(['prepare-model', 'verify-model', 'move-models']), z.string().max(80)]),
   stopModel: z.tuple([]),
   subtitles: z.tuple([z.enum(['srt', 'ass']), project, id]),
@@ -1164,6 +1212,20 @@ export interface Desktop {
   ai(input: AiInput): Promise<string>
   stopAi(id: string): Promise<void>
   aiStatus(start: boolean): Promise<AiStatus>
+  memoryFeedback(event: {
+    projectId?: string
+    summary: string
+    outcome: 'accepted' | 'partial' | 'rejected' | 'reverted'
+    detail?: string
+    entities?: string[]
+  }): Promise<void>
+  onCaptureFrame(listener: (req: { requestId: string; at: number; project?: Project }) => void): () => void
+  captureFrameReady(
+    requestId: string,
+    rect?: { x: number; y: number; width: number; height: number },
+    error?: string,
+  ): void
+  onCaptureFrameDone(listener: (requestId: string) => void): () => void
   manageModel(action: 'prepare-model' | 'verify-model' | 'move-models', name: string): Promise<void>
   stopModel(): Promise<void>
   onModelProgress(listener: (value: ModelProgress | null) => void): () => void
@@ -1250,6 +1312,8 @@ export interface Desktop {
   exportFolder(): Promise<string | null>
   exportScene(folder: string, project: Project, options: ExportOptions, layers: Still[]): Promise<string>
   saveExportQueue(queue: ExportQueue): Promise<void>
+  loadTemplates(): Promise<StoredTemplate[]>
+  saveTemplates(templates: StoredTemplate[]): Promise<void>
   revealExport(itemId?: string): Promise<void>
   save(p: Project, important: boolean): Promise<void>
   importMedia(files: File[], height: ProxySize): Promise<string | null>

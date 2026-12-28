@@ -33,7 +33,8 @@ import { exportVideo, exportLayer } from '../services/export'
 import { planStyle, subtitleFile, timelineTick } from '@lumia/editor-core'
 import { Sidecar } from '../services/sidecar'
 import { Online, speechPoses } from '../services/online'
-import { Mcp } from '../services/mcp'
+import { Mcp, type CapturedFrame } from '../services/mcp'
+import { HindsightMemory } from '../services/memory'
 import { Studio } from '../services/studio'
 import { composition, effectPaths } from '../services/effects'
 import { seconds, withTemp } from '../services/media'
@@ -72,6 +73,62 @@ const send = (channel: string, data: unknown) => {
   if (window && !window.isDestroyed()) window.webContents.send('lumia:' + channel, data)
 }
 const mcp = new Mcp(root, (change) => send('proposal', change))
+const memory = new HindsightMemory(root, () => online.settings.hindsightUrl)
+mcp.memory = memory
+mcp.loadTemplates = () => store.loadTemplates()
+let captureTail = Promise.resolve()
+function capturePreviewFrame(at: number, workingProject: Project, maxWidth = 720): Promise<CapturedFrame> {
+  const run = captureTail.then(async () => {
+    if (!window || window.isDestroyed()) throw Error('编辑窗口未就绪')
+    const requestId = randomUUID()
+    try {
+      const rect = await new Promise<{ x: number; y: number; width: number; height: number }>((resolve, reject) => {
+        const timeout = setTimeout(() => {
+          ipcMain.off('lumia:captureFrameReady', onReady)
+          reject(Error('等待预览画面渲染超时'))
+        }, 4000)
+        const onReady = (
+          event: Electron.IpcMainEvent,
+          id: string,
+          box?: { x: number; y: number; width: number; height: number },
+          error?: string,
+        ) => {
+          if (event.sender !== window.webContents || id !== requestId) return
+          clearTimeout(timeout)
+          ipcMain.off('lumia:captureFrameReady', onReady)
+          if (error || !box || box.width < 2 || box.height < 2) reject(Error(error || '预览画面尺寸无效'))
+          else resolve(box)
+        }
+        ipcMain.on('lumia:captureFrameReady', onReady)
+        send('captureFrame', { requestId, at, project: workingProject })
+      })
+      const zoom = window.webContents.getZoomFactor()
+      const image = await window.webContents.capturePage({
+        x: Math.round(rect.x * zoom),
+        y: Math.round(rect.y * zoom),
+        width: Math.max(1, Math.round(rect.width * zoom)),
+        height: Math.max(1, Math.round(rect.height * zoom)),
+      })
+      const size = image.getSize()
+      const scaled = size.width > maxWidth ? image.resize({ width: maxWidth }) : image
+      const finalSize = scaled.getSize()
+      const base64 = scaled.toJPEG(80).toString('base64')
+      return {
+        at,
+        width: finalSize.width,
+        height: finalSize.height,
+        mimeType: 'image/jpeg' as const,
+        base64,
+        dataUrl: 'data:image/jpeg;base64,' + base64,
+      }
+    } finally {
+      if (window && !window.isDestroyed()) send('captureFrameDone', requestId)
+    }
+  })
+  captureTail = run.then(() => {}, () => {})
+  return run
+}
+mcp.captureFrame = capturePreviewFrame
 const sidecar = new Sidecar(
   app.isPackaged ? join(process.resourcesPath, 'ai-sidecar') : join(app.getAppPath(), '../../services/ai-sidecar'),
   root,
@@ -665,6 +722,9 @@ function setupIpc() {
   handle('aiStatus', async (startService) => {
     if (startService) await sidecar.start()
     return aiStatus()
+  })
+  handle('memoryFeedback', async (event) => {
+    await memory.retainOutcome(event)
   })
   handle('stopModel', () => modelTask?.controller.abort())
   handle('manageModel', async (action, name) => {
@@ -1438,6 +1498,8 @@ function setupIpc() {
     })
   })
   handle('saveExportQueue', (queue) => store.saveExportQueue(queue))
+  handle('loadTemplates', () => store.loadTemplates())
+  handle('saveTemplates', (templates) => store.saveTemplates(templates))
   handle('revealExport', async (itemId) => {
     if (itemId) {
       const queue = await store.loadExportQueue()

@@ -39,6 +39,7 @@ export interface AgentCallOptions {
   apiKey?: string
   systemPrompt: string
   userText: string
+  priorHistory?: { role: 'user' | 'assistant'; text: string }[]
   images?: string[]
   tools?: AgentToolSpec[]
   signal: AbortSignal
@@ -53,6 +54,12 @@ export interface AgentCallOptions {
 
 const TOOL_LABELS: Record<string, string> = {
   get_project_summary: '查看当前工程与轨道概览',
+  get_timeline_selection: '查看当前选区与播放头位置',
+  get_clips_bounds: '测量画面图层包围框与遮挡',
+  preview_frame: '截取时间点合成预览帧自检',
+  memory_recall: '从 Hindsight 记忆库召回偏好与经验',
+  memory_retain: '记录事实/偏好到 Hindsight 记忆库',
+  memory_reflect: '整理并校准创作者长期偏好',
   read_transcript: '读取素材逐字稿与时间戳',
   load_skill_evidences: '查阅博主风格凭证库',
   get_skill_recipe: '读取风格配方 (YAML/JSON)',
@@ -63,19 +70,51 @@ const TOOL_LABELS: Record<string, string> = {
   learn_reference_segment: '截取参考视频保存为凭证',
   annotate_evidence_technique: '为凭证写入技巧标注',
   update_skill_guide: '更新风格技能总纲',
+  propose_add_clip: '编排导入素材到时间线',
+  propose_move: '调整片段时间与轨道位置',
+  propose_add_track: '新增时间线轨道',
+  propose_add_shape: '编排图形与 2D 数字人图层',
+  propose_video_effect: '编排独立画面特效轨',
+  propose_camera_move: '编排镜头运镜关键帧',
+  propose_chroma_key: '编排绿幕/色度键抠像',
+  propose_volume_envelope: '编排音量包络关键帧',
+  propose_mask_keyframes: '编排蒙版动画关键帧',
+  propose_bookmark: '添加时间线书签标记',
+  propose_apply_style: '按风格技能编排剪辑提案',
+  evaluate_style_fidelity: '量化评估成片与风格配方还原度',
+  propose_smart_packaging: '编排智能包装（贴纸/光效/音效/高亮）',
+  propose_multicam: '编排多机位同步剪辑场景',
+  list_templates: '查看本机已保存的场景模板库',
+  propose_apply_template: '按模板套用生成新可编辑场景',
+  propose_batch_scenes: '按文案列表批量生成独立成片场景',
+  propose_face_beauty: '调整画面人像美颜参数',
+  propose_cut: '编排镜头分割',
   propose_split: '编排镜头分割',
   propose_trim: '编排片段裁剪',
   propose_delete: '编排片段删除',
+  propose_magnetic_delete: '编排主轨磁吸联动删除',
+  propose_magnetic_settings: '调整主轨磁吸与联动模式',
   propose_add_text: '编排文字与字幕',
   propose_hyperframe_fx: '编排透明花字动效',
   propose_transform_keyframes: '编排运镜关键帧',
+  propose_property_keyframe: '编排分属性独立关键帧',
   propose_generate_sticker: '提议 AI 绘制透明贴纸/特效',
   propose_transition: '编排画面转场效果',
   propose_speed: '编排变速与倒放节奏',
+  propose_speed_ramp: '编排曲线变速节奏',
   propose_filter: '编排滤镜与调色',
+  propose_hsl_curves: '编排 HSL 与 RGB 曲线调色',
+  propose_adjustment_layer: '编排全局调节图层',
+  propose_mask: '编排画面蒙版',
   propose_audio_fade: '编排音频淡入淡出',
+  propose_audio_fx: '编排音频效果与降噪',
   propose_crop_blend: '编排裁剪与混合模式',
   propose_batch_subtitle_style: '批量统一字幕样式',
+  propose_attach_sfx: '编排插入音效',
+  propose_auto_duck: '编排人声避让 BGM 闪避',
+  propose_beat_sync: '编排音乐卡点切镜',
+  propose_auto_sfx: '编排自动匹配音效',
+  propose_slip_roll: '编排滑移/滚动精细剪辑',
 }
 
 function friendlyToolLabel(name: string): string {
@@ -951,7 +990,16 @@ async function sendTurn(
         }
         messages.push({ role: 'assistant', content: blocks })
       } else if (msg.role === 'tool') {
-        const block = { type: 'tool_result', tool_use_id: msg.toolCallId, content: msg.toolResult ?? '' }
+        const content: unknown = msg.images?.length
+          ? [
+              { type: 'text', text: msg.toolResult ?? '' },
+              ...msg.images.map((img) => {
+                const { mimeType, data } = splitDataUrl(img)
+                return { type: 'image', source: { type: 'base64', media_type: mimeType, data } }
+              }),
+            ]
+          : (msg.toolResult ?? '')
+        const block = { type: 'tool_result', tool_use_id: msg.toolCallId, content }
         const prev = messages.at(-1)
         if (prev?.role === 'user' && Array.isArray(prev.content)) {
           prev.content.push(block)
@@ -1191,6 +1239,7 @@ export async function runAgentLoop(options: AgentCallOptions): Promise<{
     apiKey,
     systemPrompt,
     userText,
+    priorHistory,
     images,
     tools = [],
     signal,
@@ -1215,10 +1264,16 @@ export async function runAgentLoop(options: AgentCallOptions): Promise<{
     discoveredModel?.discoveredSource?.kind === 'magpie'
   const sessionId = options.sessionId || randomUUID()
   const reasoningLevel = settings.reasoningLevel?.trim() || discoveredModel?.defaultReasoningLevel
-  const history: ConversationMessage[] = [{ role: 'user', text: userText, images }]
+  const history: ConversationMessage[] = [
+    ...(priorHistory ?? [])
+      .filter((turn) => turn.text.trim().length > 0)
+      .slice(-16)
+      .map((turn) => ({ role: turn.role, text: turn.text.slice(0, 4000) })),
+    { role: 'user', text: userText, images },
+  ]
   const toolHistory: { name: string; ok: boolean }[] = []
   const trace: string[] = []
-  const maxSteps = options.maxSteps ?? 8
+  const maxSteps = options.maxSteps ?? 12
 
   for (let step = 0; step < maxSteps; step++) {
     signal.throwIfAborted()
@@ -1244,6 +1299,7 @@ export async function runAgentLoop(options: AgentCallOptions): Promise<{
       }
     }
     history.push({ role: 'assistant', text: turn.text, toolCalls: turn.toolCalls })
+    const stepImages: string[] = []
     for (const call of turn.toolCalls) {
       signal.throwIfAborted()
       const label = friendlyToolLabel(call.name)
@@ -1254,11 +1310,22 @@ export async function runAgentLoop(options: AgentCallOptions): Promise<{
         toolHistory.push({ name: call.name, ok: true })
         trace[trace.length - 1] = `✓ ${label}`
         onStep?.(step, label, [...trace])
+        let toolImages: string[] | undefined
+        let payload: unknown = result
+        if (result && typeof result === 'object' && !Array.isArray(result) && '__images' in result) {
+          const { __images, ...rest } = result as Record<string, unknown>
+          if (Array.isArray(__images)) {
+            toolImages = __images.filter((item): item is string => typeof item === 'string' && item.startsWith('data:image/'))
+            if (toolImages.length && protocol !== 'messages') stepImages.push(...toolImages)
+          }
+          payload = rest
+        }
         history.push({
           role: 'tool',
           toolCallId: call.id,
           toolName: call.name,
-          toolResult: JSON.stringify(result).slice(0, 16000),
+          toolResult: JSON.stringify(payload).slice(0, 16000),
+          ...(protocol === 'messages' && toolImages?.length ? { images: toolImages } : {}),
         })
       } catch (error) {
         toolHistory.push({ name: call.name, ok: false })
@@ -1271,6 +1338,14 @@ export async function runAgentLoop(options: AgentCallOptions): Promise<{
           toolResult: JSON.stringify({ error: error instanceof Error ? error.message : String(error) }),
         })
       }
+    }
+    // Non-Anthropic protocols don't accept images inside tool-output messages; deliver frames cleanly in a multimodal user turn.
+    if (stepImages.length) {
+      history.push({
+        role: 'user',
+        text: '以上为 preview_frame 捕获的真实合成画面。请结合画面检查构图、文字位置、遮挡与色彩后再继续编排或给出答复。',
+        images: stepImages.slice(0, 4),
+      })
     }
   }
   const finalTurn = await sendTurn(
@@ -1297,12 +1372,14 @@ export class ProposalAccumulator {
   operations: TimelineOperation[] = []
   intents: string[] = []
   deferred: TimelineOperation[] = []
+  private hasAtomicSubProposal = false
 
   constructor(private readonly baseProject: Project) {
     this.working = baseProject
   }
 
   addProposal(p: PatchProposal) {
+    if (p.atomic || p.intent === '分割片段') this.hasAtomicSubProposal = true
     const changes = p.operations.filter((op) => op.type !== 'generateSticker' && op.type !== 'builtinSound')
     if (changes.length) {
       this.working = apply(this.working, { ...p, operations: changes, baseRevision: this.working.revision })
@@ -1312,13 +1389,38 @@ export class ProposalAccumulator {
     if (!this.intents.includes(p.summary)) this.intents.push(p.summary)
   }
 
+  // Allow selective per-group acceptance when accumulated operations don't share newly created tracks or clips.
+  private isIndependent(ops: TimelineOperation[]): boolean {
+    if (this.hasAtomicSubProposal || (this.deferred.length > 0 && ops.length > 0)) return false
+    if (ops.some((op) => op.type === 'remove' || op.type === 'addScene' || op.type === 'addAsset')) return false
+    const touchedClips = new Set<string>()
+    const createdTracks = new Set<string>()
+    let currentNewTracks = new Set<string>()
+    for (const op of ops) {
+      if (op.type === 'addTrack') {
+        createdTracks.add(op.track.id)
+        currentNewTracks.add(op.track.id)
+        continue
+      }
+      if (op.type === 'insert' || op.type === 'replace') {
+        if (touchedClips.has(op.clip.id)) return false
+        touchedClips.add(op.clip.id)
+        if (createdTracks.has(op.clip.trackId) && !currentNewTracks.has(op.clip.trackId)) return false
+      }
+      currentNewTracks = new Set()
+    }
+    return true
+  }
+
   build(): PatchProposal | null {
     if (this.operations.length || this.deferred.length) {
       const summary = this.intents.slice(0, 4).join(' + ') || 'AI 批量剪辑提案'
+      const allOps = [...this.operations, ...this.deferred]
+      const atomic = !this.isIndependent(this.operations)
       const combined: PatchProposal = {
-        ...patch(this.baseProject, summary, [...this.operations, ...this.deferred]),
+        ...patch(this.baseProject, summary, allOps),
         projectId: this.baseProject.id,
-        atomic: true,
+        ...(atomic ? { atomic: true } : {}),
         actor: 'agent',
       }
       if (this.operations.length) apply(this.baseProject, { ...combined, operations: this.operations })
@@ -1328,9 +1430,37 @@ export class ProposalAccumulator {
   }
 }
 
+const vlmParamValue = z.union([z.string().max(120), z.number(), z.boolean()])
+const vlmHex = z.string().regex(/^#[0-9a-fA-F]{6}([0-9a-fA-F]{2})?$/)
+
 export const vlmAnalysisResult = z.object({
   visualSummary: z.string().max(12000),
   tags: z.array(z.string().max(80)).max(20).default([]),
+  colorGrade: z
+    .object({
+      preset: z.enum(['none', 'cinematic', 'vivid', 'warm', 'cool', 'bw', 'vintage', 'cyber']).optional(),
+      brightness: z.number().min(-0.5).max(0.5).optional(),
+      contrast: z.number().min(0.2).max(2.5).optional(),
+      saturation: z.number().min(0).max(2.5).optional(),
+      temperature: z.number().min(-0.5).max(0.5).optional(),
+      tint: z.number().min(-0.5).max(0.5).optional(),
+      vignette: z.number().min(0).max(1).optional(),
+    })
+    .optional(),
+  captionStyle: z
+    .object({
+      size: z.number().int().min(12).max(240).optional(),
+      hexColor: vlmHex.optional(),
+      keywordColor: vlmHex.optional(),
+      strokeColor: vlmHex.optional(),
+      strokeWidth: z.number().min(0).max(24).optional(),
+      backgroundColor: vlmHex.optional(),
+      y: z.number().min(-0.5).max(0.5).optional(),
+      bubble: z.string().max(40).optional(),
+      fxTemplate: z.string().max(40).optional(),
+      highlight: z.boolean().optional(),
+    })
+    .optional(),
   techniques: z
     .array(
       z.object({
@@ -1338,6 +1468,7 @@ export const vlmAnalysisResult = z.object({
         endSeconds: z.number().min(0).max(600).optional(),
         category: z.enum(['cut', 'transition', 'motion', 'text', 'sfx', 'color', 'pacing', 'other']),
         technique: z.string().min(1).max(120),
+        params: z.record(z.string(), vlmParamValue).optional(),
         note: z.string().max(500).default(''),
       }),
     )

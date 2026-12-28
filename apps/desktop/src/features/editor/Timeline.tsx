@@ -39,11 +39,13 @@ import {
   drag,
   dropClip,
   linkClips,
+  magneticRemove,
   makeTrack,
   replace,
   rippleRemove,
   rollEdit,
   setClipSpeed,
+  setClipUnlinked,
   slipEdit,
   timelineTick,
   timelineRows,
@@ -574,11 +576,15 @@ const Segment = memo(function Segment({
     addSourceKeys(item.fx.intensityKeys)
     addSourceKeys(item.fx.speedKeys)
   }
-  if ('mask' in item) for (const key of item.mask?.keys ?? []) markers.add(key.at)
+  if ('mask' in item) {
+    for (const key of item.mask?.keys ?? []) markers.add(key.at)
+    for (const layer of item.mask?.layers ?? []) for (const key of layer.keys ?? []) markers.add(key.at)
+  }
   if ('volumeKeys' in item) for (const key of item.volumeKeys ?? []) markers.add(key.at)
   const badges: { text: string; kind: 'speed' | 'fx' | 'filter' | 'blend' }[] = []
   if (asset?.compoundSceneId) badges.push({ text: '复合', kind: 'fx' })
   if (item.linkId) badges.push({ text: '联动', kind: 'blend' })
+  if (item.unlinked) badges.push({ text: '独立', kind: 'blend' })
   if (item.kind === 'shape' && item.adjustment) badges.push({ text: '调节', kind: 'filter' })
   if ('speedCurve' in item && item.speedCurve) badges.push({ text: '曲线', kind: 'speed' })
   if ('speed' in item && item.speed && Math.abs(item.speed - 1) > 0.01) {
@@ -1139,9 +1145,36 @@ export function Timeline() {
                 <Magnet size={14} /> 解除片段联动
               </button>
             )}
+            {menu.lane.id !== p.tracks.main.id && !menu.lane.locked && (
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  const nextUnlinked = !menu.clip.unlinked
+                  commit(nextUnlinked ? '取消主轨磁吸联动' : '恢复主轨磁吸联动', [setClipUnlinked(menu.clip, nextUnlinked)])
+                  notify(nextUnlinked ? '此片段已脱离主轨磁吸联动' : '此片段已恢复跟随主轨磁吸联动', 'ok')
+                  closeMenu()
+                }}
+              >
+                <Magnet size={14} /> {menu.clip.unlinked ? '恢复跟随主轨磁吸联动' : '取消跟随主轨磁吸联动'}
+              </button>
+            )}
             {!menu.lane.locked && (
               <>
                 <hr />
+                {menu.lane.id === p.tracks.main.id && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      const ops = magneticRemove(state().project, state().selected.length ? state().selected : [menu.clip.id])
+                      if (ops.length) commit('主轨磁吸联动删除', ops, [])
+                      closeMenu()
+                    }}
+                  >
+                    <Magnet size={14} /> 主轨磁吸联动删除
+                  </button>
+                )}
                 <button
                   type="button"
                   role="menuitem"
@@ -1195,6 +1228,18 @@ export function Timeline() {
               </button>
             )}
             <hr />
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                const next = !p.settings.magnetic
+                commit('切换主轨磁吸联动', [{ type: 'settings', settings: { ...p.settings, magnetic: next } }])
+                notify(next ? '已开启主轨磁吸联动（删除/移动主轨时同步联动附属轨道）' : '已关闭主轨磁吸联动', 'ok')
+                closeMenu()
+              }}
+            >
+              <Magnet size={14} /> 主轨磁吸联动：{p.settings.magnetic ? '已开启（点击关闭）' : '已关闭（点击开启）'}
+            </button>
             <button type="button" role="menuitem" onClick={() => { fitAll(); closeMenu() }}>
               <Maximize2 size={14} /> 适配全片视野
             </button>

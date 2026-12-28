@@ -5,6 +5,7 @@ export * from './distill'
 export * from './stylePlan'
 export * from './retime'
 export * from './visual'
+export * from './bounds'
 export * from './packaging'
 export * from './production'
 import { followMedia } from './retime'
@@ -580,10 +581,21 @@ export function trimClipKeys<T extends Clip>(clip: T, originalStart: number): T 
     const volumeKeys = trimLocalKeys(keys, start, end, (at) => ({ at, value: volumeFactorAt(keys, at) }))
     clip = { ...clip, volumeKeys }
   }
-  if ('mask' in clip && clip.mask?.keys?.length) {
+  if ('mask' in clip && clip.mask) {
     const mask = clip.mask
-    const keys = trimLocalKeys(clip.mask.keys, start, end, (at) => maskKeyAt(mask, at))
-    return { ...clip, mask: { ...mask, keys } }
+    const nextKeys = mask.keys?.length
+      ? trimLocalKeys(mask.keys, start, end, (at) => maskKeyAt(mask, at))
+      : mask.keys
+    const nextLayers = mask.layers?.some((layer) => layer.keys?.length)
+      ? mask.layers.map((layer) =>
+          layer.keys?.length
+            ? { ...layer, keys: trimLocalKeys(layer.keys, start, end, (at) => maskKeyAt(layer, at)) }
+            : layer,
+        )
+      : mask.layers
+    if (nextKeys !== mask.keys || nextLayers !== mask.layers) {
+      return { ...clip, mask: { ...mask, keys: nextKeys, layers: nextLayers } }
+    }
   }
   return clip
 }
@@ -617,7 +629,34 @@ export function cut(c: Clip, at: number, side: 'left' | 'right' | 'split'): Op[]
   ]
 }
 
-export function remove(p: Project, selected: string[], forceRipple?: boolean): Op[] {
+/**
+ * Finds unlocked non-main clips anchored to the given main-track clips
+ * (starting inside a host main clip and not spanning past it, unless marked `unlinked`).
+ */
+export function attachedClips(p: Project, mainClips: Clip[]): Clip[] {
+  const hosts = mainClips.filter((c) => c.trackId === p.tracks.main.id)
+  if (!hosts.length) return []
+  const tol = frame(p.fps)
+  const secondary = [...p.tracks.overlay, ...p.tracks.audio].filter((lane) => !lane.locked)
+  const result: Clip[] = []
+  for (const lane of secondary) {
+    for (const c of lane.clips) {
+      if (c.unlinked) continue
+      const anchored = hosts.some((m) => c.start >= m.start && c.start < m.end && c.end <= m.end + tol)
+      if (anchored) result.push(c)
+    }
+  }
+  return result
+}
+
+export function setClipUnlinked(clip: Clip, unlinked: boolean): Op {
+  const next = { ...clip }
+  if (unlinked) next.unlinked = true
+  else delete next.unlinked
+  return replace(next)
+}
+
+export function remove(p: Project, selected: string[], forceRipple?: boolean, forceMagnetic?: boolean): Op[] {
   const lockedIds = new Set(
     lanes(p.tracks)
       .filter((lane) => lane.locked)
@@ -625,13 +664,61 @@ export function remove(p: Project, selected: string[], forceRipple?: boolean): O
   )
   const removable = selected.filter((id) => !lockedIds.has(id))
   if (!removable.length && selected.length) throw Error('轨道已锁定')
-  const ops: Op[] = removable.map((id) => ({ type: 'remove', id }))
-  if (forceRipple ?? p.settings.ripple) {
+  const magnetic = forceMagnetic ?? Boolean(p.settings.magnetic)
+  const removedMain =
+    magnetic && !p.tracks.main.locked
+      ? p.tracks.main.clips.filter((c) => removable.includes(c.id)).sort((a, b) => a.start - b.start)
+      : []
+  const autoAttached = removedMain.length
+    ? attachedClips(p, removedMain).filter((c) => !removable.includes(c.id))
+    : []
+  const removedSet = new Set([...removable, ...autoAttached.map((c) => c.id)])
+  const ops: Op[] = [...removedSet].map((id) => ({ type: 'remove', id }))
+  const doRipple = forceRipple ?? p.settings.ripple
+  if (doRipple || removedMain.length) {
     for (const lane of lanes(p.tracks)) {
       if (lane.locked) continue
+      const isMain = lane.id === p.tracks.main.id
+      if (!isMain && removedMain.length) {
+        // Magnetic main-track pull: shift unlocked, linked non-main clips following deleted main spans.
+        const tol = frame(p.fps)
+        const fixedRanges = lane.clips
+          .filter(
+            (c) =>
+              !removedSet.has(c.id) &&
+              (c.unlinked ||
+                removedMain.every((m) => c.start < m.end) ||
+                removedMain.some((m) => c.start < m.end && c.end > m.end + tol)),
+          )
+          .map((c) => ({ id: c.id, start: c.start, end: c.end }))
+        let overflowTrack: Track | undefined
+        for (const c of lane.clips) {
+          if (removedSet.has(c.id)) continue
+          if (c.unlinked) continue
+          // Spanning clips (e.g. full-length BGM starting before a deleted clip and ending after it) stay in place.
+          if (removedMain.some((m) => c.start < m.end && c.end > m.end + tol)) continue
+          const shift = removedMain.reduce((sum, m) => (m.end <= c.start ? sum + (m.end - m.start) : sum), 0)
+          if (!shift) continue
+          const nextStart = Math.max(0, c.start - shift)
+          const nextEnd = nextStart + (c.end - c.start)
+          const collides = fixedRanges.some((r) => r.id !== c.id && r.start < nextEnd && r.end > nextStart)
+          if (collides) {
+            if (!overflowTrack) {
+              overflowTrack = makeTrack(lane.kind)
+              ops.push({ type: 'addTrack', track: overflowTrack })
+            }
+            ops.push(replace({ ...c, trackId: overflowTrack.id, start: nextStart, end: nextEnd }))
+          } else {
+            fixedRanges.push({ id: c.id, start: nextStart, end: nextEnd })
+            ops.push(replace({ ...c, start: nextStart, end: nextEnd }))
+          }
+        }
+        continue
+      }
+      if (!doRipple && !isMain) continue
       let offset = 0
       for (const c of lane.clips) {
-        if (removable.includes(c.id)) offset += c.end - c.start
+        if (removedSet.has(c.id)) offset += c.end - c.start
         else if (offset) ops.push(replace({ ...c, start: c.start - offset, end: c.end - offset }))
       }
     }
@@ -641,6 +728,10 @@ export function remove(p: Project, selected: string[], forceRipple?: boolean): O
 
 export function rippleRemove(p: Project, selected: string[]): Op[] {
   return remove(p, selected, true)
+}
+
+export function magneticRemove(p: Project, selected: string[]): Op[] {
+  return remove(p, selected, true, true)
 }
 
 export function linkClips(p: Project, selected: string[]): Op[] {
@@ -785,9 +876,18 @@ export function drag(
   const initialGroup =
     edge === 'move' ? items.filter((c) => ids.includes(c.id) && !lockedTrackIds.has(c.trackId)) : [primary]
   const linkIds = new Set(initialGroup.map((c) => c.linkId).filter((v): v is string => !!v))
+  const magneticAttachments =
+    edge === 'move' && p.settings.magnetic
+      ? attachedClips(p, initialGroup.filter((c) => c.trackId === p.tracks.main.id))
+      : []
+  const attachedIds = new Set(magneticAttachments.map((c) => c.id))
   const group =
-    edge === 'move' && linkIds.size
-      ? items.filter((c) => !lockedTrackIds.has(c.trackId) && (ids.includes(c.id) || (c.linkId && linkIds.has(c.linkId))))
+    edge === 'move' && (linkIds.size || attachedIds.size)
+      ? items.filter(
+          (c) =>
+            !lockedTrackIds.has(c.trackId) &&
+            (ids.includes(c.id) || (c.linkId && linkIds.has(c.linkId)) || attachedIds.has(c.id)),
+        )
       : initialGroup
   const anchors = [
     0,

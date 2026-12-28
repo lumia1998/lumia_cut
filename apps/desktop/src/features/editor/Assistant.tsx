@@ -67,6 +67,7 @@ import {
   changes,
   clearChat,
   decide,
+  decideSelected,
   enqueue,
   propose,
   record,
@@ -144,6 +145,16 @@ export function Copilot({
   const preview = useAI((store) => store.preview)
   const lastDecisions = useAI((store) => store.lastDecisions)
   const [strength, setStrength] = useState(1)
+  const [checkedGroups, setCheckedGroups] = useState<number[]>([])
+  const groups = useMemo(() => (pending ? proposalGroups(pending) : []), [pending])
+  useEffect(() => {
+    setCheckedGroups(groups.map((_, i) => i))
+  }, [pending, groups.length])
+  const allChecked = groups.length > 0 && checkedGroups.length === groups.length
+  const toggleGroup = (idx: number) => {
+    setCheckedGroups((prev) => (prev.includes(idx) ? prev.filter((i) => i !== idx) : [...prev, idx].sort((a, b) => a - b)))
+    aiSet({ preview: undefined, confirmed: undefined })
+  }
   const streamingJob = jobs.find((j) => j.kind === 'chat' && j.partial)
   const conflict = scope === 'editor' && pending && pending.baseRevision !== project.revision
   useEffect(() => {
@@ -442,16 +453,32 @@ export function Copilot({
               </details>
             )}
             {!conflict && !pending.operations.some((op) => op.type === 'generateSticker') && (
-              <Button className="secondary small" onClick={() => {
+              <Button className="secondary small" disabled={groups.length > 1 && checkedGroups.length === 0} onClick={() => {
                 try {
-                  aiSet({ preview: preview ? undefined : apply(project, pending) })
+                  if (preview) {
+                    aiSet({ preview: undefined })
+                  } else {
+                    const ops = groups.length > 1 ? checkedGroups.flatMap((idx) => groups[idx] ?? []) : pending.operations
+                    aiSet({ preview: apply(project, { ...pending, operations: ops }) })
+                  }
                   set({ playing: false })
                 } catch (error) { notify(error) }
-              }}>{preview ? '查看原片' : '预览提案'}</Button>
+              }}>{preview ? '查看原片' : groups.length > 1 && !allChecked ? `预览已选 (${checkedGroups.length}/${groups.length})` : '预览提案'}</Button>
             )}
             {conflict && <p className="conflict">工程已更新，请拒绝后重新提交</p>}
-            {proposalGroups(pending).map((ops, i) => (
+            {groups.map((ops, i) => (
               <div className="review-op" key={i}>
+                {groups.length > 1 && (
+                  <label className="flex items-center gap-1.5 text-xs text-[var(--muted)] mb-1 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      aria-label={`选择修改项 ${i + 1}`}
+                      checked={checkedGroups.includes(i)}
+                      onChange={() => toggleGroup(i)}
+                    />
+                    <span>修改项 {i + 1}</span>
+                  </label>
+                )}
                 {ops.map((op, n) => {
                   if (op.type === 'addTrack' || op.type === 'addAsset') return null
                   if (op.type === 'generateSticker')
@@ -498,7 +525,25 @@ export function Copilot({
                 {action(i)}
               </div>
             ))}
-            {proposalGroups(pending).length > 1 && action(-1)}
+            {groups.length > 1 && (
+              allChecked ? (
+                action(-1)
+              ) : (
+                <div className="review-actions">
+                  <Button disabled={planning} onClick={() => decide(-1, false)}>全部拒绝</Button>
+                  <Button
+                    disabled={!!conflict || planning || checkedGroups.length === 0}
+                    className="primary small"
+                    onClick={() => decideSelected(checkedGroups)}
+                  >
+                    <Check size={14} />
+                    {confirmed === -2 - checkedGroups.length
+                      ? `确认应用已选 (${checkedGroups.length}/${groups.length})`
+                      : `接受已选 (${checkedGroups.length}/${groups.length})`}
+                  </Button>
+                </div>
+              )
+            )}
           </div>
         )}
         {scope === 'editor' && undoRevision === project.revision && (
@@ -1957,6 +2002,14 @@ function Preferences({ initial }: { initial: AssistantSettings }) {
             max={60}
             value={config.maxSeconds}
             onChange={(e) => setValue({ maxSeconds: +e.target.value })}
+          />
+        </label>
+        <label>
+          Hindsight 记忆服务地址（可选，留空使用内置本地分层记忆）
+          <input
+            placeholder="留空即本地离线运行，如 http://127.0.0.1:8888"
+            value={config.hindsightUrl ?? ''}
+            onChange={(e) => setValue({ hindsightUrl: e.target.value })}
           />
         </label>
         <label>

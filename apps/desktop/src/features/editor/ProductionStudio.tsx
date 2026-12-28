@@ -36,6 +36,7 @@ import {
   type PresenterStyle,
   type Scene,
   type SceneTemplate,
+  type StoredTemplate,
   type TextClip,
   type TimelineOperation as Op,
 } from '@lumia/core-schema'
@@ -62,13 +63,7 @@ import { useAI } from './assistantState'
 
 const TEMPLATE_KEY = 'lumiacut.templates.v1'
 
-interface StoredTemplate {
-  id: string
-  savedAt: string
-  template: SceneTemplate
-}
-
-function loadTemplates(): StoredTemplate[] {
+function loadLegacyTemplates(): StoredTemplate[] {
   try {
     const raw = JSON.parse(localStorage.getItem(TEMPLATE_KEY) || '[]')
     if (!Array.isArray(raw)) return []
@@ -79,6 +74,7 @@ function loadTemplates(): StoredTemplate[] {
       if (parsed.success && typeof item.id === 'string') {
         out.push({ id: item.id, savedAt: String(item.savedAt ?? ''), template: parsed.data })
       }
+      if (out.length >= 40) break
     }
     return out
   } catch {
@@ -86,9 +82,12 @@ function loadTemplates(): StoredTemplate[] {
   }
 }
 
-function persistTemplates(items: StoredTemplate[]) {
-  if (items.length > 40) throw Error('模板库已满，请先删除不再使用的模板')
-  localStorage.setItem(TEMPLATE_KEY, JSON.stringify(items))
+function clearLegacyTemplates() {
+  try {
+    localStorage.removeItem(TEMPLATE_KEY)
+  } catch {
+    // ignore storage cleanup errors
+  }
 }
 
 function templateTexts(tpl: SceneTemplate): TextClip[] {
@@ -213,6 +212,20 @@ function MulticamTab() {
     }
   }, [cursor, playing, angles, range.start, soundId])
 
+  // Keep angle metadata aligned when assets are relinked or removed while the modal is open.
+  useEffect(() => {
+    const byId = new Map(videos.map((v) => [v.id, v]))
+    setAngles((prev) => {
+      const next = prev
+        .filter((a) => byId.has(a.media.id))
+        .map((a) => {
+          const latest = byId.get(a.media.id)!
+          return latest === a.media ? a : { ...a, media: latest }
+        })
+      return next.length === prev.length && next.every((a, i) => a === prev[i]) ? prev : next
+    })
+  }, [videos])
+
   const recordSwitch = (assetId: string) => {
     if (!range.length || building) return
     const at = snapFrame(Math.min(Math.max(0, cursor), Math.max(0, range.length - frame(p.fps))), p.fps)
@@ -222,10 +235,14 @@ function MulticamTab() {
     })
   }
 
+  const hotkeyState = useRef({ building: false, hasRange: false, angles, recordSwitch })
+  hotkeyState.current = { building, hasRange: range.length > 0, angles, recordSwitch }
+
   // Hotkeys 1-4 for instant camera switching
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (building || !range.length || e.repeat || e.ctrlKey || e.altKey || e.metaKey) return
+      const { building: isBuilding, hasRange, angles: currentAngles, recordSwitch: applySwitch } = hotkeyState.current
+      if (isBuilding || !hasRange || e.repeat || e.ctrlKey || e.altKey || e.metaKey) return
       if ((e.target as HTMLElement)?.closest('input,select,textarea')) return
       if (e.key === ' ') {
         e.preventDefault()
@@ -233,14 +250,14 @@ function MulticamTab() {
         return
       }
       const num = Number(e.key)
-      if (num >= 1 && num <= angles.length) {
+      if (num >= 1 && num <= currentAngles.length) {
         e.preventDefault()
-        recordSwitch(angles[num - 1].media.id)
+        applySwitch(currentAngles[num - 1].media.id)
       }
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  })
+  }, [])
 
   const autoSync = () => {
     if (angles.length < 2) return
@@ -495,10 +512,12 @@ function MulticamTab() {
  * =========================== */
 function TemplatesTab({
   templates,
+  saving,
   onSaveTemplates,
 }: {
   templates: StoredTemplate[]
-  onSaveTemplates: (next: StoredTemplate[]) => boolean
+  saving: boolean
+  onSaveTemplates: (transform: (current: StoredTemplate[]) => StoredTemplate[]) => Promise<boolean>
 }) {
   const p = useEditor((s) => s.project)
   const [tplName, setTplName] = useState(() => p.sceneName + ' 模板')
@@ -522,12 +541,11 @@ function TemplatesTab({
     setSceneName(active.template.scene.name + ' · 实例')
   }, [active?.id, p.assets])
 
-  const saveCurrent = () => {
+  const saveCurrent = async () => {
     try {
       const tpl = saveSceneTemplate(p, tplName.trim() || p.sceneName)
       const entry: StoredTemplate = { id: uid(), savedAt: new Date().toISOString(), template: tpl }
-      const next = [entry, ...templates]
-      if (!onSaveTemplates(next)) return
+      if (!(await onSaveTemplates((current) => [entry, ...current]))) return
       setSelectedId(entry.id)
       notify(`已保存模板「${tpl.scene.name}」（含 ${tpl.sources.length} 个素材占位符）`, 'ok')
     } catch (error) {
@@ -558,7 +576,7 @@ function TemplatesTab({
           value={tplName}
           onChange={(e) => setTplName(e.target.value)}
         />
-        <Button className="primary small" disabled={!duration(p.tracks)} onClick={saveCurrent}>
+        <Button className="primary small" disabled={saving || !duration(p.tracks)} onClick={() => void saveCurrent()}>
           <Plus size={14} />
           保存当前场景为模板
         </Button>
@@ -593,10 +611,13 @@ function TemplatesTab({
                       icon={Trash2}
                       label={`删除模板 ${item.template.scene.name}`}
                       size={13}
+                      disabled={saving}
                       onClick={() => {
-                        const next = templates.filter((t) => t.id !== item.id)
-                        if (!onSaveTemplates(next)) return
-                        if (selectedId === item.id) setSelectedId(next[0]?.id ?? '')
+                        void onSaveTemplates((current) => current.filter((t) => t.id !== item.id)).then((ok) => {
+                          if (ok && selectedId === item.id) {
+                            setSelectedId(templates.find((t) => t.id !== item.id)?.id ?? '')
+                          }
+                        })
                       }}
                     />
                   </div>
@@ -1604,16 +1625,47 @@ type ProductionTab = 'multicam' | 'templates' | 'batch' | 'dubbing' | 'presenter
 export function ProductionStudioModal() {
   const initialTab = useEditor((s) => s.productionTab) ?? 'multicam'
   const [tab, setTab] = useState<ProductionTab>(initialTab)
-  const [templates, setTemplates] = useState<StoredTemplate[]>(loadTemplates)
+  const [templates, setTemplates] = useState<StoredTemplate[]>([])
+  const [savingTemplates, setSavingTemplates] = useState(false)
+  const loadPromise = useRef<Promise<StoredTemplate[]> | undefined>(undefined)
 
-  const updateTemplates = (next: StoredTemplate[]) => {
+  useEffect(() => {
+    let active = true
+    const run = (async () => {
+      const disk = await window.lumia.loadTemplates()
+      if (disk.length) return disk
+      const legacy = loadLegacyTemplates()
+      if (!legacy.length) return disk
+      await window.lumia.saveTemplates(legacy)
+      clearLegacyTemplates()
+      return legacy
+    })()
+    loadPromise.current = run
+    void run
+      .then((loaded) => {
+        if (active) setTemplates(loaded)
+      })
+      .catch((error) => {
+        if (active) notify(error)
+      })
+    return () => { active = false }
+  }, [])
+
+  const updateTemplates = async (transform: (current: StoredTemplate[]) => StoredTemplate[]) => {
+    setSavingTemplates(true)
     try {
-      persistTemplates(next)
+      const base = await (loadPromise.current ?? Promise.resolve(templates))
+      const next = transform(base)
+      if (next.length > 40) throw Error('模板库已满，请先删除不再使用的模板')
+      await window.lumia.saveTemplates(next)
+      loadPromise.current = Promise.resolve(next)
       setTemplates(next)
       return true
     } catch (error) {
-      notify(error instanceof DOMException ? '模板保存失败，请清理空间后重试' : error)
+      notify(error)
       return false
+    } finally {
+      setSavingTemplates(false)
     }
   }
 
@@ -1643,7 +1695,9 @@ export function ProductionStudioModal() {
         ))}
       </div>
       {tab === 'multicam' && <MulticamTab />}
-      {tab === 'templates' && <TemplatesTab templates={templates} onSaveTemplates={updateTemplates} />}
+      {tab === 'templates' && (
+        <TemplatesTab templates={templates} saving={savingTemplates} onSaveTemplates={updateTemplates} />
+      )}
       {tab === 'batch' && <BatchTab templates={templates} />}
       {tab === 'dubbing' && <DubbingTab />}
       {tab === 'presenter' && <PresenterTab />}

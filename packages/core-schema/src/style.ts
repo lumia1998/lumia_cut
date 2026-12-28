@@ -1,5 +1,5 @@
 import { z } from 'zod'
-import { gpuTransitions } from './visual'
+import { gpuTransitions, videoEffectType } from './visual'
 
 export const approvedFont = z.enum(['OPPO Sans', 'Noto Sans CJK SC', 'Noto Serif CJK SC', 'Smiley Sans', 'LXGW WenKai'])
 export const projectFont = z.string().trim().min(1).max(120).transform((family) =>
@@ -41,6 +41,8 @@ export const styleTriggerLabels: Record<StyleTrigger, string> = {
   beat_peak: '音乐重拍/声音峰值',
 }
 
+const styleHex = z.string().regex(/^#[0-9a-fA-F]{6}([0-9a-fA-F]{2})?$/)
+
 export const styleAction = z.discriminatedUnion('type', [
   z.strictObject({
     type: z.literal('transition'),
@@ -48,13 +50,38 @@ export const styleAction = z.discriminatedUnion('type', [
     durationMs: z.number().min(50).max(3000),
     context: z.string().max(120).optional(),
   }),
-  z.strictObject({ type: z.literal('color'), preset: filterPreset }),
+  z.strictObject({
+    type: z.literal('color'),
+    preset: filterPreset,
+    brightness: z.number().min(-0.5).max(0.5).optional(),
+    contrast: z.number().min(0.2).max(2.5).optional(),
+    saturation: z.number().min(0).max(2.5).optional(),
+    temperature: z.number().min(-0.5).max(0.5).optional(),
+    tint: z.number().min(-0.5).max(0.5).optional(),
+    vignette: z.number().min(0).max(1).optional(),
+  }),
   z.strictObject({
     type: z.literal('zoom'),
     scale: z.number().min(1).max(2),
     scaleFrom: z.number().min(0.8).max(2).optional(),
     durationMs: z.number().min(80).max(3000),
     easing: z.enum(['linear', 'ease-in', 'ease-out', 'ease-in-out']).optional(),
+  }),
+  z.strictObject({
+    type: z.literal('cameraMove'),
+    move: z.enum(['push', 'pull', 'left', 'right', 'up', 'down', 'punch', 'tilt']),
+    strength: z.number().min(0.1).max(2).default(0.85),
+  }),
+  z.strictObject({
+    type: z.literal('videoEffect'),
+    effect: videoEffectType,
+    intensity: z.number().min(0).max(1).default(0.55),
+    speed: z.number().min(0.1).max(4).default(1),
+    durationMs: z.number().min(200).max(10000).default(1600),
+  }),
+  z.strictObject({
+    type: z.literal('speedRamp'),
+    speeds: z.array(z.number().min(0.25).max(6)).min(2).max(8),
   }),
   z.strictObject({
     type: z.literal('sound'),
@@ -67,6 +94,14 @@ export const styleAction = z.discriminatedUnion('type', [
     size: z.number().int().min(12).max(240),
     highlight: z.boolean(),
     emphasisScale: z.number().min(1).max(1.8).optional(),
+    hexColor: styleHex.optional(),
+    keywordColor: styleHex.optional(),
+    strokeColor: styleHex.optional(),
+    strokeWidth: z.number().min(0).max(24).optional(),
+    backgroundColor: styleHex.optional(),
+    y: z.number().min(-0.5).max(0.5).optional(),
+    bubble: z.string().max(40).optional(),
+    fxTemplate: z.string().max(40).optional(),
   }),
   z.strictObject({
     type: z.literal('cut'),

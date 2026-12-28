@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto'
 import { join } from 'node:path'
 import type { IpcMain, IpcMainEvent, WebContents } from 'electron'
 import { frame, lanes, outputDimensions, type ExportOptions, type Project } from '@lumia/core-schema'
-import { needsShader, pictureEffects, visualLayers } from '@lumia/editor-core'
+import { cropWindow, needsShader, pictureEffects, visualLayers } from '@lumia/editor-core'
 import type { PicturePlan } from '../../shared/picture'
 import { readCube } from './lut'
 import { inputFile, seconds, type Progress } from './media'
@@ -126,6 +126,26 @@ async function streamFrames(host: RenderHost, tools: MediaTools, setup: Setup, a
   }
 }
 
+export function shaderFrameSize(
+  asset: { width: number; height: number },
+  dims: { width: number; height: number },
+  clip: PicturePlan['clip'],
+) {
+  const region = cropWindow(clip.crop)
+  const maxScale = Math.max(1, clip.transform.scale, ...(clip.keyframes?.map((key) => key.pose.scale) ?? []))
+  const fit = Math.min(dims.width / asset.width, dims.height / asset.height)
+  const croppedFit = Math.min(
+    (dims.width * maxScale) / (asset.width * region.width),
+    (dims.height * maxScale) / (asset.height * region.height),
+  )
+  // Preserve full source resolution when cropping or zooming a high-res asset, without upscaling past native pixels.
+  const scale = fit >= 1 ? fit : Math.min(1, Math.max(fit, croppedFit))
+  return {
+    width: Math.max(2, Math.round((asset.width * scale) / 2) * 2),
+    height: Math.max(2, Math.round((asset.height * scale) / 2) * 2),
+  }
+}
+
 export async function preparePictures(tools: MediaTools, p: Project, options: ExportOptions, work: string,
   signal: AbortSignal, report: Progress, host: RenderHost | undefined,
   timing: (clip: PicturePlan['clip'], rate: string) => string[]) {
@@ -152,9 +172,7 @@ export async function preparePictures(tools: MediaTools, p: Project, options: Ex
     if (clip.filter?.lutPath) plan.lut = await readCube(clip.filter.lutPath, host.directory)
     const first = Math.ceil(clip.start / step) * step
     const count = Math.max(1, Math.ceil((clip.end - first) / step))
-    const fit = Math.min(dims.width / asset.width, dims.height / asset.height)
-    const width = Math.max(2, Math.round(asset.width * fit / 2) * 2)
-    const height = Math.max(2, Math.round(asset.height * fit / 2) * 2)
+    const { width, height } = shaderFrameSize({ width: asset.width, height: asset.height }, dims, clip)
     const source = clip.kind === 'image'
       ? ['-framerate', rate, '-loop', '1', '-t', seconds(count * step)]
       : ['-ss', seconds(clip.in), '-t', seconds(clip.out - clip.in)]

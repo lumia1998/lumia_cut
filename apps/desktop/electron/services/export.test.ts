@@ -5,6 +5,8 @@ import { tmpdir } from 'node:os'
 import { SECOND, request, type MediaAsset, type Transcript } from '@lumia/core-schema'
 import { apply, captions, createProject, insert, patch, replace, subtitleFile, uid } from '@lumia/editor-core'
 import { exportGraph, exportVideo } from './export'
+import { shaderFrameSize } from './gpu'
+import { estimateExport } from '../../shared/exportEstimate'
 import { effectPaths } from './effects'
 import { progressReader } from './media'
 import { MediaTools } from './tools'
@@ -307,6 +309,41 @@ test('exportGraph generates FFmpeg colorkey and geq feathered mask filters clean
   expect(graph).toContain("geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='alpha(X,Y)*clip((0.800-hypot(")
 })
 
+test('exportGraph generates boolean multi-mask and animated pen polygon expressions cleanly', () => {
+  let p = apply(empty, patch(empty, '导入', [{ type: 'addAsset', asset }, ...insert(empty, asset, 0)]))
+  const vClip = p.tracks.main.clips[0]
+  if (vClip.kind !== 'video') throw Error('video expected')
+  p = apply(
+    p,
+    patch(p, '多蒙版与钢笔关键帧', [
+      {
+        type: 'replace',
+        clip: {
+          ...vClip,
+          mask: {
+            shape: 'pen',
+            radius: 0.85,
+            feather: 0.05,
+            points: [[0.1, 0.1], [0.8, 0.1], [0.8, 0.8]],
+            keys: [
+              { at: 0, centerX: 0.5, centerY: 0.5, angle: 0, radius: 0.85, feather: 0.05, aspect: 1, points: [[0.1, 0.1], [0.8, 0.1], [0.8, 0.8]] },
+              { at: SECOND, centerX: 0.5, centerY: 0.5, angle: 0, radius: 0.85, feather: 0.05, aspect: 1, points: [[0.2, 0.2], [0.9, 0.2], [0.9, 0.9]] },
+            ],
+            layers: [
+              { shape: 'circle', combine: 'subtract', centerX: 0.5, centerY: 0.5, radius: 0.25, feather: 0.05 },
+              { shape: 'rect', combine: 'add', centerX: 0.2, centerY: 0.2, radius: 0.3, feather: 0.05 },
+            ],
+          },
+        },
+      },
+    ]),
+  )
+  const { graph } = exportGraph(p, options, '.')
+  expect(graph).toContain("geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='alpha(X,Y)*clip(max((")
+  expect(graph).toContain('*(1-clip((0.250-hypot(')
+  expect(graph).toContain('if(lt(T*')
+})
+
 test('exportGraph supports blur background fill, flip, LUT/extended color, audio denoise/loudnorm/voice FX, and deflicker/delogo', () => {
   const portrait = createProject('竖屏高级导出', { width: 1080, height: 1920 })
   let p = apply(
@@ -364,4 +401,43 @@ test('exportGraph supports blur background fill, flip, LUT/extended color, audio
   expect(graph).toContain('loudnorm=I=-16')
   expect(graph).toContain('asetrate=48000*0.78')
   expect(graph).toContain('pan=stereo|c0=c0|c1=c0')
+})
+
+test('estimateExport accounts for all shader triggers and scales beyond 60s for long shader clips', () => {
+  const longAsset: MediaAsset = { ...asset, durationTicks: 180 * SECOND }
+  const base = apply(empty, patch(empty, '长片', [{ type: 'addAsset', asset: longAsset }, ...insert(empty, longAsset, 0)]))
+  const clip = base.tracks.main.clips[0]
+  if (clip.kind !== 'video') throw Error('video expected')
+  const opts = { resolution: 1080 as const, fps: { num: 30, den: 1 }, bitrate: 16, audio: true, hardware: true }
+  const plain = estimateExport(base.canvas, [base.tracks], opts)
+  const masked = apply(base, patch(base, '蒙版', [replace({ ...clip, mask: { shape: 'circle', radius: 0.7, feather: 0.05 } })]))
+  const keyed = apply(base, patch(base, '抠色', [replace({ ...clip, chromaKey: { enabled: true, color: '#00ff00', similarity: 0.2, blend: 0.1 } })]))
+  const gpuTr = apply(base, patch(base, '转场', [replace({ ...clip, transitionIn: { type: 'iris', durationTicks: 36000 } })]))
+  const shortMasked = apply(base, patch(base, '短蒙版', [replace({
+    ...clip, end: 60 * SECOND, out: 60 * SECOND, mask: { shape: 'circle', radius: 0.7, feather: 0.05 },
+  })]))
+  expect(estimateExport(masked.canvas, [masked.tracks], opts).requiredBytes).toBeGreaterThan(plain.requiredBytes)
+  expect(estimateExport(keyed.canvas, [keyed.tracks], opts).requiredBytes).toBeGreaterThan(plain.requiredBytes)
+  expect(estimateExport(gpuTr.canvas, [gpuTr.tracks], opts).requiredBytes).toBeGreaterThan(plain.requiredBytes)
+  expect(estimateExport(masked.canvas, [masked.tracks], opts).requiredBytes)
+    .toBeGreaterThan(estimateExport(shortMasked.canvas, [shortMasked.tracks], opts).requiredBytes * 2)
+})
+
+test('shaderFrameSize preserves high-res source detail for crop and zoom without upscaling past native pixels', () => {
+  const p = apply(empty, patch(empty, '导入', [{ type: 'addAsset', asset }, ...insert(empty, asset, 0)]))
+  const clip = p.tracks.main.clips[0]
+  if (clip.kind !== 'video') throw Error('video expected')
+  const hd = { width: 1920, height: 1080 }
+  const uhd = { width: 3840, height: 2160 }
+  expect(shaderFrameSize({ width: 640, height: 360 }, { width: 1280, height: 720 }, clip)).toEqual({ width: 1280, height: 720 })
+  expect(shaderFrameSize(uhd, hd, clip)).toEqual(hd)
+  expect(shaderFrameSize(uhd, hd, { ...clip, crop: { top: 0.25, right: 0.25, bottom: 0.25, left: 0.25 } })).toEqual(uhd)
+  expect(shaderFrameSize(uhd, hd, { ...clip, transform: { ...clip.transform, scale: 2 } })).toEqual(uhd)
+  expect(shaderFrameSize(uhd, hd, {
+    ...clip,
+    keyframes: [
+      { at: 0, pose: { x: 0, y: 0, scale: 1, rotation: 0, opacity: 1 }, easing: 'linear' },
+      { at: SECOND, pose: { x: 0, y: 0, scale: 3.5, rotation: 0, opacity: 1 }, easing: 'linear' },
+    ],
+  })).toEqual(uhd)
 })

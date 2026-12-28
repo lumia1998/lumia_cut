@@ -34,21 +34,13 @@ import { useAI, aiSet } from './assistantState'
 import { activeLayers, cropWindow, editText, needsShader, pictureEffects, pictureLayout, resolveMaskAt, sourceTick, transformAt, updateTransform, visualLayers, volumeFactorAt } from '@lumia/editor-core'
 import { pictureRenderer } from '../../../shared/picture'
 import { instantaneousSpeed } from '@lumia/core-schema'
+import { createAudioFxGraph, type AudioFxGraph } from './audioFx'
 
 let clock: AudioContext
 function audio() {
   return (clock ??= new AudioContext())
 }
-interface AudioNodes {
-  source: MediaElementAudioSourceNode
-  gain: GainNode
-  panner: StereoPannerNode
-  low: BiquadFilterNode
-  mid: BiquadFilterNode
-  high: BiquadFilterNode
-  comp: DynamicsCompressorNode
-}
-const sources = new WeakMap<HTMLMediaElement, AudioNodes>()
+const sources = new WeakMap<HTMLMediaElement, AudioFxGraph>()
 
 function useClock(playing: boolean, p: Project) {
   useEffect(() => {
@@ -121,38 +113,10 @@ const Playback = memo(function Playback({
     const context = audio()
     let nodes = sources.get(media)
     if (!nodes) {
-      const gain = context.createGain()
-      const panner = context.createStereoPanner()
-      const low = context.createBiquadFilter()
-      low.type = 'lowshelf'
-      low.frequency.value = 120
-      const mid = context.createBiquadFilter()
-      mid.type = 'peaking'
-      mid.frequency.value = 1000
-      mid.Q.value = 1.2
-      const high = context.createBiquadFilter()
-      high.type = 'highshelf'
-      high.frequency.value = 6000
-      const comp = context.createDynamicsCompressor()
-      const source = context.createMediaElementSource(media)
-      source
-        .connect(low)
-        .connect(mid)
-        .connect(high)
-        .connect(comp)
-        .connect(gain)
-        .connect(panner)
-        .connect(context.destination)
-      nodes = { source, gain, panner, low, mid, high, comp }
+      nodes = createAudioFxGraph(context, media)
       sources.set(media, nodes)
     }
-    const eq = clip.audioFx?.eq
-    nodes.low.gain.value = eq ? eq[0] : 0
-    nodes.mid.gain.value = eq ? eq[1] : 0
-    nodes.high.gain.value = eq ? eq[2] : 0
-    nodes.comp.ratio.value = clip.audioFx?.compression ? Math.max(1, Math.min(20, clip.audioFx.compression)) : 1
-    nodes.comp.threshold.value = clip.audioFx?.compression && clip.audioFx.compression > 1.05 ? -20 : 0
-    nodes.panner.pan.value = Math.max(-1, Math.min(1, trackPan))
+    nodes.apply(clip.audioFx, trackPan)
 
     const computeGain = (tick: number) => {
       if (muted || trackGain <= 0) return 0
@@ -195,8 +159,7 @@ const Playback = memo(function Playback({
       // Keep its graph on a pause or prop update, release it after unmount.
       queueMicrotask(() => {
         if (media.isConnected) return
-        nodes?.source.disconnect()
-        nodes?.panner.disconnect()
+        nodes?.dispose()
         sources.delete(media)
         media.removeAttribute('src')
         media.load()
@@ -320,59 +283,170 @@ const Picture = memo(function Picture({
 })
 
 const masks = new WeakMap<ClipMask, CSSProperties>()
+const animatedMaskCache = new Map<string, CSSProperties>()
+const animatedMaskLimit = 256
+const maskScratch = new Map<number, { canvas: HTMLCanvasElement; context: CanvasRenderingContext2D; image: ImageData; tempCanvas: HTMLCanvasElement; tempContext: CanvasRenderingContext2D; tempImage: ImageData }>()
+
+function scratchMask(size: number) {
+  let entry = maskScratch.get(size)
+  if (!entry) {
+    const canvas = document.createElement('canvas')
+    canvas.width = canvas.height = size
+    const context = canvas.getContext('2d')!
+    const tempCanvas = document.createElement('canvas')
+    tempCanvas.width = tempCanvas.height = size
+    const tempContext = tempCanvas.getContext('2d')!
+    entry = {
+      canvas,
+      context,
+      image: context.createImageData(size, size),
+      tempCanvas,
+      tempContext,
+      tempImage: tempContext.createImageData(size, size),
+    }
+    maskScratch.set(size, entry)
+  }
+  return entry
+}
+
+type MaskEntry = Pick<ClipMask, 'shape' | 'centerX' | 'centerY' | 'angle' | 'radius' | 'feather' | 'aspect' | 'invert' | 'points'>
+
+function singleMaskCacheKey(mask: MaskEntry): string {
+  const pts = mask.shape === 'pen' && mask.points
+    ? mask.points.map(([x, y]) => `${Math.round(x * 200)},${Math.round(y * 200)}`).join(';')
+    : ''
+  return [
+    mask.shape,
+    Math.round((mask.centerX ?? 0.5) * 200),
+    Math.round((mask.centerY ?? 0.5) * 200),
+    Math.round((mask.angle ?? 0) * 4),
+    Math.round(mask.radius * 200),
+    Math.round(mask.feather * 200),
+    Math.round((mask.aspect ?? 1) * 100),
+    mask.invert ? 1 : 0,
+    pts,
+  ].join(':')
+}
+
+function animatedMaskKey(mask: ClipMask) {
+  const layers = (mask.layers ?? []).map((l) => `${l.combine}:${singleMaskCacheKey(l)}`).join('|')
+  return singleMaskCacheKey(mask) + (layers ? '|' + layers : '')
+}
+
+function renderMaskAlpha(
+  mask: MaskEntry,
+  size: number,
+  targetCanvas: HTMLCanvasElement,
+  targetContext: CanvasRenderingContext2D,
+  targetImage: ImageData,
+) {
+  if (mask.shape === 'pen') {
+    const pts = mask.points && mask.points.length >= 3
+      ? mask.points
+      : [[0.25, 0.25], [0.75, 0.25], [0.75, 0.75], [0.25, 0.75]]
+    targetContext.save()
+    targetContext.globalCompositeOperation = 'source-over'
+    targetContext.filter = 'none'
+    targetContext.clearRect(0, 0, size, size)
+    if (mask.feather > 0.005) targetContext.filter = `blur(${Math.round(mask.feather * 40)}px)`
+    if (mask.invert) {
+      targetContext.fillStyle = '#fff'
+      targetContext.fillRect(0, 0, size, size)
+      targetContext.globalCompositeOperation = 'destination-out'
+    } else {
+      targetContext.fillStyle = '#fff'
+    }
+    targetContext.beginPath()
+    pts.forEach(([x, y], i) => (i === 0 ? targetContext.moveTo(x * size, y * size) : targetContext.lineTo(x * size, y * size)))
+    targetContext.closePath()
+    targetContext.fill()
+    targetContext.restore()
+    return
+  }
+  const data = targetImage.data
+  const angle = ((mask.angle ?? 0) * Math.PI) / 180
+  const cosine = Math.cos(angle)
+  const sine = Math.sin(angle)
+  const cx = mask.centerX ?? 0.5
+  const cy = mask.centerY ?? 0.5
+  const invAspect = 1 / (mask.aspect ?? 1)
+  const invFeather = 1 / Math.max(0.001, mask.feather)
+  const radius = mask.radius
+  const invert = !!mask.invert
+  const shape = mask.shape
+  const invSize = 1 / size
+  let offset = 3
+  for (let py = 0; py < size; py++) {
+    const vertical = py * invSize - cy
+    const vSin = vertical * sine
+    const vCos = vertical * cosine
+    for (let px = 0; px < size; px++) {
+      const horizontal = px * invSize - cx
+      const across = Math.abs(2 * (horizontal * cosine + vSin) * invAspect)
+      const down = 2 * (vCos - horizontal * sine)
+      let distance = Math.max(across, Math.abs(down))
+      switch (shape) {
+        case 'circle': distance = Math.hypot(across, down); break
+        case 'rounded': distance = (across ** 4 + down ** 4) ** 0.25; break
+        case 'linear': distance = 0.5 + down * 0.5; break
+        case 'diamond': distance = across + Math.abs(down); break
+        case 'mirror': distance = Math.abs(down); break
+      }
+      const raw = (radius - distance) * invFeather
+      const alpha = raw <= 0 ? 0 : raw >= 1 ? 1 : raw
+      data[offset] = Math.round(255 * (invert ? 1 - alpha : alpha))
+      offset += 4
+    }
+  }
+  targetContext.putImageData(targetImage, 0, 0)
+  void targetCanvas
+}
+
 function cssMaskStyle(mask?: ClipMask, localTick = 0): CSSProperties {
   const active = resolveMaskAt(mask, localTick)
   if (!active || active.shape === 'none') return {}
-  const useCache = !mask?.keys?.length
-  const cached = useCache && mask ? masks.get(mask) : undefined
-  if (cached) return cached
-  const canvas = document.createElement('canvas')
-  const size = 320
-  canvas.width = canvas.height = size
-  const context = canvas.getContext('2d')!
-  if (active.shape === 'pen') {
-    const pts = active.points && active.points.length >= 3
-      ? active.points
-      : [[0.25, 0.25], [0.75, 0.25], [0.75, 0.75], [0.25, 0.75]]
-    if (active.feather > 0.005) context.filter = `blur(${Math.round(active.feather * 40)}px)`
-    if (active.invert) {
-      context.fillStyle = '#fff'
-      context.fillRect(0, 0, size, size)
-      context.globalCompositeOperation = 'destination-out'
-    } else {
-      context.fillStyle = '#fff'
-    }
-    context.beginPath()
-    pts.forEach(([x, y], i) => (i === 0 ? context.moveTo(x * size, y * size) : context.lineTo(x * size, y * size)))
-    context.closePath()
-    context.fill()
-    const style = { maskImage: 'url(' + canvas.toDataURL() + ')', maskSize: '100% 100%' }
-    if (useCache && mask) masks.set(mask, style)
-    return style
+  const animated = Boolean(mask?.keys?.length || mask?.layers?.some((l) => l.keys?.length))
+  if (!animated && mask) {
+    const cached = masks.get(mask)
+    if (cached) return cached
   }
-  const image = context.createImageData(size, size)
-  const angle = ((active.angle ?? 0) * Math.PI) / 180
-  const cosine = Math.cos(angle)
-  const sine = Math.sin(angle)
-  for (let pixel = 0; pixel < size * size; pixel++) {
-    const horizontal = (pixel % size) / size - (active.centerX ?? 0.5)
-    const vertical = Math.floor(pixel / size) / size - (active.centerY ?? 0.5)
-    const across = Math.abs((2 * (horizontal * cosine + vertical * sine)) / (active.aspect ?? 1))
-    const down = 2 * (vertical * cosine - horizontal * sine)
-    let distance = Math.max(across, Math.abs(down))
-    switch (active.shape) {
-      case 'circle': distance = Math.hypot(across, down); break
-      case 'rounded': distance = (across ** 4 + down ** 4) ** 0.25; break
-      case 'linear': distance = 0.5 + down / 2; break
-      case 'diamond': distance = across + Math.abs(down); break
-      case 'mirror': distance = Math.abs(down); break
+  const cacheKey = animated ? animatedMaskKey(active) : undefined
+  if (cacheKey) {
+    const cached = animatedMaskCache.get(cacheKey)
+    if (cached) {
+      animatedMaskCache.delete(cacheKey)
+      animatedMaskCache.set(cacheKey, cached)
+      return cached
     }
-    const alpha = Math.max(0, Math.min(1, (active.radius - distance) / Math.max(0.001, active.feather)))
-    image.data[pixel * 4 + 3] = Math.round(255 * (active.invert ? 1 - alpha : alpha))
   }
-  context.putImageData(image, 0, 0)
+  const size = animated ? 160 : 320
+  const { canvas, context, image, tempCanvas, tempContext, tempImage } = scratchMask(size)
+  renderMaskAlpha(active, size, canvas, context, image)
+  if (active.layers?.length) {
+    const baseData = context.getImageData(0, 0, size, size)
+    for (const layer of active.layers) {
+      if (layer.shape === 'none') continue
+      renderMaskAlpha(layer, size, tempCanvas, tempContext, tempImage)
+      const layerData = tempContext.getImageData(0, 0, size, size)
+      for (let i = 3; i < baseData.data.length; i += 4) {
+        const a = baseData.data[i] / 255
+        const b = layerData.data[i] / 255
+        const combined = layer.combine === 'subtract' ? a * (1 - b) : layer.combine === 'intersect' ? Math.min(a, b) : Math.max(a, b)
+        baseData.data[i] = Math.round(Math.max(0, Math.min(1, combined)) * 255)
+      }
+    }
+    context.putImageData(baseData, 0, 0)
+  }
   const style = { maskImage: 'url(' + canvas.toDataURL() + ')', maskSize: '100% 100%' }
-  if (useCache && mask) masks.set(mask, style)
+  if (cacheKey) {
+    animatedMaskCache.set(cacheKey, style)
+    if (animatedMaskCache.size > animatedMaskLimit) {
+      const oldest = animatedMaskCache.keys().next().value
+      if (oldest !== undefined) animatedMaskCache.delete(oldest)
+    }
+  } else if (mask) {
+    masks.set(mask, style)
+  }
   return style
 }
 

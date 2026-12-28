@@ -1,8 +1,9 @@
-import { mkdtemp, rm, writeFile, readdir } from 'node:fs/promises'
+import { mkdtemp, rm, writeFile, readdir, readFile, rename } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, test } from 'vitest'
-import { Store } from './store'
+import { apply, insert, patch, saveSceneTemplate, uid } from '@lumia/editor-core'
+import { Store, atomic } from './store'
 
 test('queue writes stay in order, reject stale projects and isolate corrupt data', async () => {
   const root = await mkdtemp(join(tmpdir(), 'lumia-queue-'))
@@ -128,6 +129,48 @@ test('restoring a snapshot supersedes a pending recovery checkpoint', async () =
     const reopened = await new Store(root).load()
     expect(reopened.recovery).toBeUndefined()
     expect(reopened.project.revision).toBe(16)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('atomic retries transient Windows rename locks and leaves no temporary files behind', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'lumia-atomic-'))
+  try {
+    const file = join(root, 'project.json')
+    let failures = 0
+    await atomic(file, '{"ok":true}', async (from, to) => {
+      if (failures < 2) {
+        failures++
+        const err = Object.assign(new Error('busy'), { code: failures === 1 ? 'EBUSY' : 'EPERM' })
+        throw err
+      }
+      await rename(from, to)
+    })
+    expect(failures).toBe(2)
+    expect(await readFile(file, 'utf8')).toBe('{"ok":true}')
+    expect(await readdir(root)).toEqual(['project.json'])
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('scene templates persist atomically on disk, enforce limits and recover from corrupt JSON', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'lumia-templates-'))
+  try {
+    const store = new Store(root)
+    let { project } = await store.load()
+    project = apply(project, patch(project, '文字', insert(project, 'text', 0)))
+    const entry = { id: uid(), savedAt: new Date().toISOString(), template: saveSceneTemplate(project, '标准模板') }
+    expect(await store.loadTemplates()).toEqual([])
+    await store.saveTemplates([entry])
+    const reopened = await new Store(root).loadTemplates()
+    expect(reopened).toHaveLength(1)
+    expect(reopened[0].template.scene.name).toBe('标准模板')
+    const overflow = Array.from({ length: 41 }, (_, i) => ({ ...entry, id: `tpl_${i}` }))
+    await expect(store.saveTemplates(overflow)).rejects.toThrow()
+    await writeFile(join(root, 'templates.json'), '{broken')
+    expect(await new Store(root).loadTemplates()).toEqual([])
   } finally {
     await rm(root, { recursive: true, force: true })
   }

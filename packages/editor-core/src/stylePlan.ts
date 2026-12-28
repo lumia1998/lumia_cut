@@ -1,12 +1,19 @@
 import {
   SECOND,
   allClips,
+  averageSpeed,
+  bubbleTemplate,
   defaultStyleTuning,
+  duration as sceneDuration,
   filterCatalog,
   frame,
+  fxTemplate,
   initialTransform,
+  isSubtitle,
+  lanes,
   snapFrame,
   styleTriggerLabels,
+  videoEffects,
   type Clip,
   type PatchProposal,
   type Project,
@@ -15,13 +22,15 @@ import {
   type StyleRule,
   type StyleTrigger,
   type StyleTuning,
+  type TextClip,
   type TimelineOperation,
   type Transcript,
 } from '@lumia/core-schema'
-import { apply, makeTrack, patch, replace, uid } from './index'
+import { apply, bubbleStyle, makeTrack, patch, replace, uid } from './index'
 import { captions, splitClipAtSourceTicks } from './assistant'
 import { builtinStyleArchetypes, describeAction } from './distill'
 import { setKey, sourceTick, timelineTick, transformAt } from './motion'
+import { cameraMotion, cameraMoves, insertEffect } from './visual'
 
 type Picture = Extract<Clip, { kind: 'video' | 'image' }>
 type Markers = Record<StyleTrigger, number[]> & {
@@ -245,9 +254,11 @@ export function planStyle(
     (a) => (a.kind === 'video' || a.kind === 'image') && !targets.some((t) => t.assetId === a.id),
   )
   let brollLaneId: string | undefined
+  let effectProject = project
   let shots = 0
   let soundCount = 0
   let zoomCount = 0
+  let effectCount = 0
   let transitionCount = 0
   const step = frame(project.fps)
 
@@ -296,7 +307,7 @@ export function planStyle(
         const { action, trigger } = rule
         if (action.type === 'caption' || action.type === 'cut') continue
         if (action.type === 'color' && tuning.preserveOriginalColor) continue
-        if (action.type === 'zoom' && !tuning.cameraZoom) continue
+        if ((action.type === 'zoom' || action.type === 'cameraMove') && !tuning.cameraZoom) continue
         if (action.type === 'transition' && tuning.transitionFreq <= 0) continue
         if (action.type === 'sound' && tuning.sfxDensity <= 0) continue
         if (trigger === 'opening' && shots > 0) continue
@@ -347,10 +358,69 @@ export function planStyle(
           transitionCount++
           recordDecision(rule, piece.start, `添加 ${describeAction(action)}`, rule.triggerContext ?? styleTriggerLabels[trigger], next.id)
         } else if (action.type === 'color') {
-          const { brightness, contrast, saturation, temperature, vignette } = filterCatalog[action.preset]
-          next = { ...next, filter: { preset: action.preset, brightness, contrast, saturation, temperature, vignette } }
+          const baseColor = filterCatalog[action.preset]
+          next = {
+            ...next,
+            filter: {
+              preset: action.preset,
+              brightness: action.brightness ?? baseColor.brightness,
+              contrast: action.contrast ?? baseColor.contrast,
+              saturation: action.saturation ?? baseColor.saturation,
+              temperature: action.temperature ?? baseColor.temperature,
+              vignette: action.vignette ?? baseColor.vignette,
+              ...(action.tint !== undefined ? { tint: action.tint } : {}),
+            },
+          }
           if (shots === 0) {
-            recordDecision(rule, piece.start, `统一调色 ${filterCatalog[action.preset].label}`, rule.triggerContext ?? '全片统一色彩风格', next.id)
+            recordDecision(rule, piece.start, `统一调色 ${baseColor.label}`, rule.triggerContext ?? '全片统一色彩风格', next.id)
+          }
+        } else if (action.type === 'cameraMove') {
+          const dur = next.end - next.start
+          if (dur >= step * 2) {
+            try {
+              const movedOp = cameraMotion(project, next, action.move, Math.min(2, Math.max(0.2, action.strength * Math.min(1.25, intensityFactor))))
+              if (movedOp.type === 'replace' && (movedOp.clip.kind === 'video' || movedOp.clip.kind === 'image')) {
+                next = movedOp.clip
+                zoomedThisPiece = true
+                zoomCount++
+                recordDecision(rule, at, `应用运镜 ${cameraMoves[action.move]}`, rule.triggerContext ?? styleTriggerLabels[trigger], next.id)
+              }
+            } catch {
+              // skip too-short source spans
+            }
+          }
+        } else if (action.type === 'videoEffect') {
+          const fxDur = Math.min(piece.end - at, snapFrame((action.durationMs * SECOND) / 1000, project.fps))
+          if (fxDur >= step * 4) {
+            const edits = insertEffect(effectProject, action.effect, at, fxDur)
+            const inserted = edits.at(-1)
+            if (inserted?.type === 'insert' && inserted.clip.kind === 'effect') {
+              inserted.clip.fx.intensity = Number(Math.min(1, Math.max(0.05, action.intensity * Math.min(1.2, intensityFactor))).toFixed(2))
+              inserted.clip.fx.speed = action.speed
+              inserted.clip.fx.fade = Math.min(18000, Math.floor(fxDur / 3))
+              effectProject = apply(effectProject, patch(effectProject, '预排特效', edits))
+              ops.push(...edits)
+              effectCount++
+              recordDecision(
+                rule,
+                at,
+                `叠加画面特效 ${videoEffects[action.effect].label}`,
+                rule.triggerContext ?? styleTriggerLabels[trigger],
+                inserted.clip.id,
+              )
+            }
+          }
+        } else if (action.type === 'speedRamp' && next.kind === 'video' && !next.speedCurve && (!next.speed || next.speed === 1)) {
+          const span = next.out - next.in
+          if (span >= step * 8) {
+            const rawAvg = averageSpeed({ speeds: action.speeds, from: 0, to: 1 })
+            const normalized = action.speeds.map((s) => Math.max(0.25, Math.min(6, Number((s / rawAvg).toFixed(3)))))
+            const curve = { speeds: normalized, from: 0, to: 1 }
+            const expectedSpan = Math.round(span / averageSpeed(curve))
+            if (Math.abs((next.end - next.start) - expectedSpan) <= step) {
+              next = { ...next, speedCurve: curve }
+              recordDecision(rule, at, `应用曲线变速 [${normalized.join('x→')}x]`, rule.triggerContext ?? styleTriggerLabels[trigger], next.id)
+            }
           }
         } else if (action.type === 'zoom') {
           const targetScale = tuningOverride
@@ -487,20 +557,42 @@ export function planStyle(
   if (caption) {
     const emphasisBoost = tuning.subtitleEmphasis ? Math.round((tuning.subtitleIntensity / 100) * 14) : 0
     const useHighlight = tuning.subtitleEmphasis && caption.highlight
+    const learnedBubble =
+      caption.bubble && bubbleTemplate.safeParse(caption.bubble).success
+        ? bubbleStyle({ template: bubbleTemplate.parse(caption.bubble) })
+        : undefined
+    const learnedFx =
+      caption.fxTemplate && fxTemplate.safeParse(caption.fxTemplate).success
+        ? fxTemplate.parse(caption.fxTemplate)
+        : undefined
+    const styleTextClip = (clip: TextClip): TextClip => {
+      const isKeyword = /\d+|%|关键|核心|重点|第一|必看|[!！?？]/.test(clip.text)
+      const keywordColor = caption.keywordColor ?? '#FFE600'
+      const styled: TextClip = {
+        ...clip,
+        ...(learnedBubble ?? {}),
+        fontFamily: skill.defaults.fontFamily ?? 'OPPO Sans',
+        fontSize: Math.min(240, caption.size + (isKeyword ? emphasisBoost : 0)),
+        ...(caption.hexColor ? { hexColor: caption.hexColor } : {}),
+        ...(caption.strokeColor ? { strokeColor: caption.strokeColor } : {}),
+        ...(caption.strokeWidth !== undefined ? { strokeWidth: caption.strokeWidth } : {}),
+        ...(caption.backgroundColor ? { backgroundColor: caption.backgroundColor } : {}),
+        ...(caption.y !== undefined ? { transform: { ...clip.transform, y: caption.y } } : {}),
+        ...(learnedFx && !clip.effect ? { effect: { version: 1, template: learnedFx, seed: 1 } } : {}),
+        ...(clip.karaoke ? { karaoke: { ...clip.karaoke, enabled: useHighlight, highlightColor: keywordColor } } : {}),
+      }
+      if (isKeyword && tuning.subtitleEmphasis && !learnedBubble) {
+        styled.hexColor = keywordColor
+        styled.strokeColor = caption.strokeColor ?? '#000000'
+        styled.strokeWidth = caption.strokeWidth ?? 4
+      }
+      return styled
+    }
     const captionsOnTimeline = allClips(project.tracks).filter((clip) => clip.kind === 'text' && clip.caption)
     for (const existing of captionsOnTimeline) {
       if (existing.kind !== 'text' || !existing.caption || !tracks.has(existing.caption.assetId)) continue
       if (!targets.some((clip) => clip.assetId === existing.caption?.assetId && clip.start < existing.end && clip.end > existing.start)) continue
-      const isKeyword = /\d+|%|关键|核心|重点|第一|必看|[!！?？]/.test(existing.text)
-      ops.push(
-        replace({
-          ...existing,
-          fontFamily: skill.defaults.fontFamily ?? 'OPPO Sans',
-          fontSize: Math.min(240, caption.size + (isKeyword ? emphasisBoost : 0)),
-          ...(isKeyword && tuning.subtitleEmphasis ? { hexColor: '#FFE600', strokeColor: '#000000', strokeWidth: 4 } : {}),
-          karaoke: existing.karaoke && { ...existing.karaoke, enabled: useHighlight },
-        }),
-      )
+      ops.push(replace(styleTextClip(existing)))
     }
     for (const [assetId, ids] of tracks) {
       if (captionsOnTimeline.some((clip) => clip.kind === 'text' && clip.caption?.assetId === assetId)) continue
@@ -508,14 +600,7 @@ export function planStyle(
       if (!record.segments.some((seg) => targets.some((clip) => ids.includes(clip.id) && seg.start < clip.out && seg.end > clip.in))) continue
       for (const op of captions(project, record, ids, { karaoke: useHighlight })) {
         if (op.type === 'insert' && op.clip.kind === 'text') {
-          const isKeyword = /\d+|%|关键|核心|重点|第一|必看|[!！?？]/.test(op.clip.text)
-          op.clip.fontFamily = skill.defaults.fontFamily ?? 'OPPO Sans'
-          op.clip.fontSize = Math.min(240, caption.size + (isKeyword ? emphasisBoost : 0))
-          if (isKeyword && tuning.subtitleEmphasis) {
-            op.clip.hexColor = '#FFE600'
-            op.clip.strokeColor = '#000000'
-            op.clip.strokeWidth = 4
-          }
+          op.clip = styleTextClip(op.clip)
         }
         ops.push(op)
       }
@@ -524,8 +609,8 @@ export function planStyle(
       recordDecision(
         captionRule,
         targets[0].start,
-        `统一 OPPO Sans ${caption.size}px 字幕${useHighlight ? ' + 关键词高亮' : ''}`,
-        captionRule.triggerContext ?? '依据口播逐字稿自动排版与关键词放大',
+        `统一 ${skill.defaults.fontFamily ?? 'OPPO Sans'} ${caption.size}px 字幕${learnedBubble ? ' + 气泡模板' : ''}${useHighlight ? ' + 关键词高亮' : ''}`,
+        captionRule.triggerContext ?? '依据口播逐字稿与参考字幕指纹自动排版',
       )
     }
   }
@@ -535,7 +620,7 @@ export function planStyle(
     if ((rule.action.type === 'cut' && shots > targets.length) || (rule.action.type === 'caption' && tracks.size))
       rule.evidenceIds.forEach((key) => used.add(key))
   }
-  const summary = `${skill.name.slice(0, 80)} / ${shots}镜 · ${zoomCount}推近 · ${transitionCount}转场 · ${soundCount}音效`
+  const summary = `${skill.name.slice(0, 80)} / ${shots}镜 · ${zoomCount}运镜 · ${effectCount ? effectCount + '特效 · ' : ''}${transitionCount}转场 · ${soundCount}音效`
   const result: PatchProposal = {
     ...patch(project, summary, ops),
     atomic: true,
@@ -625,4 +710,174 @@ export function planStyleCompare(
     })
   }
   return variants
+}
+
+export interface StyleFidelityReport {
+  skillId: string
+  skillName: string
+  overallScore: number
+  metrics: {
+    actualMeanShotSeconds: number
+    targetMeanShotSeconds?: number
+    actualCutsPerMinute: number
+    targetCutsPerMinute?: number
+    motionAndFxClips: number
+    transitionClips: number
+    sfxClips: number
+    gradedClips: number
+    styledCaptions: number
+  }
+  dimensions: {
+    pacing?: number
+    motionAndFx?: number
+    transitionAndSfx?: number
+    color?: number
+    caption?: number
+  }
+  gaps: string[]
+}
+
+/**
+ * Quantitatively evaluates how closely the current timeline reproduces a distilled Style Skill.
+ * Only scores dimensions explicitly present in the skill's enabled rules.
+ */
+export function evaluateStyleFidelity(project: Project, skill: SkillManifest): StyleFidelityReport {
+  const rules = (skill.profile?.rules ?? []).filter((r) => r.enabled)
+  const mainPictures = project.tracks.main.clips.filter((c): c is Picture => c.kind === 'video' || c.kind === 'image')
+  const totalSec = Math.max(0.1, sceneDuration(project.tracks) / SECOND)
+  const minutes = Math.max(1 / 60, totalSec / 60)
+  const actualMeanShot = mainPictures.length ? totalSec / mainPictures.length : 0
+  const actualCpm = mainPictures.length > 1 ? Math.round(((mainPictures.length - 1) / minutes) * 10) / 10 : 0
+
+  const all = lanes(project.tracks).filter((t) => !t.hidden).flatMap((t) => t.clips)
+  const motionAndFxClips =
+    mainPictures.filter((c) => (c.keyframes?.length ?? 0) >= 2 || (c.kind === 'video' && !!c.speedCurve)).length +
+    all.filter((c) => c.kind === 'effect').length
+  const transitionClips = mainPictures.filter((c) => c.transitionIn || c.transitionOut).length
+  const sfxClips = project.tracks.audio.filter((t) => !t.hidden && !t.muted).flatMap((t) => t.clips).length
+  const gradedClips = mainPictures.filter((c) => !!c.filter).length
+  const captionClips = all.filter((c): c is TextClip => c.kind === 'text' && (isSubtitle(c) || !!c.caption))
+
+  const dimensions: StyleFidelityReport['dimensions'] = {}
+  const gaps: string[] = []
+  const scores: number[] = []
+
+  const cutRule = rules.find((r) => r.action.type === 'cut')
+  const targetMeanShot =
+    cutRule?.action.type === 'cut' ? cutRule.action.intervalSeconds : skill.profile?.meanShot || undefined
+  if (targetMeanShot && targetMeanShot > 0 && mainPictures.length) {
+    const ratio = Math.min(actualMeanShot, targetMeanShot) / Math.max(actualMeanShot, targetMeanShot)
+    const score = Math.round(ratio * 100)
+    dimensions.pacing = score
+    scores.push(score)
+    if (score < 70) {
+      gaps.push(
+        actualMeanShot > targetMeanShot
+          ? `镜头节奏偏慢：当前平均镜长 ${actualMeanShot.toFixed(1)}s，参考风格为 ${targetMeanShot.toFixed(1)}s，建议增加切点`
+          : `镜头切分偏密：当前平均镜长 ${actualMeanShot.toFixed(1)}s，参考风格为 ${targetMeanShot.toFixed(1)}s`,
+      )
+    }
+  }
+
+  const wantsMotionOrFx = rules.some((r) => ['zoom', 'cameraMove', 'videoEffect', 'speedRamp'].includes(r.action.type))
+  if (wantsMotionOrFx && mainPictures.length) {
+    const expected = Math.max(1, Math.round(minutes * 3))
+    const score = Math.min(100, Math.round((motionAndFxClips / expected) * 100))
+    dimensions.motionAndFx = score
+    scores.push(score)
+    if (score < 65) gaps.push(`运镜/画面特效偏少（当前 ${motionAndFxClips} 处），可按风格补充推近、运镜或 GPU 画面特效`)
+  }
+
+  const wantsTransition = rules.some((r) => r.action.type === 'transition')
+  const wantsSfx = rules.some((r) => r.action.type === 'sound')
+  if ((wantsTransition || wantsSfx) && mainPictures.length) {
+    const parts: number[] = []
+    if (wantsTransition) {
+      const expectedTr = Math.max(1, Math.floor(mainPictures.length * 0.45))
+      const trScore = Math.min(100, Math.round((transitionClips / expectedTr) * 100))
+      parts.push(trScore)
+      if (trScore < 60) gaps.push(`转场覆盖不足（当前 ${transitionClips} 处），建议在段落切点补充风格转场`)
+    }
+    if (wantsSfx) {
+      const expectedSfx = Math.max(1, Math.round(minutes * 3))
+      const sfxScore = Math.min(100, Math.round((sfxClips / expectedSfx) * 100))
+      parts.push(sfxScore)
+      if (sfxScore < 60) gaps.push(`音效点缀不足（当前 ${sfxClips} 条音轨片段），建议在切点/重音处补配音效`)
+    }
+    const score = Math.round(parts.reduce((a, b) => a + b, 0) / parts.length)
+    dimensions.transitionAndSfx = score
+    scores.push(score)
+  }
+
+  const colorRule = rules.find((r) => r.action.type === 'color')
+  if (colorRule?.action.type === 'color' && mainPictures.length) {
+    const coverage = gradedClips / mainPictures.length
+    const matching = mainPictures.filter((c) => {
+      if (!c.filter) return false
+      if (colorRule.action.type !== 'color') return false
+      if (c.filter.preset === colorRule.action.preset) return true
+      if (colorRule.action.temperature !== undefined) {
+        return Math.abs(c.filter.temperature - colorRule.action.temperature) < 0.15
+      }
+      return false
+    }).length
+    const score = Math.round((coverage * 0.5 + (matching / mainPictures.length) * 0.5) * 100)
+    dimensions.color = score
+    scores.push(score)
+    if (score < 70) gaps.push(`画面色彩未与参考调色统一（仅 ${gradedClips}/${mainPictures.length} 段应用调色）`)
+  }
+
+  const captionRule = rules.find((r) => r.action.type === 'caption')
+  if (captionRule?.action.type === 'caption') {
+    if (!captionClips.length) {
+      dimensions.caption = 0
+      scores.push(0)
+      gaps.push('参考风格包含字幕排版规则，但当前时间线暂无字幕片段')
+    } else {
+      const targetCap = captionRule.action
+      let matches = 0
+      for (const cap of captionClips) {
+        let hit = 0
+        let checks = 1
+        if (Math.abs(cap.fontSize - targetCap.size) <= 18) hit++
+        if (targetCap.bubble) {
+          checks++
+          if (cap.bubble?.template === targetCap.bubble) hit++
+        }
+        if (targetCap.hexColor) {
+          checks++
+          if (cap.hexColor?.toLowerCase() === targetCap.hexColor.toLowerCase()) hit++
+        }
+        if (targetCap.highlight) {
+          checks++
+          if (cap.karaoke?.enabled || cap.keywords?.terms.length || cap.hexColor) hit++
+        }
+        matches += hit / checks
+      }
+      const score = Math.round((matches / captionClips.length) * 100)
+      dimensions.caption = score
+      scores.push(score)
+      if (score < 70) gaps.push('字幕字号、配色或气泡样式与参考风格存在偏差，可批量统一样式')
+    }
+  }
+
+  const overallScore = scores.length ? Math.round(scores.reduce((a, b) => a + b, 0) / scores.length) : 100
+  return {
+    skillId: skill.id,
+    skillName: skill.name,
+    overallScore,
+    metrics: {
+      actualMeanShotSeconds: Number(actualMeanShot.toFixed(2)),
+      ...(targetMeanShot ? { targetMeanShotSeconds: Number(targetMeanShot.toFixed(2)) } : {}),
+      actualCutsPerMinute: actualCpm,
+      ...(skill.profile?.cutsPerMinute ? { targetCutsPerMinute: skill.profile.cutsPerMinute } : {}),
+      motionAndFxClips,
+      transitionClips,
+      sfxClips,
+      gradedClips,
+      styledCaptions: captionClips.length,
+    },
+    dimensions,
+    gaps,
+  }
 }

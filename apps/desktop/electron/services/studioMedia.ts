@@ -731,12 +731,20 @@ export class StudioMedia {
               timestamps.map((t) => t + 's').join(', ') +
               '；已检测到切点：' +
               item.cuts.map((c) => (c / SECOND).toFixed(2) + 's').join(', ') +
+              '；像素实测色彩参考：' + JSON.stringify(scan.colorFingerprint) +
               '；声音峰值秒数：' + scan.onsets.map((tick) => (tick / SECOND).toFixed(2)).join(',') +
               '；口播文字：' +
               (this.online!.settings.shareTranscript ? item.speech : '未提供') +
               '）。\n' +
-              '请严格输出一个 JSON 对象，包含：\n' +
-              '{"visualSummary":"用中文总结画面节奏、转场、运镜、文字排版、调色和音效配合规律","tags":["关键词1","关键词2"],"techniques":[{"atSeconds":1.5,"category":"cut|transition|motion|text|sfx|color|pacing|other","technique":"具体技巧名","note":"简明可执行说明"}]}'
+              '请严格输出一个 JSON 对象（不要用 Markdown 代码块包裹），包含：\n' +
+              '{\n' +
+              '  "visualSummary": "用中文总结画面节奏、转场、运镜、画面特效、文字排版、调色和音效配合规律",\n' +
+              '  "tags": ["关键词1","关键词2"],\n' +
+              '  "colorGrade": {"preset":"none|cinematic|vivid|warm|cool|bw|vintage|cyber","brightness":0,"contrast":1.08,"saturation":1.05,"temperature":0.06,"vignette":0.1},\n' +
+              '  "captionStyle": {"size":62,"hexColor":"#FFFFFF","keywordColor":"#FFE600","strokeColor":"#000000","strokeWidth":4,"y":0.34,"bubble":"可选气泡模板名","fxTemplate":"可选花字动效如pop/slide/bounce","highlight":true},\n' +
+              '  "techniques": [{"atSeconds":1.5,"category":"cut|transition|motion|text|sfx|color|pacing|other","technique":"具体技巧名","params":{"effectType":"可选:bloom/prism/leak/sparkle/snow/rain/film/scan/mosaic/mirror/ripple/swirl/shake/impact/radial/split","cameraMove":"可选:push/pull/left/right/up/down/punch/tilt","preset":"可选转场或滤镜名","speeds":"可选变速曲线如1,2,0.7,1","intensity":0.6,"durationMs":300,"offsetMs":-60},"note":"简明可执行说明"}]\n' +
+              '}\n' +
+              '注意：colorGrade、captionStyle 和 params 中只填写你从画面中真实观察到的字段，不要编造未出现的特效。'
             if (!this.online!.settings.shareFrames) throw Error('已关闭参考画面共享')
             const raw = await this.online!.complete(
               '仅输出合法 JSON，不要附带额外解释。',
@@ -750,23 +758,58 @@ export class StudioMedia {
             for (const tag of parsed.tags)
               if (tag && tags.length < 50 && !tags.includes(tag)) tags.push(tag)
             // Keep all manual & agent annotations intact; replace only previous 'ai' annotations
-            const aiAnns: TechniqueAnnotation[] = parsed.techniques.filter((entry) =>
-              entry.atSeconds <= length / SECOND && (entry.endSeconds ?? entry.atSeconds) >= entry.atSeconds
-            ).map((t) => ({
-              id: randomUUID(),
-              atTicks: Math.min(length, Math.max(0, Math.round(t.atSeconds * SECOND))),
-              ...(t.endSeconds !== undefined
-                ? { endTicks: Math.min(length, Math.max(0, Math.round(t.endSeconds * SECOND))) }
-                : {}),
-              category: t.category,
-              technique: t.technique,
-              note: t.note,
-              source: 'ai',
-            }))
+            const aiAnns: TechniqueAnnotation[] = parsed.techniques
+              .filter((entry) => entry.atSeconds <= length / SECOND && (entry.endSeconds ?? entry.atSeconds) >= entry.atSeconds)
+              .map((t) => ({
+                id: randomUUID(),
+                atTicks: Math.min(length, Math.max(0, Math.round(t.atSeconds * SECOND))),
+                ...(t.endSeconds !== undefined
+                  ? { endTicks: Math.min(length, Math.max(0, Math.round(t.endSeconds * SECOND))) }
+                  : {}),
+                category: t.category,
+                technique: t.technique,
+                ...(t.params && Object.keys(t.params).length ? { params: t.params } : {}),
+                note: t.note,
+                source: 'ai',
+              }))
+            if (parsed.colorGrade && Object.keys(parsed.colorGrade).length) {
+              const colorParams: Record<string, string | number | boolean> = {}
+              for (const [k, v] of Object.entries(parsed.colorGrade)) {
+                if (v !== undefined) colorParams[k] = v
+              }
+              if (Object.keys(colorParams).length) {
+                aiAnns.push({
+                  id: randomUUID(),
+                  atTicks: 0,
+                  category: 'color',
+                  technique: '视觉实测调色',
+                  params: colorParams,
+                  note: 'VLM 视觉直出调色指纹',
+                  source: 'ai',
+                })
+              }
+            }
+            if (parsed.captionStyle && Object.keys(parsed.captionStyle).length) {
+              const capParams: Record<string, string | number | boolean> = {}
+              for (const [k, v] of Object.entries(parsed.captionStyle)) {
+                if (v !== undefined) capParams[k] = v
+              }
+              if (Object.keys(capParams).length) {
+                aiAnns.push({
+                  id: randomUUID(),
+                  atTicks: 0,
+                  category: 'text',
+                  technique: '视觉实测字幕样式',
+                  params: capParams,
+                  note: 'VLM 视觉直出字幕排版与色彩样式',
+                  source: 'ai',
+                })
+              }
+            }
             item.annotations = [...preserved, ...aiAnns, ...scan.annotations.filter((local) =>
               !aiAnns.some((entry) => entry.category === local.category && Math.abs(entry.atTicks - local.atTicks) < SECOND / 5)
             )].slice(0, 200)
-            observation.push('视觉蒸馏提取 ' + aiAnns.length + ' 条技巧')
+            observation.push('视觉蒸馏提取 ' + aiAnns.length + ' 条结构化技巧')
           })
         } else if (mode === 'vlm') {
           throw Error('请先在 AI 设置中配置支持视觉的模型（如 Magpie / Gemini / OpenAI / Anthropic）')

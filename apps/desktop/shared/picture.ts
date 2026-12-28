@@ -31,6 +31,7 @@ const defaultCurve = [0, .25, .5, .75, 1]
 const channels = ['master', 'red', 'green', 'blue'] as const
 const colors = ['all', 'red', 'yellow', 'green', 'cyan', 'blue', 'magenta']
 const masks = ['none', 'circle', 'rounded', 'diamond', 'linear', 'mirror', 'pen', 'rect']
+const combines = ['add', 'subtract', 'intersect']
 
 export function pictureRenderer(canvas: HTMLCanvasElement) {
   const context = canvas.getContext('webgl2', { alpha: true, premultipliedAlpha: false, antialias: false, preserveDrawingBuffer: true })
@@ -99,9 +100,47 @@ export function pictureRenderer(canvas: HTMLCanvasElement) {
         ((clip.flipV ? 1 : 0) - region.top) / region.height)
       gl.uniform4f(loc('maskBox'), mask.centerX ?? .5, mask.centerY ?? .5, mask.radius, mask.aspect ?? 1)
       gl.uniform3f(loc('maskEdge'), (mask.angle ?? 0) * Math.PI / 180, mask.feather, mask.invert ? 1 : 0)
-      const points = mask.points ?? [[.25,.25],[.75,.25],[.75,.75],[.25,.75]]
-      gl.uniform1i(loc('vertices'), points.length)
-      gl.uniform2fv(loc('polygon[0]'), points.flat())
+      const defaultPoly: [number, number][] = [[.25, .25], [.75, .25], [.75, .75], [.25, .75]]
+      const polyBuf: number[] = []
+      const pushPoly = (pts?: [number, number][]) => {
+        const list = pts && pts.length >= 3 ? pts : defaultPoly
+        const start = polyBuf.length / 2
+        const maxTake = Math.min(list.length, Math.max(0, 128 - start))
+        for (let i = 0; i < maxTake; i++) polyBuf.push(list[i][0], list[i][1])
+        return { start, count: maxTake }
+      }
+      const basePoly = mask.shape === 'pen' ? pushPoly(mask.points) : { start: 0, count: 0 }
+      gl.uniform1i(loc('vertices'), basePoly.count)
+      const layers = (mask.layers ?? []).filter((l) => l.shape !== 'none').slice(0, 4)
+      gl.uniform1i(loc('maskLayerCount'), layers.length)
+      const layerTypes = [0, 0, 0, 0]
+      const layerCombines = [0, 0, 0, 0]
+      const layerBoxes: number[] = []
+      const layerEdges: number[] = []
+      const layerPolys: number[] = []
+      for (let i = 0; i < 4; i++) {
+        const layer = layers[i]
+        if (!layer) {
+          layerBoxes.push(.5, .5, .85, 1)
+          layerEdges.push(0, .05, 0)
+          layerPolys.push(0, 0)
+          continue
+        }
+        layerTypes[i] = Math.max(0, masks.indexOf(layer.shape))
+        layerCombines[i] = Math.max(0, combines.indexOf(layer.combine))
+        layerBoxes.push(layer.centerX ?? .5, layer.centerY ?? .5, layer.radius, layer.aspect ?? 1)
+        layerEdges.push((layer.angle ?? 0) * Math.PI / 180, layer.feather, layer.invert ? 1 : 0)
+        const lp = layer.shape === 'pen' ? pushPoly(layer.points) : { start: 0, count: 0 }
+        layerPolys.push(lp.start, lp.count)
+      }
+      gl.uniform1iv(loc('maskLayerType[0]'), layerTypes)
+      gl.uniform1iv(loc('maskLayerCombine[0]'), layerCombines)
+      gl.uniform4fv(loc('maskLayerBox[0]'), layerBoxes)
+      gl.uniform3fv(loc('maskLayerEdge[0]'), layerEdges)
+      gl.uniform2iv(loc('maskLayerPoly[0]'), layerPolys)
+      if (polyBuf.length) gl.uniform2fv(loc('polygon[0]'), polyBuf)
+    } else {
+      gl.uniform1i(loc('maskLayerCount'), 0)
     }
     const portrait = 'portrait' in clip ? clip.portrait : undefined
     const face = portrait && faceAt(portrait.points, sourceTick(clip, tick))

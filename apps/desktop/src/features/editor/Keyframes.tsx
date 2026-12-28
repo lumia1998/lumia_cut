@@ -1,9 +1,26 @@
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 import { ClipboardCopy, ClipboardPaste, Diamond, ChevronLeft, ChevronRight, Trash2 } from 'lucide-react'
-import { timecode, type Clip, type Keyframe } from '@lumia/core-schema'
-import { setKey, sourceTick, timelineTick, transformAt } from '@lumia/editor-core'
+import { timecode, type Clip, type Keyframe, type PoseChannel } from '@lumia/core-schema'
+import {
+  keyHasChannel,
+  poseChannels,
+  removePropertyKey,
+  setKey,
+  setPropertyKey,
+  sourceTick,
+  timelineTick,
+  transformAt,
+} from '@lumia/editor-core'
 import { Tool, Button } from '../../components/ui'
 import { notify, seek, update, useEditor } from './state'
+
+const channelLabels: Record<PoseChannel, string> = {
+  x: '位置 X',
+  y: '位置 Y',
+  scale: '缩放',
+  rotation: '旋转',
+  opacity: '透明',
+}
 
 const names: Record<Keyframe['easing'], string> = {
   linear: '线性',
@@ -27,6 +44,8 @@ function BezierCurvePreview({
   handles: [number, number]
   onChange: (next: [number, number]) => void
 }) {
+  const svgRef = useRef<SVGSVGElement>(null)
+  const [dragging, setDragging] = useState<0 | 1 | null>(null)
   const [h1, h2] = handles
   const w = 180
   const h = 72
@@ -41,13 +60,59 @@ function BezierCurvePreview({
     const py = pad + (1 - Math.max(0, Math.min(1, y))) * ih
     pts.push(`${i === 0 ? 'M' : 'L'} ${px.toFixed(1)} ${py.toFixed(1)}`)
   }
+  const p1x = pad + iw * 0.33
+  const p1y = pad + (1 - h1) * ih
+  const p2x = pad + iw * 0.67
+  const p2y = pad + (1 - h2) * ih
+
+  const startDrag = (index: 0 | 1) => (e: React.PointerEvent<SVGCircleElement>) => {
+    e.preventDefault()
+    e.stopPropagation()
+    setDragging(index)
+    const move = (ev: PointerEvent) => {
+      const svg = svgRef.current
+      if (!svg) return
+      const rect = svg.getBoundingClientRect()
+      const relY = ((ev.clientY - rect.top) / Math.max(1, rect.height)) * h
+      const norm = Math.max(0, Math.min(1, 1 - (relY - pad) / ih))
+      const val = Math.round(norm * 50) / 50
+      onChange(index === 0 ? [val, h2] : [h1, val])
+    }
+    const up = () => {
+      setDragging(null)
+      window.removeEventListener('pointermove', move)
+    }
+    window.addEventListener('pointermove', move)
+    window.addEventListener('pointerup', up, { once: true })
+  }
+
   return (
     <div className="flex flex-col gap-1.5 p-2 rounded border border-[var(--slate-5)] bg-[var(--base)]">
-      <svg viewBox={`0 0 ${w} ${h}`} style={{ width: '100%', height: 68, display: 'block' }}>
+      <svg ref={svgRef} viewBox={`0 0 ${w} ${h}`} style={{ width: '100%', height: 68, display: 'block', touchAction: 'none' }}>
         <line x1={pad} y1={pad + ih} x2={pad + iw} y2={pad} stroke="var(--slate-5)" strokeDasharray="3 3" />
+        <line x1={pad} y1={pad + ih} x2={p1x} y2={p1y} stroke="#38bdf8" strokeWidth={1} strokeOpacity={0.6} />
+        <line x1={pad + iw} y1={pad} x2={p2x} y2={p2y} stroke="#f59e0b" strokeWidth={1} strokeOpacity={0.6} />
         <path d={pts.join(' ')} fill="none" stroke="var(--mint-9)" strokeWidth={2} />
-        <circle cx={pad + iw * 0.33} cy={pad + (1 - h1) * ih} r={4} fill="#38bdf8" />
-        <circle cx={pad + iw * 0.67} cy={pad + (1 - h2) * ih} r={4} fill="#f59e0b" />
+        <circle
+          cx={p1x}
+          cy={p1y}
+          r={dragging === 0 ? 6 : 4.5}
+          fill="#38bdf8"
+          stroke="var(--slate-1)"
+          strokeWidth={1.5}
+          style={{ cursor: 'ns-resize' }}
+          onPointerDown={startDrag(0)}
+        />
+        <circle
+          cx={p2x}
+          cy={p2y}
+          r={dragging === 1 ? 6 : 4.5}
+          fill="#f59e0b"
+          stroke="var(--slate-1)"
+          strokeWidth={1.5}
+          style={{ cursor: 'ns-resize' }}
+          onPointerDown={startDrag(1)}
+        />
       </svg>
       <div className="flex gap-1">
         {([
@@ -97,22 +162,33 @@ export function Keyframes({ item }: { item: Clip }) {
   const at = useEditor((s) => s.tick)
   const fps = useEditor((s) => s.project.fps)
   const [, bump] = useState(0)
+  const [channel, setChannel] = useState<'all' | PoseChannel>('all')
   const time = sourceTick(item, at)
   const keys = item.keyframes ?? []
   const visible = keys.filter((k) => k.at >= item.in && k.at < item.out)
-  const current = visible.find((k) => k.at === time)
+  const activeVisible = channel === 'all' ? visible : visible.filter((k) => keyHasChannel(k, channel))
+  const current = activeVisible.find((k) => k.at === time)
   const reverse = 'reversed' in item && item.reversed
-  const earlier = visible.findLast((key) => key.at < time)
-  const later = visible.find((key) => key.at > time)
+  const earlier = activeVisible.findLast((key) => key.at < time)
+  const later = activeVisible.find((key) => key.at > time)
   const before = reverse ? later : earlier
   const after = reverse ? earlier : later
-  const remove = () => {
-    const rest = keys.filter((k) => k.at !== time)
-    update({
-      ...item,
-      keyframes: rest.length ? rest : undefined,
-      transform: rest.length ? item.transform : transformAt(item, at),
-    })
+  const toggleKey = () => {
+    if (channel === 'all') {
+      if (current) {
+        const rest = keys.filter((k) => k.at !== time)
+        update({
+          ...item,
+          keyframes: rest.length ? rest : undefined,
+          transform: rest.length ? item.transform : transformAt(item, at),
+        })
+      } else {
+        update(setKey(item, at, transformAt(item, at)))
+      }
+      return
+    }
+    if (current) update(removePropertyKey(item, at, [channel]))
+    else update(setPropertyKey(item, at, [channel], transformAt(item, at)))
   }
   const go = (key: Keyframe) => seek(timelineTick(item, key.at))
 
@@ -180,7 +256,7 @@ export function Keyframes({ item }: { item: Clip }) {
           label={current ? '移除关键帧' : '添加关键帧'}
           aria-pressed={!!current}
           disabled={at < item.start || at >= item.end}
-          onClick={() => (current ? remove() : update(setKey(item, at, transformAt(item, at))))}
+          onClick={toggleKey}
         />
         <Tool icon={ChevronRight} label="下一关键帧" disabled={!after} onClick={() => after && go(after)} />
         <Tool
@@ -205,11 +281,36 @@ export function Keyframes({ item }: { item: Clip }) {
       </div>
       {!!keys.length && (
         <>
+          <div className="flex flex-wrap gap-1 text-xs" role="group" aria-label="关键帧属性通道">
+            <Button
+              className="small"
+              aria-pressed={channel === 'all'}
+              onClick={() => setChannel('all')}
+            >
+              全部 ({visible.length})
+            </Button>
+            {poseChannels.map((ch) => {
+              const count = visible.filter((k) => keyHasChannel(k, ch)).length
+              return (
+                <Button
+                  key={ch}
+                  className="small"
+                  aria-pressed={channel === ch}
+                  onClick={() => setChannel(ch)}
+                >
+                  {channelLabels[ch]}{count ? ` ${count}` : ''}
+                </Button>
+              )
+            })}
+          </div>
           <div className="key-ruler">
-            {visible.map((k) => (
+            {activeVisible.map((k) => (
               <button
                 key={k.at}
-                title={timecode(timelineTick(item, k.at), fps)}
+                title={
+                  timecode(timelineTick(item, k.at), fps) +
+                  (k.channels ? ` (${k.channels.map((ch) => channelLabels[ch]).join('/')})` : '')
+                }
                 aria-label={'定位 ' + timecode(timelineTick(item, k.at), fps)}
                 aria-pressed={k === current}
                 style={{ left: (100 * (timelineTick(item, k.at) - item.start)) / (item.end - item.start) + '%' }}
@@ -228,17 +329,18 @@ export function Keyframes({ item }: { item: Clip }) {
                   value={current.easing}
                   onChange={(e) => {
                     const easing = e.target.value as Keyframe['easing']
-                    const next = setKey(item, at, transformAt(item, at), easing)
-                    if (easing === 'bezier' && next.keyframes) {
-                      update({
-                        ...next,
-                        keyframes: next.keyframes.map((k) =>
-                          k.at === current.at ? { ...k, handles: k.handles ?? [0.15, 0.85] } : k,
-                        ),
-                      })
-                    } else {
-                      update(next)
-                    }
+                    update({
+                      ...item,
+                      keyframes: keys.map((k) =>
+                        k.at === current.at
+                          ? {
+                              ...k,
+                              easing,
+                              ...(easing === 'bezier' ? { handles: k.handles ?? [0.15, 0.85] } : {}),
+                            }
+                          : k,
+                      ),
+                    })
                   }}
                 >
                   {Object.entries(names).map(([key, name]) => (

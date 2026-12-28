@@ -29,6 +29,7 @@ interface Assistant {
   jobs: AiJob[]
   pending?: PatchProposal
   lastDecisions?: StyleDecision[]
+  lastAcceptedSummary?: string
   preview?: Project
   planning?: boolean
   confirmed?: number
@@ -260,11 +261,16 @@ export function ask(
   workshop?: WorkshopChatContext,
 ) {
   if (!text.trim()) return
+  const priorHistory = (scope === 'workshop' ? ai().workshopMessages : ai().messages)
+    .slice(-12)
+    .map((m) => ({ role: m.role, text: m.text.slice(0, 4000) }))
+    .filter((m) => m.text.trim().length > 0)
   if (scope === 'workshop') {
     message(text, 'user', source, 'workshop')
     void enqueue({
       type: 'chat',
       text: text.trim(),
+      ...(priorHistory.length ? { history: priorHistory } : {}),
       scope: 'workshop',
       workshop,
     })
@@ -284,6 +290,7 @@ export function ask(
       void enqueue({
         type: 'chat',
         scope: 'editor',
+        ...(priorHistory.length ? { history: priorHistory } : {}),
         text: region
           ? text +
             '\n选区 ' +
@@ -302,6 +309,94 @@ export function ask(
   } catch (error) {
     message(String(error), 'assistant', undefined, 'editor')
   }
+}
+
+function recordFeedback(
+  summary: string,
+  outcome: 'accepted' | 'partial' | 'rejected' | 'reverted',
+  detail?: string,
+  entities?: string[],
+) {
+  const projectId = state().project?.id
+  void window.lumia
+    .memoryFeedback({
+      ...(projectId ? { projectId } : {}),
+      summary: summary.slice(0, 400),
+      outcome,
+      ...(detail ? { detail: detail.slice(0, 1000) } : {}),
+      ...(entities?.length ? { entities: entities.slice(0, 24) } : {}),
+    })
+    .catch(() => {})
+}
+
+function operationEntities(ops: TimelineOperation[]) {
+  const ids = new Set<string>()
+  for (const op of ops) {
+    if (op.type === 'insert' || op.type === 'replace') ids.add(op.clip.id)
+    else if (op.type === 'remove') ids.add(op.id)
+  }
+  return [...ids]
+}
+
+export function decideSelected(indices: number[]) {
+  const { pending, confirmed } = ai()
+  if (!pending || ai().planning) return
+  const groups = proposalGroups(pending)
+  const chosen = [...new Set(indices)].filter((i) => i >= 0 && i < groups.length).sort((a, b) => a - b)
+  if (!chosen.length) return
+  if (chosen.length === groups.length) {
+    decide(-1, true)
+    return
+  }
+  const ops = chosen.flatMap((i) => groups[i])
+  const p = state().project
+  if (pending.baseRevision !== p.revision || (pending.projectId && pending.projectId !== p.id))
+    return notify('工程版本已变化，请拒绝后重新提出修改')
+  const confirmKey = -2 - chosen.length
+  if (confirmed !== confirmKey && (ops.length > 1 || ops.some((op) => op.type === 'remove' || op.type === 'replace'))) {
+    aiSet({ confirmed: confirmKey })
+    return
+  }
+  const rejectedCount = groups.length - chosen.length
+  const entities = operationEntities(ops)
+  if (ops.some((op) => op.type === 'generateSticker' && (ops.length > 1 || op.placement))) {
+    aiSet({ planning: true, preview: undefined })
+    void withMedia({ ...pending, operations: ops }, p, true)
+      .then((result) => {
+        if (ai().pending !== pending) return
+        acceptAgent(result)
+        aiSet({
+          pending: undefined,
+          confirmed: undefined,
+          undoRevision: state().project.revision,
+          lastAcceptedSummary: pending.summary,
+        })
+        recordFeedback(pending.summary, 'partial', `接受 ${chosen.length}/${groups.length} 组，跳过 ${rejectedCount} 组`, entities)
+        message(`已应用所选 ${chosen.length}/${groups.length} 组修改`, 'assistant', pending.intent)
+      })
+      .catch(notify)
+      .finally(() => aiSet({ planning: false }))
+    return
+  }
+  try {
+    acceptAgent({ ...pending, operations: ops })
+  } catch (error) {
+    notify(error)
+    return
+  }
+  const rest = groups.filter((_, i) => !chosen.includes(i)).flat()
+  aiSet({
+    preview: undefined,
+    confirmed: undefined,
+    undoRevision: state().project.revision,
+    lastAcceptedSummary: pending.summary,
+    ...(pending.decisions?.length ? { lastDecisions: pending.decisions } : {}),
+    pending: rest.length
+      ? { ...pending, baseRevision: state().project.revision, operations: rest }
+      : undefined,
+  })
+  recordFeedback(pending.summary, 'partial', `接受 ${chosen.length}/${groups.length} 组，剩余 ${rejectedCount} 组未选`, entities)
+  message(`已应用所选 ${chosen.length}/${groups.length} 组修改`, 'assistant', pending.intent)
 }
 export function decide(index: number, accept: boolean) {
   const { pending, confirmed } = ai()
@@ -322,7 +417,13 @@ export function decide(index: number, accept: boolean) {
       void withMedia({ ...pending, operations: ops }, p, true).then((result) => {
         if (ai().pending !== pending) return
         acceptAgent(result)
-        aiSet({ pending: undefined, confirmed: undefined, undoRevision: state().project.revision })
+        aiSet({
+          pending: undefined,
+          confirmed: undefined,
+          undoRevision: state().project.revision,
+          lastAcceptedSummary: pending.summary,
+        })
+        recordFeedback(pending.summary, index === -1 ? 'accepted' : 'partial', undefined, operationEntities(ops))
         message('已应用', 'assistant', pending.intent)
       }).catch(notify).finally(() => aiSet({ planning: false }))
       return
@@ -335,7 +436,8 @@ export function decide(index: number, accept: boolean) {
       message('正在生成透明贴纸/特效…', 'assistant', pending.intent)
       void requestSticker(pending, (result) => {
         if (result.status === 'applied') {
-          aiSet({ undoRevision: result.revision })
+          aiSet({ undoRevision: result.revision, lastAcceptedSummary: pending.summary })
+          recordFeedback(pending.summary, 'accepted')
           message('已生成并添加贴纸', 'assistant', pending.intent)
         } else if (result.status === 'saved') {
           message('工程已变化，贴纸已保存到素材库', 'assistant', pending.intent)
@@ -354,7 +456,11 @@ export function decide(index: number, accept: boolean) {
       notify(error)
       return
     }
-    aiSet({ undoRevision: state().project.revision, ...(pending.decisions?.length ? { lastDecisions: pending.decisions } : {}) })
+    aiSet({
+      undoRevision: state().project.revision,
+      lastAcceptedSummary: pending.summary,
+      ...(pending.decisions?.length ? { lastDecisions: pending.decisions } : {}),
+    })
   }
   const rest = groups.filter((_, i) => index !== -1 && index !== i).flat()
   aiSet({
@@ -364,12 +470,20 @@ export function decide(index: number, accept: boolean) {
       ? { ...pending, baseRevision: accept ? state().project.revision : pending.baseRevision, operations: rest }
       : undefined,
   })
+  recordFeedback(
+    pending.summary,
+    accept ? (rest.length ? 'partial' : 'accepted') : 'rejected',
+    undefined,
+    operationEntities(ops),
+  )
   message(accept ? '已应用' : '已拒绝', 'assistant', pending.intent)
 }
 export function revert() {
   if (ai().undoRevision !== state().project.revision) return notify('工程已更新，请使用时间线撤销')
+  const summary = ai().lastAcceptedSummary
   changeHistory(true)
-  aiSet({ undoRevision: undefined, pending: undefined })
+  aiSet({ undoRevision: undefined, pending: undefined, lastAcceptedSummary: undefined })
+  if (summary) recordFeedback(summary, 'reverted')
   set({ panel: 'ai' })
 }
 async function complete(job: AiJob, input: AiInput) {
@@ -543,6 +657,64 @@ export function initAssistant() {
     if (s.status !== last.status) sync()
   })
   void refresh()
+  const captureSnapshots = new Map<string, { tick: number; preview?: Project }>()
+  window.lumia.onCaptureFrame(({ requestId, at, project: previewProject }) => {
+    void (async () => {
+      try {
+        captureSnapshots.set(requestId, { tick: state().tick, preview: ai().preview })
+        set({ playing: false, tick: at })
+        if (previewProject) aiSet({ preview: previewProject })
+        await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+        const screen = document.querySelector<HTMLElement>('.preview .screen')
+        if (!screen) throw Error('当前未处于剪辑台预览界面')
+        const mediaNodes = Array.from(screen.querySelectorAll<HTMLVideoElement | HTMLImageElement>('video, img'))
+        await Promise.race([
+          Promise.all(
+            mediaNodes.map((node) => {
+              if (node instanceof HTMLVideoElement) {
+                if (node.readyState >= 2 && !node.seeking) return Promise.resolve()
+                return new Promise<void>((resolve) => {
+                  const done = () => resolve()
+                  node.addEventListener('seeked', done, { once: true })
+                  node.addEventListener('loadeddata', done, { once: true })
+                  node.addEventListener('error', done, { once: true })
+                })
+              }
+              if (node.complete) return Promise.resolve()
+              return new Promise<void>((resolve) => {
+                node.addEventListener('load', () => resolve(), { once: true })
+                node.addEventListener('error', () => resolve(), { once: true })
+              })
+            }),
+          ),
+          new Promise((resolve) => setTimeout(resolve, 900)),
+        ])
+        await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+        const box = screen.getBoundingClientRect()
+        window.lumia.captureFrameReady(requestId, {
+          x: Math.round(box.left),
+          y: Math.round(box.top),
+          width: Math.round(box.width),
+          height: Math.round(box.height),
+        })
+      } catch (error) {
+        const snap = captureSnapshots.get(requestId)
+        captureSnapshots.delete(requestId)
+        if (snap) {
+          set({ tick: snap.tick })
+          aiSet({ preview: snap.preview })
+        }
+        window.lumia.captureFrameReady(requestId, undefined, error instanceof Error ? error.message : String(error))
+      }
+    })()
+  })
+  window.lumia.onCaptureFrameDone((requestId) => {
+    const snap = captureSnapshots.get(requestId)
+    if (!snap) return
+    captureSnapshots.delete(requestId)
+    set({ tick: snap.tick })
+    aiSet({ preview: snap.preview })
+  })
   window.lumia.onVoice((down) => void record(down))
   window.lumia.onProposal((p) => {
     try {

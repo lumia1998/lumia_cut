@@ -33,8 +33,14 @@ uniform bool localGrade, cutoutMask;
 uniform vec4 maskTransform;
 uniform vec4 maskBox;
 uniform vec3 maskEdge;
-uniform vec2 polygon[64];
+uniform vec2 polygon[128];
 uniform int vertices;
+uniform int maskLayerCount;
+uniform int maskLayerType[4];
+uniform int maskLayerCombine[4];
+uniform vec4 maskLayerBox[4];
+uniform vec3 maskLayerEdge[4];
+uniform ivec2 maskLayerPoly[4];
 
 float hash(vec2 p) {
   vec3 v = fract(vec3(p.xyx) * vec3(.1031,.11369,.13787));
@@ -44,37 +50,54 @@ float hash(vec2 p) {
 float luminance(vec3 col) { return dot(col, vec3(.2126,.7152,.0722)); }
 vec4 sampleAt(vec2 pos) { return texture(source, clamp(pos,0.,1.)); }
 
-float maskAt(vec2 p) {
-  if (maskType == 0) return 1.;
-  p = p * maskTransform.xy + maskTransform.zw;
-  vec2 d = (p - maskBox.xy) * 2.;
-  float c = cos(maskEdge.x), s = sin(maskEdge.x);
-  d = vec2((d.x*c + d.y*s)/maskBox.w, d.y*c - d.x*s);
+float evalSingleMask(vec2 p, int mType, vec4 mBox, vec3 mEdge, int polyStart, int polyCount) {
+  if (mType == 0) return 1.;
+  vec2 d = (p - mBox.xy) * 2.;
+  float c = cos(mEdge.x), s = sin(mEdge.x);
+  d = vec2((d.x*c + d.y*s)/mBox.w, d.y*c - d.x*s);
   vec2 a = abs(d);
   float dist = max(a.x,a.y);
-  if (maskType == 1) dist = length(d);
-  if (maskType == 2) dist = pow(dot(a*a,a*a),.25);
-  if (maskType == 3) dist = a.x+a.y;
-  if (maskType == 4) dist = .5+d.y*.5;
-  if (maskType == 5) dist = a.y;
-  float weight = clamp((maskBox.z-dist)/max(.001,maskEdge.y),0.,1.);
-  if (maskType == 6) {
+  if (mType == 1) dist = length(d);
+  if (mType == 2) dist = pow(dot(a*a,a*a),.25);
+  if (mType == 3) dist = a.x+a.y;
+  if (mType == 4) dist = .5+d.y*.5;
+  if (mType == 5) dist = a.y;
+  float weight = clamp((mBox.z-dist)/max(.001,mEdge.y),0.,1.);
+  if (mType == 6 && polyCount >= 3) {
     bool inside = false;
     float edge = 2.;
-    vec2 prev = polygon[vertices-1];
-    for (int i=0;i<vertices;i++) {
-      vec2 cur=polygon[i];
+    vec2 prev = polygon[polyStart + polyCount - 1];
+    for (int i=0;i<64;i++) {
+      if (i >= polyCount) break;
+      vec2 cur=polygon[polyStart + i];
       if ((cur.y>p.y)!=(prev.y>p.y) && p.x<(prev.x-cur.x)*(p.y-cur.y)/(prev.y-cur.y)+cur.x) inside=!inside;
-      if (maskEdge.y > 0.) {
+      if (mEdge.y > 0.) {
         vec2 side = cur-prev;
         float t = clamp(dot(p-prev,side)/max(dot(side,side),1e-10),0.,1.);
         edge = min(edge, distance(p,prev+t*side));
       }
       prev=cur;
     }
-    weight = inside ? clamp(2.*edge/max(.001,maskEdge.y),0.,1.) : 0.;
+    weight = inside ? clamp(2.*edge/max(.001,mEdge.y),0.,1.) : 0.;
   }
-  return maskEdge.z > .5 ? 1.-weight : weight;
+  return mEdge.z > .5 ? 1.-weight : weight;
+}
+
+float maskAt(vec2 p) {
+  if (maskType == 0) return 1.;
+  p = p * maskTransform.xy + maskTransform.zw;
+  float result = evalSingleMask(p, maskType, maskBox, maskEdge, 0, vertices);
+  for (int i = 0; i < 4; i++) {
+    if (i >= maskLayerCount) break;
+    int lt = maskLayerType[i];
+    if (lt == 0) continue;
+    float m = evalSingleMask(p, lt, maskLayerBox[i], maskLayerEdge[i], maskLayerPoly[i].x, maskLayerPoly[i].y);
+    int op = maskLayerCombine[i];
+    if (op == 0) result = max(result, m);
+    else if (op == 1) result = result * (1. - m);
+    else result = min(result, m);
+  }
+  return clamp(result, 0., 1.);
 }
 
 vec3 adjustBands(vec3 color) {

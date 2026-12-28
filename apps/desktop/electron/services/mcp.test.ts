@@ -1,7 +1,12 @@
 import { expect, test } from 'vitest'
-import { SECOND,proposal,allClips } from '@lumia/core-schema'
-import { apply, createProject, insert, patch } from '@lumia/editor-core'
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { SECOND, proposal, allClips, readManifest, type MediaAsset, type StoredTemplate } from '@lumia/core-schema'
+import { apply, createProject, insert, patch, replace, saveSceneTemplate, uid } from '@lumia/editor-core'
 import { Mcp } from './mcp'
+import { HindsightMemory } from './memory'
+import { fitColorFingerprint } from './styleScan'
 import type { Studio } from './studio'
 
 test('mounted evidence and semantic tools use read-only context',async()=>{
@@ -99,4 +104,300 @@ test('propose_hyperframe_fx allocates track for actual duration and clamps 60s m
   const maxApplied = apply(ntsc, maxFx)
   const clip = allClips(maxApplied.tracks)[0]
   expect(clip.out).toBeLessThanOrEqual(7200000)
+})
+
+test('unified editor API supports spatial bounds, preview_frame, Hindsight memory, and full v9 multi-track proposals', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'lumia-mcp-v9-'))
+  try {
+    const mcp = new Mcp(root, () => {})
+    mcp.memory = new HindsightMemory(root)
+    mcp.privacy = () => ({ shareTranscript: true, shareSkill: true, shareFrames: true })
+    mcp.captureFrame = async (at) => ({
+      at,
+      width: 640,
+      height: 360,
+      mimeType: 'image/jpeg',
+      base64: 'ZmFrZQ==',
+      dataUrl: 'data:image/jpeg;base64,ZmFrZQ==',
+    })
+
+    const video: MediaAsset = {
+      id: uid(),
+      name: 'intro.mp4',
+      kind: 'video',
+      hasAudio: true,
+      hash: 'a'.repeat(64),
+      sourcePath: 'intro.mp4',
+      width: 1920,
+      height: 1080,
+      durationTicks: 6 * SECOND,
+    }
+    const base = createProject('API 完整能力测试')
+    let p = apply(base, patch(base, '加素材', [{ type: 'addAsset', asset: video }]))
+    mcp.project = p
+
+    // 1. Add video clip + shape + 2D presenter + text + GPU video effect + camera move + chroma key + volume envelope + mask animation + bookmark
+    p = apply(p, proposal.parse(mcp.call('propose_add_clip', { assetId: video.id, at: 0, durationTicks: 2 * SECOND }, p)))
+    p = apply(p, proposal.parse(mcp.call('propose_add_clip', { assetId: video.id, at: 2 * SECOND, durationTicks: 2 * SECOND }, p)))
+    const [clipA, clipB] = p.tracks.main.clips
+    // Move two adjacent clips forward together without splitting into extra tracks
+    p = apply(p, proposal.parse(mcp.call('propose_move', { clipIds: [clipA.id, clipB.id], deltaTicks: SECOND }, p)))
+    expect(p.tracks.main.clips.map((c) => [c.start, c.end])).toEqual([
+      [SECOND, 3 * SECOND],
+      [3 * SECOND, 5 * SECOND],
+    ])
+
+    p = apply(p, proposal.parse(mcp.call('propose_add_track', { kind: 'video' }, p)))
+    expect(p.tracks.overlay.some((t) => t.kind === 'video' && t.keepEmpty)).toBe(true)
+
+    p = apply(p, proposal.parse(mcp.call('propose_video_effect', { type: 'bloom', at: SECOND, durationTicks: 2 * SECOND, intensity: 0.75 }, p)))
+    expect(allClips(p.tracks).some((c) => c.kind === 'effect' && c.fx.type === 'bloom' && c.fx.intensity === 0.75)).toBe(true)
+
+    p = apply(p, proposal.parse(mcp.call('propose_camera_move', { clipId: clipA.id, move: 'push', strength: 1 }, p)))
+    expect(allClips(p.tracks).find((c) => c.id === clipA.id)?.keyframes?.length).toBeGreaterThanOrEqual(2)
+
+    p = apply(p, proposal.parse(mcp.call('propose_chroma_key', {
+      clipId: clipA.id,
+      chromaKey: { enabled: true, color: '#00b140', similarity: 0.25, blend: 0.08 },
+    }, p)))
+    p = apply(p, proposal.parse(mcp.call('propose_volume_envelope', {
+      clipId: clipA.id,
+      volumeKeys: [{ at: 0, value: 1 }, { at: SECOND, value: 0.25 }],
+    }, p)))
+    p = apply(p, proposal.parse(mcp.call('propose_mask', {
+      clipId: clipA.id,
+      mask: { shape: 'circle', radius: 0.6, feather: 0.05 },
+    }, p)))
+    p = apply(p, proposal.parse(mcp.call('propose_mask_keyframes', {
+      clipId: clipA.id,
+      keys: [
+        { at: 0, centerX: 0.3, centerY: 0.5, angle: 0, radius: 0.5, feather: 0.05, aspect: 1 },
+        { at: SECOND, centerX: 0.7, centerY: 0.5, angle: 0, radius: 0.6, feather: 0.05, aspect: 1 },
+      ],
+    }, p)))
+    p = apply(p, proposal.parse(mcp.call('propose_add_shape', {
+      at: SECOND,
+      durationTicks: 2 * SECOND,
+      x: 0.3,
+      y: 0.2,
+      scale: 0.6,
+      presenter: { style: 'cat', expression: 'happy' },
+    }, p)))
+    p = apply(p, proposal.parse(mcp.call('propose_add_text', { at: SECOND, text: '标题叠放检测' }, p)))
+    p = apply(p, proposal.parse(mcp.call('propose_bookmark', { at: 2 * SECOND, note: '高光切点', color: 'green' }, p)))
+    expect(p.bookmarks.some((b) => b.note === '高光切点')).toBe(true)
+
+    // 2. Spatial bounds inspection detects active layers and coordinates accurately
+    const bounds = mcp.call('get_clips_bounds', { at: Math.round(1.5 * SECOND) }, p) as {
+      layers: { clipId: string; kind: string; outOfCanvas: boolean }[]
+    }
+    expect(bounds.layers.map((l) => l.kind)).toEqual(expect.arrayContaining(['video', 'shape', 'text']))
+
+    // 3. preview_frame respects shareFrames privacy toggle
+    const frame = await mcp.call('preview_frame', { at: SECOND }, p) as { dataUrl: string; width: number }
+    expect(frame.dataUrl).toBe('data:image/jpeg;base64,ZmFrZQ==')
+    mcp.privacy = () => ({ shareTranscript: true, shareSkill: true, shareFrames: false })
+    expect(() => mcp.call('preview_frame', { at: SECOND }, p)).toThrow(/画面共享/)
+
+    // 4. Hindsight memory tools work end-to-end through the same unified API
+    await mcp.call('memory_retain', {
+      network: 'opinion',
+      topic: 'subtitle',
+      polarity: 'prefer',
+      content: '字幕统一放在底部并保持简洁白字',
+    }, p)
+    const recalled = await mcp.call('memory_recall', { query: '字幕 位置 白字' }, p) as { content: string }[]
+    expect(recalled.some((m) => m.content.includes('简洁白字'))).toBe(true)
+    const reflection = await mcp.call('memory_reflect', { topic: 'subtitle' }, p) as { activeOpinions: unknown[] }
+    expect(reflection.activeOpinions.length).toBeGreaterThanOrEqual(1)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('pixel color fingerprint fitting and v9 production/style unified API tools work end-to-end', async () => {
+  expect(fitColorFingerprint({ meanLum: 0.48, stdLum: 0.28, meanSat: 0.02, warmth: 0, greenBias: 0, edgeDrop: 0.15 }).preset).toBe('bw')
+  const warmFp = fitColorFingerprint({ meanLum: 0.56, stdLum: 0.25, meanSat: 0.42, warmth: 24, greenBias: -4, edgeDrop: 0.04 })
+  expect(warmFp.preset).toBe('warm')
+  expect(warmFp.temperature).toBeGreaterThan(0.14)
+
+  const mcp = new Mcp('.', () => {})
+  const cam1: MediaAsset = {
+    id: uid(), name: 'cam1.mp4', kind: 'video', hasAudio: true, hash: '1'.repeat(64),
+    sourcePath: 'cam1.mp4', width: 1920, height: 1080, durationTicks: 5 * SECOND,
+  }
+  const cam2: MediaAsset = {
+    id: uid(), name: 'cam2.mp4', kind: 'video', hasAudio: true, hash: '2'.repeat(64),
+    sourcePath: 'cam2.mp4', width: 1920, height: 1080, durationTicks: 5 * SECOND,
+  }
+  const base = createProject('工作台统一API')
+  let p = apply(base, patch(base, '导入', [
+    { type: 'addAsset', asset: cam1 },
+    { type: 'addAsset', asset: cam2 },
+    ...insert(base, cam1, 0),
+    ...insert(base, 'text', 0),
+  ]))
+  const vClip = p.tracks.main.clips[0]
+  if (vClip.kind !== 'video') throw Error('video expected')
+  p = apply(p, patch(p, '人脸轨迹', [
+    replace({ ...vClip, portrait: { smooth: 0.1, light: 0.1, slim: 0, points: [{ at: 0, x: 0.5, y: 0.4, w: 0.2, h: 0.3, confidence: 0.95 }] } }),
+  ]))
+  mcp.project = p
+
+  // Face beauty API
+  const beautified = apply(p, proposal.parse(mcp.call('propose_face_beauty', { clipId: vClip.id, smooth: 0.65, light: 0.35, slim: 0.25 }, p)))
+  const bClip = beautified.tracks.main.clips[0]
+  expect(bClip.kind === 'video' ? bClip.portrait?.smooth : 0).toBe(0.65)
+
+  // Smart packaging API
+  const packaged = proposal.parse(mcp.call('propose_smart_packaging', { limit: 2, source: 'emoji', sound: false, light: true, words: false }, p))
+  const withPack = apply(p, packaged)
+  expect(allClips(withPack.tracks).some((c) => c.kind === 'effect')).toBe(true)
+
+  // Multicam API
+  const multi = proposal.parse(mcp.call('propose_multicam', {
+    assetIds: [cam1.id, cam2.id],
+    autoSync: false,
+    switches: [{ at: 2 * SECOND, assetId: cam2.id }],
+  }, p))
+  const withMulti = apply(p, multi)
+  expect(withMulti.otherScenes.at(-1)?.tracks.main.clips).toHaveLength(2)
+
+  // Template listing, instantiation & batch scene production APIs
+  const savedTpl: StoredTemplate = {
+    id: 'tpl_1',
+    savedAt: new Date().toISOString(),
+    template: saveSceneTemplate(p, '标准口播模板'),
+  }
+  mcp.loadTemplates = async () => [savedTpl]
+  const list = await mcp.call('list_templates', {}, p) as { id: string; textSlots: { id: string }[] }[]
+  expect(list).toHaveLength(1)
+  const appliedTpl = proposal.parse(await mcp.call('propose_apply_template', {
+    templateId: 'tpl_1',
+    sceneName: '新套用场景',
+    texts: { [list[0].textSlots[0].id]: '新文案标题' },
+  }, p))
+  expect(apply(p, appliedTpl).otherScenes.at(-1)?.name).toBe('新套用场景')
+
+  const batched = proposal.parse(await mcp.call('propose_batch_scenes', {
+    templateId: 'tpl_1',
+    copies: ['文案A', '文案B', '文案C'],
+    namePrefix: '批量',
+  }, p))
+  expect(apply(p, batched).otherScenes).toHaveLength(3)
+
+  // Style apply + fidelity evaluation APIs
+  const manifest = readManifest({
+    schemaVersion: 1,
+    id: 'skill_test',
+    name: '暖调风格',
+    version: '1.0.0',
+    summary: '',
+    revision: 1,
+    evidenceIds: [],
+    defaults: { fontFamily: 'OPPO Sans' },
+    profile: {
+      sources: 1, samples: 1, seconds: 10, cutsPerMinute: 20, meanShot: 2.5, manualCount: 0,
+      rules: [{
+        id: 'color-warm', name: '暖调', trigger: 'shot', action: { type: 'color', preset: 'warm', temperature: 0.2 },
+        evidenceIds: [], confidence: 0.9, cooldownMs: 0, maxPerMinute: 90, enabled: true,
+      }],
+    },
+  })
+  mcp.studio = {
+    skills: { attached: manifest, load: async () => ({ manifest, markdown: '', index: [] }) },
+  } as unknown as Studio
+  const beforeScore = await mcp.call('evaluate_style_fidelity', {}, p) as { overallScore: number; gaps: string[] }
+  expect(beforeScore.overallScore).toBeLessThan(80)
+  const styleProp = proposal.parse(await mcp.call('propose_apply_style', { strength: 1 }, p))
+  const styledProj = apply(p, styleProp)
+  const afterScore = await mcp.call('evaluate_style_fidelity', {}, styledProj) as { overallScore: number }
+  expect(afterScore.overallScore).toBeGreaterThan(beforeScore.overallScore)
+})
+
+test('modular MCP registry exposes Phase 3 magnetic, per-property keyframe, pen keyframe and multi-mask APIs', () => {
+  const mcp = new Mcp(tmpdir(), () => {})
+  const specs = mcp.toolSpecs()
+  expect(specs.length).toBeGreaterThanOrEqual(65)
+  const names = new Set(specs.map((s) => s.name))
+  expect(names.has('propose_magnetic_settings')).toBe(true)
+  expect(names.has('propose_magnetic_delete')).toBe(true)
+  expect(names.has('propose_property_keyframe')).toBe(true)
+
+  const base = createProject('阶段三 API')
+  const vAsset: MediaAsset = {
+    id: 'vid_p3',
+    name: 'clip.mp4',
+    kind: 'video',
+    sourcePath: 'clip.mp4',
+    durationTicks: 8 * SECOND,
+    width: 1920,
+    height: 1080,
+    hash: 'd'.repeat(64),
+    hasAudio: true,
+  }
+  let p = apply(base, patch(base, '初始化', [{ type: 'addAsset', asset: vAsset }]))
+  p = apply(p, patch(p, '主轨1', insert(p, vAsset, 0, undefined, 3 * SECOND)))
+  p = apply(p, patch(p, '主轨2', insert(p, vAsset, 3 * SECOND, undefined, 3 * SECOND)))
+  p = apply(p, patch(p, '字幕1', insert(p, 'text', SECOND / 2, undefined, SECOND)))
+  p = apply(p, patch(p, '字幕2', insert(p, 'text', 3 * SECOND + SECOND / 2, undefined, SECOND)))
+  const [m1, m2] = p.tracks.main.clips
+  const [t1, t2] = p.tracks.overlay.flatMap((l) => l.clips)
+
+  // Magnetic settings + unlinked toggle
+  const magCfg = proposal.parse(mcp.call('propose_magnetic_settings', { magnetic: true, unlinkClipIds: [t1.id] }, p))
+  p = apply(p, magCfg)
+  expect(p.settings.magnetic).toBe(true)
+  expect(allClips(p.tracks).find((c) => c.id === t1.id)?.unlinked).toBe(true)
+
+  // Magnetic delete respects unlinked t1 and pulls t2 + m2 left
+  const magDel = proposal.parse(mcp.call('propose_magnetic_delete', { clipIds: [m1.id] }, p))
+  const afterMag = apply(p, magDel)
+  expect(allClips(afterMag.tracks).some((c) => c.id === t1.id)).toBe(true)
+  expect(allClips(afterMag.tracks).find((c) => c.id === t2.id)?.start).toBe(SECOND / 2)
+  expect(afterMag.tracks.main.clips[0].id).toBe(m2.id)
+
+  // Per-property independent keyframes API
+  const kf1 = proposal.parse(mcp.call('propose_property_keyframe', {
+    clipId: m2.id,
+    at: 0,
+    channels: ['opacity'],
+    values: { opacity: 0.2 },
+    easing: 'bezier',
+    handles: [0.1, 0.9],
+  }, p))
+  const withKf1 = apply(p, kf1)
+  const kf2 = proposal.parse(mcp.call('propose_property_keyframe', {
+    clipId: m2.id,
+    at: SECOND,
+    channels: ['scale'],
+    values: { scale: 1.5 },
+  }, withKf1))
+  const withKf2 = apply(withKf1, kf2)
+  const m2After = withKf2.tracks.main.clips.find((c) => c.id === m2.id)!
+  expect(m2After.keyframes?.map((k) => k.channels)).toEqual([['opacity'], ['scale']])
+
+  // Multi-mask boolean + pen path keyframes API
+  const maskProp = proposal.parse(mcp.call('propose_mask', {
+    clipId: m2.id,
+    mask: {
+      shape: 'pen',
+      radius: 0.85,
+      feather: 0.05,
+      points: [[0.1, 0.1], [0.8, 0.1], [0.8, 0.8]],
+      layers: [{ shape: 'circle', combine: 'subtract', centerX: 0.5, centerY: 0.5, radius: 0.2, feather: 0.04 }],
+    },
+  }, p))
+  const withMask = apply(p, maskProp)
+  const penKfProp = proposal.parse(mcp.call('propose_mask_keyframes', {
+    clipId: m2.id,
+    keys: [
+      { at: 0, points: [[0.1, 0.1], [0.8, 0.1], [0.8, 0.8]] },
+      { at: SECOND, points: [[0.2, 0.2], [0.9, 0.2], [0.9, 0.9]] },
+    ],
+  }, withMask))
+  const withPenKf = apply(withMask, penKfProp)
+  const m2Masked = withPenKf.tracks.main.clips.find((c) => c.id === m2.id)!
+  expect(m2Masked.kind === 'video' ? m2Masked.mask?.keys?.length : 0).toBe(2)
+  expect(m2Masked.kind === 'video' ? m2Masked.mask?.layers?.length : 0).toBe(1)
 })

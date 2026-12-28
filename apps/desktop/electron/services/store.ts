@@ -8,6 +8,8 @@ import {
   id,
   migrateProject,
   schemaVersion,
+  storedTemplate,
+  type StoredTemplate,
   type CanvasSize,
   type Project,
   type ProjectSummary,
@@ -15,20 +17,38 @@ import {
   type SnapshotInfo,
 } from '@lumia/core-schema'
 import { createProject } from '@lumia/editor-core'
+import { z } from 'zod'
 
 type LoadedProject = { project: Project; warning?: string; recovery?: RecoveryInfo }
 
-async function atomic(path: string, content: string) {
+const RETRYABLE_RENAME = new Set(['EPERM', 'EBUSY', 'EACCES'])
+
+async function renameWithRetry(from: string, to: string, renameFn: typeof rename = rename) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      await renameFn(from, to)
+      return
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code
+      if (!code || !RETRYABLE_RENAME.has(code) || attempt >= 4) throw error
+      await new Promise((resolve) => setTimeout(resolve, 20 * 2 ** attempt))
+    }
+  }
+}
+
+export async function atomic(path: string, content: string, renameFn: typeof rename = rename) {
   const temp = path + '.' + randomUUID() + '.tmp'
   const handle = await open(temp, 'wx')
+  let closed = false
   try {
     await handle.writeFile(content)
     await handle.sync()
     await handle.close()
-    await rename(temp, path)
+    closed = true
+    await renameWithRetry(temp, path, renameFn)
   } finally {
-    await handle.close()
-    await rm(temp, { force: true })
+    if (!closed) await handle.close().catch(() => {})
+    await rm(temp, { force: true }).catch(() => {})
   }
 }
 
@@ -148,6 +168,34 @@ export class Store {
         if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined
         throw error
       }
+    })
+  }
+
+  loadTemplates(): Promise<StoredTemplate[]> {
+    return this.serialize(async () => {
+      const file = join(this.root, 'templates.json')
+      try {
+        const raw = JSON.parse(await readFile(file, 'utf8'))
+        if (!Array.isArray(raw)) return []
+        const out: StoredTemplate[] = []
+        for (const item of raw) {
+          const parsed = storedTemplate.safeParse(item)
+          if (parsed.success) out.push(parsed.data)
+          if (out.length >= 40) break
+        }
+        return out
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return []
+        return []
+      }
+    })
+  }
+
+  saveTemplates(items: StoredTemplate[]) {
+    return this.serialize(async () => {
+      const valid = z.array(storedTemplate).max(40).parse(items)
+      await mkdir(this.root, { recursive: true })
+      await atomic(join(this.root, 'templates.json'), JSON.stringify(valid))
     })
   }
 

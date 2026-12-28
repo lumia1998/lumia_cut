@@ -277,3 +277,137 @@ test('local voice, WhisperX alignment, Qwen, editable captions, sidecar recovery
     expect(voice.length).toBeGreaterThan(2)
   }finally{await app.close()}
 })
+
+test('built-in AI runs unified API tools, captures live preview_frame, supports selective proposal apply, multi-turn history and Hindsight memory', async ({}, info) => {
+  const dir = info.outputPath('agent-closed-loop')
+  const [video] = await fixtures(dir, 3, 360)
+  const calls: { messages: { role: string; content: unknown }[]; tools?: { function?: { name: string } }[] }[] = []
+  let stage = 0
+  const server = createServer(async (req, res) => {
+    res.setHeader('Content-Type', 'application/json')
+    if (req.url === '/v1/models') {
+      res.end(JSON.stringify({ object: 'list', data: [{ id: 'mock-agent', display_name: 'Mock Agent', owned_by: 'openai', magpie_label: 'Mock Agent' }] }))
+      return
+    }
+    if (req.url === '/v1/models?kind=image' || req.url === '/v1/models?kind=speech') {
+      res.end(JSON.stringify({ object: 'list', data: [] }))
+      return
+    }
+    if (req.url === '/api/hello') {
+      res.end(JSON.stringify({ name: 'magpie', version: '0.10.0' }))
+      return
+    }
+    if (req.url === '/v1/chat/completions') {
+      let body = ''
+      for await (const chunk of req) body += chunk
+      const parsed = JSON.parse(body) as { messages: { role: string; content: unknown }[]; tools?: { function?: { name: string } }[] }
+      calls.push(parsed)
+      stage++
+      if (stage === 1) {
+        res.end(JSON.stringify({
+          choices: [{
+            message: {
+              content: '',
+              tool_calls: [
+                { id: 'c1', type: 'function', function: { name: 'propose_add_text', arguments: JSON.stringify({ at: 0, text: '开场主标题' }) } },
+                { id: 'c2', type: 'function', function: { name: 'propose_video_effect', arguments: JSON.stringify({ type: 'bloom', at: 0, durationTicks: 240000, intensity: 0.7 }) } },
+              ],
+            },
+          }],
+        }))
+        return
+      }
+      if (stage === 2) {
+        res.end(JSON.stringify({
+          choices: [{
+            message: {
+              content: '',
+              tool_calls: [
+                { id: 'c3', type: 'function', function: { name: 'get_clips_bounds', arguments: JSON.stringify({ at: 60000 }) } },
+                { id: 'c4', type: 'function', function: { name: 'preview_frame', arguments: JSON.stringify({ at: 60000, maxWidth: 480 }) } },
+              ],
+            },
+          }],
+        }))
+        return
+      }
+      if (stage === 3) {
+        res.end(JSON.stringify({
+          choices: [{ message: { content: '已完成开场标题与柔光编排，并检查了实时合成画面。' } }],
+        }))
+        return
+      }
+      res.end(JSON.stringify({
+        choices: [{ message: { content: '已记住你的字幕白字偏好，后续自动生效。' } }],
+      }))
+      return
+    }
+    res.statusCode = 404
+    res.end('{}')
+  })
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const addr = server.address()
+  const port = typeof addr === 'object' && addr ? addr.port : 0
+  const profile = join(dir, 'profile')
+  const { app, page } = await launch(profile)
+  try {
+    await loadAssets(app, page, [video])
+    await button(page, '添加 测试 片段.mp4').click()
+    await button(page, 'AI 副驾驶').click()
+    await page.evaluate(async (p) => {
+      const status = await window.lumia.aiStatus(false)
+      await window.lumia.preferences({
+        ...status.settings,
+        provider: 'magpie',
+        protocol: 'chat-completions',
+        endpoint: `http://127.0.0.1:${p}`,
+        model: 'mock-agent',
+        shareTranscript: true,
+        shareSkill: true,
+        shareFrames: true,
+      })
+    }, port)
+
+    // Turn 1: built-in AI calls unified tools + live Electron preview_frame capture
+    await page.getByLabel('剪辑指令').fill('帮我策划开场标题和柔光氛围，并自检画面构图')
+    await button(page, '发送').click()
+    await expect(page.locator('.review')).toBeVisible({ timeout: 20000 })
+    await expect(page.getByText('已完成开场标题与柔光编排')).toBeVisible({ timeout: 20000 })
+
+    // Verify step 3 received real captured JPEG frame from Electron preview
+    expect(calls).toHaveLength(3)
+    const toolNames = (calls[0].tools ?? []).map((t) => t.function?.name)
+    expect(toolNames).toEqual(expect.arrayContaining(['get_clips_bounds', 'preview_frame', 'memory_recall', 'propose_video_effect', 'propose_camera_move', 'propose_add_clip']))
+    const visionTurn = calls[2].messages.at(-1)
+    expect(visionTurn?.role).toBe('user')
+    expect(Array.isArray(visionTurn?.content)).toBe(true)
+    const imgPart = (visionTurn?.content as { type: string; image_url?: { url: string } }[]).find((part) => part.type === 'image_url')
+    expect(imgPart?.image_url?.url).toMatch(/^data:image\/jpeg;base64,[A-Za-z0-9+/=]{100,}$/)
+
+    // Selective proposal acceptance: uncheck group 2 (bloom effect), apply only group 1 (title)
+    await page.getByLabel('选择修改项 2').uncheck()
+    await button(page, '接受已选 (1/2)').click()
+    await button(page, '确认应用已选 (1/2)').click()
+    await expect(page.locator('.clip.text')).toHaveCount(1)
+    await expect(page.locator('.clip.effect')).toHaveCount(0)
+    await button(page, '拒绝').click()
+
+    // Turn 2: verify multi-turn conversation history + Hindsight memory persistence & recall
+    await page.getByLabel('剪辑指令').fill('记住以后字幕不要用黄色，改为简洁白字')
+    await button(page, '发送').click()
+    await expect(page.getByText('已记住你的字幕白字偏好')).toBeVisible({ timeout: 15000 })
+    expect(calls).toHaveLength(4)
+    const turn2 = calls[3]
+    // Multi-turn history carries Turn 1 user & assistant messages into Turn 2
+    expect(turn2.messages.some((m) => m.role === 'user' && String(m.content).includes('帮我策划开场标题'))).toBe(true)
+    expect(turn2.messages.some((m) => m.role === 'assistant' && String(m.content).includes('已完成开场标题与柔光编排'))).toBe(true)
+    // System prompt recalls Hindsight experience from Turn 1 partial/rejected feedback
+    expect(String(turn2.messages[0].content)).toContain('Hindsight')
+
+    // Verify creator memory bank persisted atomically on disk
+    await expect.poll(async () => readFile(join(profile, 'lumiacut', 'memory', 'creator.json'), 'utf8').catch(() => '')).toContain('简洁白字')
+  } finally {
+    await app.close()
+    await new Promise<void>((resolve) => server.close(() => resolve()))
+  }
+})
