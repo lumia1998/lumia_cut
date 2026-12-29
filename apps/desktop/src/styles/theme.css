@@ -295,6 +295,8 @@ body.resizing-y * {
   height: 27px;
   flex-shrink: 0;
   border-radius: 22%;
+  outline: var(--line);
+  outline-offset: -1px;
 }
 .topbar input.project-name {
   width: clamp(84px, 9vw, 150px);
@@ -1120,10 +1122,6 @@ option {
   width: 88px;
   height: 88px;
   background: radial-gradient(var(--teal-4), transparent 70%);
-}
-.logo.large {
-  width: 41px;
-  height: 41px;
 }
 .ai h3 {
   font-size: 14px;

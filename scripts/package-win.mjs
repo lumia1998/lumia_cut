@@ -8,8 +8,10 @@ import electron from 'electron'
 import { Data, NtExecutable, NtExecutableResource, Resource } from 'resedit'
 
 if (process.platform !== 'win32' || process.arch !== 'x64') throw Error('请在 Windows x64 上构建')
+const appName = 'LumiaCut'
+const exeName = appName + '.exe'
 const dir = resolve(process.env.LUMIA_RELEASE_DIR || 'release')
-const target = join(dir, 'LumiaCut')
+const target = join(dir, appName)
 await mkdir(dir, { recursive: true })
 const stage = await mkdtemp(join(dir, '.build-'))
 const previous = join(dir, '.old-' + randomUUID())
@@ -17,7 +19,7 @@ const marker = 'resources/app/package.json'
 const pkg = JSON.parse(await readFile('apps/desktop/package.json', 'utf8'))
 let rotated = false
 
-async function embedAppIcon(executablePath) {
+async function embedAppResources(executablePath) {
   const executable = NtExecutable.from(await readFile(executablePath))
   const resources = NtExecutableResource.from(executable)
   const [group] = Resource.IconGroupEntry.fromEntries(resources.entries)
@@ -29,6 +31,28 @@ async function embedAppIcon(executablePath) {
     group.lang,
     icon.icons.map((item) => item.data),
   )
+
+  const versions = Resource.VersionInfo.fromEntries(resources.entries)
+  if (!versions.length) throw Error('缺少 Electron 版本信息资源')
+  // Windows 的固定版本字段只接受数字，显示字段保留完整的包版本号。
+  const numericVersion = pkg.version.split(/[+-]/, 1)[0]
+  for (const info of versions) {
+    info.setFileVersion(numericVersion)
+    info.setProductVersion(numericVersion)
+    for (const language of info.getAllLanguagesForStringValues()) {
+      info.setStringValues(language, {
+        CompanyName: appName,
+        ProductName: appName,
+        FileDescription: appName,
+        InternalName: exeName,
+        OriginalFilename: exeName,
+        FileVersion: pkg.version,
+        ProductVersion: pkg.version,
+      })
+      info.removeStringValue(language, 'LegalCopyright')
+    }
+    info.outputToResourceEntries(resources.entries)
+  }
   resources.outputResource(executable)
   await writeFile(executablePath, new Uint8Array(executable.generate()))
 }
@@ -178,8 +202,8 @@ try {
     recursive: true,
     filter: (file) => !file.endsWith('default_app.asar'),
   })
-  await rename(join(stage, 'electron.exe'), join(stage, 'LumiaCut.exe'))
-  await embedAppIcon(join(stage, 'LumiaCut.exe'))
+  await rename(join(stage, 'electron.exe'), join(stage, exeName))
+  await embedAppResources(join(stage, exeName))
   const app = join(stage, 'resources/app')
   await cp('apps/desktop/out', join(app, 'out'), { recursive: true })
   await cp('apps/desktop/assets', join(app, 'assets'), { recursive: true })
@@ -194,11 +218,11 @@ try {
   await bundleSidecar(stage)
   await writeFile(
     join(stage, marker),
-    JSON.stringify({ name: 'LumiaCut', version: pkg.version, main: pkg.main }),
+    JSON.stringify({ name: appName, version: pkg.version, main: pkg.main }),
   )
   try {
     const current = JSON.parse(await readFile(join(target, marker), 'utf8'))
-    if (current.name !== 'LumiaCut') throw Error('输出目录被占用')
+    if (current.name !== appName) throw Error('输出目录被占用')
     await rename(target, previous)
     rotated = true
   } catch (error) {
@@ -211,7 +235,7 @@ try {
     throw error
   }
   if (rotated) await rm(previous, { recursive: true, force: true })
-  console.log(join(target, 'LumiaCut.exe'))
+  console.log(join(target, exeName))
 } finally {
   await rm(stage, { recursive: true, force: true })
 }

@@ -2,7 +2,7 @@ import js from '@eslint/js'
 import ts from 'typescript-eslint'
 
 export default ts.config(
-  { ignores: ['**/out/**', 'test-results/**'] },
+  { ignores: ['**/out/**', '**/.venv/**', 'release/**', 'test-results/**'] },
   js.configs.recommended,
   ...ts.configs.recommended,
   {

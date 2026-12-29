@@ -26,6 +26,11 @@ test('visual screenshot regression covers all 16 major surfaces and states witho
   }
 
   await page.setViewportSize({ width: 1440, height: 900 })
+  const logo = page.locator('.brand img.logo')
+  await expect(logo).toBeVisible()
+  await logo.evaluate((img: HTMLImageElement) => img.decode())
+  const favicon = await page.locator('link[rel="icon"]').evaluate((link: HTMLLinkElement) => link.href)
+  await expect(logo).toHaveJSProperty('currentSrc', favicon)
   await snap('01-empty-editor', '.library')
 
   await loadAssets(app, page, files)

@@ -154,8 +154,8 @@ export function Waveform({ peaks }: { peaks: number[] }) {
 }
 const logoUrl = new URL('../lumiacut.png', import.meta.url).href
 
-export function Logo({ large = false }: { large?: boolean }) {
-  return <img className={large ? 'logo large' : 'logo'} src={logoUrl} alt="" draggable={false} />
+export function Logo() {
+  return <img className="logo" src={logoUrl} alt="" draggable={false} />
 }
 export function MediaArt() {
   return (

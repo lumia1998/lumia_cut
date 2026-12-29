@@ -1,6 +1,6 @@
 # LumiaCut
 
-Windows x64 本地视频剪辑客户端。本轮 v9 修订版从 `release\v9-revision\LumiaCut\LumiaCut.exe` 启动。自行打包时默认输出到 `release\LumiaCut\LumiaCut.exe`。移动程序时请复制整个 `LumiaCut` 目录。程序从本地载入界面、OPPO Sans 4.0、FFmpeg 和 FFprobe。
+Windows x64 本地视频剪辑客户端。默认从 `release\LumiaCut\LumiaCut.exe` 启动。移动程序时请复制整个 `LumiaCut` 目录。程序从本地载入界面、OPPO Sans 4.0、FFmpeg 和 FFprobe。
 
 [查看 v9 修订说明](docs/v9-update.md) · [查看 v9 工作流、验收结果与已知限制](docs/v9.md) · [下载本地模型与选择显卡](docs/models.md) · [查看 Concat 的 50 项操作对照与成片实测](docs/concat-comparison.md)
 
@@ -117,7 +117,7 @@ pnpm dev
 | `pnpm test:e2e` | 用隔离目录启动 Electron 进行离线测试 |
 | `pnpm bench` | 测量 1080p 和 720p 预览与硬件导出。[远程桌面帧率诊断和复测方法](scripts/bench/RESULTS.md) |
 
-打包后设置环境变量 `LUMIA_PACKAGED=1`，再运行 `pnpm exec playwright test`，可直接测试发布目录中的 EXE。复测本轮修订版时同时设置 `LUMIA_RELEASE_DIR=release/v9-revision`。测试使用独立的 `--user-data-dir`。开发时 Vite 只在本机回环地址提供热更新，发布版本直接读取本地文件，内容安全策略为 `connect-src 'none'`。
+打包后设置环境变量 `LUMIA_PACKAGED=1`，再运行 `pnpm exec playwright test`，可直接测试发布目录中的 EXE。若打包时指定了 `LUMIA_RELEASE_DIR`，测试时使用相同的目录。测试使用独立的 `--user-data-dir`。开发时 Vite 只在本机回环地址提供热更新，发布版本直接读取本地文件，内容安全策略为 `connect-src 'none'`。
 
 ## 数据和进程边界
 
