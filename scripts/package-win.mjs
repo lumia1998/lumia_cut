@@ -5,6 +5,7 @@ import { dirname, join, relative, resolve } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { execFileSync } from 'node:child_process'
 import electron from 'electron'
+import { Data, NtExecutable, NtExecutableResource, Resource } from 'resedit'
 
 if (process.platform !== 'win32' || process.arch !== 'x64') throw Error('请在 Windows x64 上构建')
 const dir = resolve(process.env.LUMIA_RELEASE_DIR || 'release')
@@ -15,6 +16,22 @@ const previous = join(dir, '.old-' + randomUUID())
 const marker = 'resources/app/package.json'
 const pkg = JSON.parse(await readFile('apps/desktop/package.json', 'utf8'))
 let rotated = false
+
+async function embedAppIcon(executablePath) {
+  const executable = NtExecutable.from(await readFile(executablePath))
+  const resources = NtExecutableResource.from(executable)
+  const [group] = Resource.IconGroupEntry.fromEntries(resources.entries)
+  const icon = Data.IconFile.from(await readFile('apps/desktop/assets/lumiacut.ico'))
+  if (!group || !icon.icons.length) throw Error('缺少应用图标或 Electron 图标资源组')
+  Resource.IconGroupEntry.replaceIconsForResource(
+    resources.entries,
+    group.id,
+    group.lang,
+    icon.icons.map((item) => item.data),
+  )
+  resources.outputResource(executable)
+  await writeFile(executablePath, new Uint8Array(executable.generate()))
+}
 
 function packageRoot(entryPath, pkgName) {
   let current = dirname(realpathSync(entryPath))
@@ -162,6 +179,7 @@ try {
     filter: (file) => !file.endsWith('default_app.asar'),
   })
   await rename(join(stage, 'electron.exe'), join(stage, 'LumiaCut.exe'))
+  await embedAppIcon(join(stage, 'LumiaCut.exe'))
   const app = join(stage, 'resources/app')
   await cp('apps/desktop/out', join(app, 'out'), { recursive: true })
   await cp('apps/desktop/assets', join(app, 'assets'), { recursive: true })

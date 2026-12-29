@@ -1897,6 +1897,7 @@ async function run() {
     paintWhenInitiallyHidden: true,
     backgroundColor: '#111113',
     title: 'LumiaCut',
+    icon: join(app.getAppPath(), 'assets/lumiacut.ico'),
     autoHideMenuBar: true,
     webPreferences: {
       preload: join(__dirname, '../preload/index.js'),

@@ -152,31 +152,10 @@ export function Waveform({ peaks }: { peaks: number[] }) {
     </svg>
   )
 }
+const logoUrl = new URL('../lumiacut.png', import.meta.url).href
+
 export function Logo({ large = false }: { large?: boolean }) {
-  return (
-    <svg className={large ? 'logo large' : 'logo'} viewBox="0 0 40 40" fill="none" aria-hidden>
-      <defs>
-        <linearGradient
-          id={large ? 'large-mint' : 'mint'}
-          x1="5"
-          y1="4"
-          x2="31"
-          y2="37"
-          gradientUnits="userSpaceOnUse"
-        >
-          <stop stopColor="var(--mint-12)" />
-          <stop offset=".52" stopColor="var(--mint-9)" />
-          <stop offset="1" stopColor="var(--teal-10)" />
-        </linearGradient>
-      </defs>
-      <path
-        fill={'url(#' + (large ? 'large-mint' : 'mint') + ')'}
-        d="M15 3h10L13 25h15l-6 11H6c-3.5 0-5-3-3.4-6L15 3Z"
-      />
-      <path fill="var(--teal-9)" d="M28 5h9L27 22H18z" />
-      <path fill="var(--mint-11)" d="M30.8 25H39L33 36h-8.5z" />
-    </svg>
-  )
+  return <img className={large ? 'logo large' : 'logo'} src={logoUrl} alt="" draggable={false} />
 }
 export function MediaArt() {
   return (

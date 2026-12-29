@@ -293,6 +293,8 @@ body.resizing-y * {
 .logo {
   width: 27px;
   height: 27px;
+  flex-shrink: 0;
+  border-radius: 22%;
 }
 .topbar input.project-name {
   width: clamp(84px, 9vw, 150px);
