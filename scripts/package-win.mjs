@@ -13,6 +13,7 @@ const exeName = appName + '.exe'
 const dir = resolve(process.env.LUMIA_RELEASE_DIR || 'release')
 const target = join(dir, appName)
 const pkg = JSON.parse(await readFile('apps/desktop/package.json', 'utf8'))
+const appVersion = process.env.LUMIA_APP_VERSION?.trim() || pkg.version
 await mkdir(dir, { recursive: true })
 const stage = await mkdtemp(join(dir, '.build-'))
 const previous = join(dir, '.old-' + randomUUID())
@@ -35,7 +36,7 @@ async function embedAppResources(executablePath) {
   const versions = Resource.VersionInfo.fromEntries(resources.entries)
   if (!versions.length) throw Error('缺少 Electron 版本信息资源')
   // Windows 的固定版本字段只接受数字，显示字段保留完整的包版本号。
-  const numericVersion = pkg.version.split(/[+-]/, 1)[0]
+  const numericVersion = appVersion.split(/[+-]/, 1)[0]
   for (const info of versions) {
     info.setFileVersion(numericVersion)
     info.setProductVersion(numericVersion)
@@ -46,8 +47,8 @@ async function embedAppResources(executablePath) {
         FileDescription: appName,
         InternalName: exeName,
         OriginalFilename: exeName,
-        FileVersion: pkg.version,
-        ProductVersion: pkg.version,
+        FileVersion: appVersion,
+        ProductVersion: appVersion,
       })
       info.removeStringValue(language, 'LegalCopyright')
       info.removeStringValue(language, 'SquirrelAwareVersion')
@@ -220,7 +221,7 @@ try {
   await bundleSidecar(stage)
   await writeFile(
     join(stage, marker),
-    JSON.stringify({ name: appName, version: pkg.version, main: pkg.main }),
+    JSON.stringify({ name: appName, version: appVersion, main: pkg.main }),
   )
   try {
     const current = JSON.parse(await readFile(join(target, marker), 'utf8'))

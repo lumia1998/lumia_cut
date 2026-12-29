@@ -1,0 +1,228 @@
+name: Release Windows Installer
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version without leading v (e.g. 0.0.1)'
+        required: true
+        default: '0.0.1'
+        type: string
+      prerelease:
+        description: 'Mark GitHub Release as pre-release'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-win-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-installer:
+    name: Build Windows x64 Installer
+    runs-on: windows-latest
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release version and disk space
+        run: |
+          if ("${{ github.event_name }}" -eq "push") {
+            $tag = "${{ github.ref_name }}"
+            $version = $tag -replace '^v', ''
+            $isPrerelease = if ($version -match '-') { 'true' } else { 'false' }
+          } else {
+            $raw = "${{ github.event.inputs.version }}".Trim()
+            $version = $raw -replace '^v', ''
+            $tag = "v$version"
+            $isPrerelease = "${{ github.event.inputs.prerelease }}".ToLowerInvariant()
+          }
+          $baseNumeric = ($version -split '[+-]', 2)[0]
+          if ($baseNumeric -notmatch '^\d+\.\d+\.\d+(\.\d+)?$') {
+            throw "Invalid release version '$version'. Expected semver such as 0.0.1."
+          }
+          $parts = $baseNumeric.Split('.')
+          $numericVersion = if ($parts.Length -eq 3) { "$baseNumeric.0" } else { $baseNumeric }
+          "RELEASE_TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "RELEASE_VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "NUMERIC_VERSION=$numericVersion" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "IS_PRERELEASE=$isPrerelease" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "Release tag: $tag | version: $version | numeric: $numericVersion | prerelease: $isPrerelease"
+          Get-PSDrive -PSProvider FileSystem | Select-Object Name, @{N='FreeGB';E={[math]::Round($_.Free/1GB, 2)}} | Format-Table
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: pnpm
+
+      - name: Setup uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: false
+
+      - name: Install Node.js dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Download and verify FFmpeg / FFprobe
+        run: pnpm setup:media
+
+      - name: Setup Python AI sidecar environment
+        env:
+          PYTHONUTF8: '1'
+          PYTHONIOENCODING: utf-8
+        run: |
+          pnpm sidecar:setup
+          uv cache clean
+
+      - name: Run typecheck, lint, unit tests, and Python tests
+        env:
+          PYTHONUTF8: '1'
+          PYTHONIOENCODING: utf-8
+        run: |
+          pnpm typecheck
+          pnpm lint
+          pnpm test
+          uv run --frozen --directory services/ai-sidecar python -m pytest -q
+
+      - name: Build desktop application
+        run: pnpm build
+
+      - name: Package portable Windows directory
+        env:
+          LUMIA_APP_VERSION: ${{ env.RELEASE_VERSION }}
+          LUMIA_RELEASE_DIR: release
+          PYTHONUTF8: '1'
+          PYTHONIOENCODING: utf-8
+        run: |
+          node scripts/package-win.mjs
+          $exe = Join-Path (Get-Location) 'release\LumiaCut\LumiaCut.exe'
+          if (!(Test-Path $exe)) { throw "Missing packaged executable: $exe" }
+          $info = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($exe)
+          Write-Host "Packaged EXE -> ProductName=$($info.ProductName) FileVersion=$($info.FileVersion) OriginalFilename=$($info.OriginalFilename)"
+          if ($info.ProductName -ne 'LumiaCut') { throw "Unexpected ProductName: $($info.ProductName)" }
+          if ($info.FileVersion -ne $env:RELEASE_VERSION) { throw "Unexpected FileVersion: $($info.FileVersion)" }
+          node --input-type=module -e "import {readFile} from 'node:fs/promises';import {NtExecutable,NtExecutableResource,Resource} from 'resedit';const exe=NtExecutable.from(await readFile('release/LumiaCut/LumiaCut.exe'),{ignoreCert:true});const res=NtExecutableResource.from(exe);const groups=Resource.IconGroupEntry.fromEntries(res.entries);const [v]=Resource.VersionInfo.fromEntries(res.entries);const vals=v.getStringValues(v.getAllLanguagesForStringValues()[0]);if(groups[0]?.icons.length!==14)throw Error('Expected 14 icon entries');if('SquirrelAwareVersion' in vals||'LegalCopyright' in vals)throw Error('Unexpected Electron VersionInfo strings remain');console.log('PE verification passed:', {iconCount:groups[0].icons.length, vals});"
+
+      - name: Reclaim disk space before installer compression
+        run: |
+          Remove-Item -Recurse -Force -ErrorAction SilentlyContinue services/ai-sidecar/.venv, vendor/bin, node_modules
+          Get-PSDrive -PSProvider FileSystem | Select-Object Name, @{N='FreeGB';E={[math]::Round($_.Free/1GB, 2)}} | Format-Table
+
+      - name: Compile Inno Setup Windows installer
+        run: |
+          $iscc = @(
+            'C:\Program Files (x86)\Inno Setup 6\ISCC.exe',
+            'C:\Program Files\Inno Setup 6\ISCC.exe'
+          ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $iscc) {
+            $cmd = Get-Command iscc -ErrorAction SilentlyContinue
+            if ($cmd) { $iscc = $cmd.Source }
+          }
+          if (-not $iscc) {
+            Write-Host "Inno Setup 6 not preinstalled, installing via Chocolatey..."
+            choco install innosetup -y --no-progress
+            $iscc = @(
+              'C:\Program Files (x86)\Inno Setup 6\ISCC.exe',
+              'C:\Program Files\Inno Setup 6\ISCC.exe'
+            ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+          }
+          if (-not $iscc) { throw "Unable to locate Inno Setup compiler (ISCC.exe)" }
+          Write-Host "Using ISCC: $iscc"
+          $innoDir = Split-Path -Parent $iscc
+          $repoRoot = (Get-Location).Path
+          $sourceDir = Join-Path $repoRoot 'release\LumiaCut'
+          $outputDir = Join-Path $repoRoot 'release\installer'
+          New-Item -ItemType Directory -Force -Path $outputDir | Out-Null
+
+          $isccArgs = @(
+            "/DMyAppVersion=$($env:RELEASE_VERSION)",
+            "/DMyNumericVersion=$($env:NUMERIC_VERSION)",
+            "/DMyRepoRoot=$repoRoot",
+            "/DMySourceDir=$sourceDir",
+            "/DMyOutputDir=$outputDir"
+          )
+          if (Test-Path (Join-Path $innoDir 'Languages\ChineseSimplified.isl')) {
+            $isccArgs += '/DHasChineseIsl=1'
+          }
+          $isccArgs += (Join-Path $repoRoot 'scripts\installer.iss')
+
+          & $iscc @isccArgs
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
+
+          $installerName = "LumiaCut-$($env:RELEASE_VERSION)-win-x64-Setup.exe"
+          $installerPath = Join-Path $outputDir $installerName
+          if (!(Test-Path $installerPath)) { throw "Expected installer not found: $installerPath" }
+          $file = Get-Item $installerPath
+          $sizeMB = [math]::Round($file.Length / 1MB, 2)
+          Write-Host "Built installer: $installerName ($sizeMB MB, $($file.Length) bytes)"
+          if ($file.Length -ge 2147483648) {
+            throw "Installer exceeds GitHub Releases 2 GiB per-file limit ($($file.Length) bytes)."
+          }
+
+          $hash = (Get-FileHash -Path $installerPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $installerName" | Out-File -FilePath (Join-Path $outputDir 'SHA256SUMS.txt') -Encoding ascii
+          "INSTALLER_NAME=$installerName" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "INSTALLER_PATH=$installerPath" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "INSTALLER_SIZE_MB=$sizeMB" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "INSTALLER_SHA256=$hash" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $notesPath = Join-Path (Get-Location) 'release\installer\RELEASE_NOTES.md'
+          $checksumPath = Join-Path (Get-Location) 'release\installer\SHA256SUMS.txt'
+          @"
+          ## LumiaCut $($env:RELEASE_TAG)（Windows x64 安装版）
+
+          ### 下载与安装
+          1. 下载下方安装包 ``$($env:INSTALLER_NAME)``（约 $($env:INSTALLER_SIZE_MB) MB）。
+          2. 运行安装向导，可默认安装到当前用户目录（无需管理员权限）或自定义目录，支持创建桌面与开始菜单快捷方式。
+          3. 安装包已内置 Electron 运行时、OPPO Sans 4.0 字体、FFmpeg 9.0 / FFprobe、HyperFrames 动效运行时与 Python 本地 AI 推理运行库；本地 AI 模型权重可在应用内「AI 设置 → 本地模型」按需下载与迁移。
+
+          ### 校验信息（SHA-256）
+          ``````text
+          $($env:INSTALLER_SHA256)  $($env:INSTALLER_NAME)
+          ``````
+
+          - 提交基准：``${{ github.sha }}``
+          - 完整使用教程见 [README](https://github.com/${{ github.repository }}/blob/$($env:RELEASE_TAG)/README.md)
+          - 本地模型下载与显卡说明见 [docs/models.md](https://github.com/${{ github.repository }}/blob/$($env:RELEASE_TAG)/docs/models.md)
+          "@ | Out-File -FilePath $notesPath -Encoding utf8
+
+          gh release view $env:RELEASE_TAG *> $null
+          $exists = ($LASTEXITCODE -eq 0)
+          if ($exists) {
+            gh release upload $env:RELEASE_TAG $env:INSTALLER_PATH $checksumPath --clobber
+            if ($LASTEXITCODE -ne 0) { throw "gh release upload failed" }
+            $editArgs = @('release', 'edit', $env:RELEASE_TAG, '--title', "LumiaCut $($env:RELEASE_TAG)", '--notes-file', $notesPath)
+            if ($env:IS_PRERELEASE -eq 'true') { $editArgs += '--prerelease' }
+            gh @editArgs
+            if ($LASTEXITCODE -ne 0) { throw "gh release edit failed" }
+          } else {
+            $createArgs = @(
+              'release', 'create', $env:RELEASE_TAG,
+              $env:INSTALLER_PATH, $checksumPath,
+              '--title', "LumiaCut $($env:RELEASE_TAG)",
+              '--notes-file', $notesPath,
+              '--target', "${{ github.sha }}"
+            )
+            if ($env:IS_PRERELEASE -eq 'true') { $createArgs += '--prerelease' }
+            gh @createArgs
+            if ($LASTEXITCODE -ne 0) { throw "gh release create failed" }
+          }
