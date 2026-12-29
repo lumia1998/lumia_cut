@@ -178,6 +178,58 @@ def auto_reframe(job, payload):
     return {'keyframes': kfs}
 
 
+def _smooth_len(n: int) -> int:
+    """Return smallest 2^a * 3^b * 5^c >= n for fast NumPy pocketfft."""
+    if n <= 8:
+        return n
+    best = 1 << (n - 1).bit_length()
+    p5 = 1
+    while p5 < best:
+        p35 = p5
+        while p35 < best:
+            v = p35
+            while v < n:
+                v <<= 1
+            if v < best:
+                best = v
+            p35 *= 3
+        p5 *= 5
+    return best
+
+
+def _ncc_score_map(region: np.ndarray, t_zero: np.ndarray, t_norm: float) -> np.ndarray:
+    """Compute exact zero-mean normalized cross-correlation for all valid (dy, dx) positions."""
+    th, tw = t_zero.shape
+    h, w = region.shape
+    ry, rx = h - th + 1, w - tw + 1
+    n = float(th * tw)
+
+    # 2D integral images in float64 give exact local sums and sums of squares in O(H*W).
+    ii = np.zeros((h + 1, w + 1), dtype=np.float64)
+    ii2 = np.zeros((h + 1, w + 1), dtype=np.float64)
+    ii[1:, 1:] = region
+    np.square(ii[1:, 1:], out=ii2[1:, 1:])
+    np.cumsum(ii, axis=0, out=ii)
+    np.cumsum(ii, axis=1, out=ii)
+    np.cumsum(ii2, axis=0, out=ii2)
+    np.cumsum(ii2, axis=1, out=ii2)
+
+    sum_c = ii[th:, tw:] - ii[:-th, tw:] - ii[th:, :-tw] + ii[:-th, :-tw]
+    sum_c2 = ii2[th:, tw:] - ii2[:-th, tw:] - ii2[th:, :-tw] + ii2[:-th, :-tw]
+    var_sum = np.maximum(0.0, sum_c2 - (sum_c * sum_c) / n)
+    denom = np.sqrt(var_sum) * t_norm
+
+    # Since sum(t_zero) == 0, sum((C - mean(C)) * t_zero) == sum(C * t_zero) computed via FFT.
+    fh = _smooth_len(h)
+    fw = _smooth_len(w)
+    dot_full = np.fft.irfft2(
+        np.fft.rfft2(region, s=(fh, fw)) * np.fft.rfft2(t_zero[::-1, ::-1], s=(fh, fw)),
+        s=(fh, fw),
+    )
+    dot = dot_full[th - 1 : th - 1 + ry, tw - 1 : tw - 1 + rx]
+    return np.where(denom > 1e-5, dot / np.where(denom > 1e-5, denom, 1.0), -1.0)
+
+
 def track_template_frames(frames_gray: list[np.ndarray], box: dict, sample_fps: float, duration_ticks: int) -> list[dict]:
     """Track a normalized box {x, y, w, h} across grayscale frames using zero-mean NCC."""
     if not frames_gray:
@@ -214,28 +266,26 @@ def track_template_frames(frames_gray: list[np.ndarray], box: dict, sample_fps: 
             ys.append(cur_y / h)
             continue
 
-        # Stride-2 coarse search then pixel refine around best match (very fast in pure numpy!)
-        best_score = -1e9
-        best_dx, best_dy = 0, 0
-        ry, rx = region.shape[0] - th + 1, region.shape[1] - tw + 1
-        for dy in range(0, ry, 2):
-            for dx in range(0, rx, 2):
-                cand = region[dy : dy + th, dx : dx + tw]
-                cz = cand - cand.mean()
-                denom = float(np.linalg.norm(cz)) * t_norm
-                score = float((cz * t_zero).sum() / denom) if denom > 1e-5 else -1.0
-                if score > best_score:
-                    best_score = score
-                    best_dx, best_dy = dx, dy
-        for dy in range(max(0, best_dy - 2), min(ry, best_dy + 3)):
-            for dx in range(max(0, best_dx - 2), min(rx, best_dx + 3)):
-                cand = region[dy : dy + th, dx : dx + tw]
-                cz = cand - cand.mean()
-                denom = float(np.linalg.norm(cz)) * t_norm
-                score = float((cz * t_zero).sum() / denom) if denom > 1e-5 else -1.0
-                if score > best_score:
-                    best_score = score
-                    best_dx, best_dy = dx, dy
+        scores = _ncc_score_map(region, t_zero, t_norm)
+        ry, rx = scores.shape
+        # Preserve exact coarse stride-2 + local ±2 pixel refinement and row-major tie-breaking.
+        coarse = scores[::2, ::2]
+        c_idx = int(np.argmax(coarse))
+        c_cols = coarse.shape[1]
+        best_dy = (c_idx // c_cols) * 2
+        best_dx = (c_idx % c_cols) * 2
+        best_score = float(coarse.flat[c_idx])
+
+        fy1, fy2 = max(0, best_dy - 2), min(ry, best_dy + 3)
+        fx1, fx2 = max(0, best_dx - 2), min(rx, best_dx + 3)
+        fine = scores[fy1:fy2, fx1:fx2]
+        f_idx = int(np.argmax(fine))
+        f_score = float(fine.flat[f_idx])
+        if f_score > best_score:
+            f_cols = fine.shape[1]
+            best_score = f_score
+            best_dy = fy1 + (f_idx // f_cols)
+            best_dx = fx1 + (f_idx % f_cols)
 
         if best_score > 0.35:
             cur_x = sx1 + best_dx + tw // 2

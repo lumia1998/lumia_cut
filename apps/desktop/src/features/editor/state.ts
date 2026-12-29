@@ -3,10 +3,12 @@ import { renderLayers } from './graphics'
 import {
   History,
   bubbleStyle,
+  clipById,
   cut,
   dropAssets,
   duplicate,
   fitLocalCurves,
+  freezeProject,
   insert,
   apply,
   patch,
@@ -17,12 +19,12 @@ import {
   sourceTick,
   splitClipAtSourceTicks,
   subtitleStyle,
+  timelineDuration as duration,
   uid,
   type DropSpot,
 } from '@lumia/editor-core'
 import {
   allClips,
-  duration,
   frame,
   isAdjustmentLayer,
   isGpuTransition,
@@ -254,7 +256,7 @@ function resetPersistence(result: OpenedProject) {
   restoreQueue(result, notify)
   clearTimeout(timer)
   clearTimeout(checkpointTimer)
-  history = new History(result.project)
+  history = new History(freezeProject(result.project))
   saved = result.project.revision
   important = false
   pending = Promise.resolve(true)
@@ -432,7 +434,8 @@ function publish(project: Project, selected = state().selected) {
     project = { ...project, revision: recovery.project.revision + 1 }
     history.current = project
   }
-  const ids = new Set(allClips(project.tracks).map((c) => c.id))
+  freezeProject(project)
+  const ids = clipById(project.tracks)
   const selection = selected.filter((id) => ids.has(id))
   const changeScene = project.sceneId !== state().project.sceneId
   set({
@@ -485,11 +488,11 @@ export function acceptAgent(change: PatchProposal) {
   set({ panel: 'ai' })
 }
 export function seek(tick: number, pause = true) {
-  const { project } = state()
-  set({
-    tick: snapFrame(Math.min(tick, 86400 * 120000), project.fps),
-    ...(pause ? { playing: false } : {}),
-  })
+  const current = state()
+  const next = snapFrame(Math.min(tick, 86400 * 120000), current.project.fps)
+  const playing = !pause && current.playing
+  if (current.tick === next && current.playing === playing) return
+  set({ tick: next, playing })
 }
 export function toggle() {
   const { project, tick, playing } = state()
@@ -499,6 +502,18 @@ export function toggle() {
 export function choose(ids: string[]) {
   set({ selected: ids, ...(ids.length ? { panel: 'properties' as const } : {}) })
 }
+
+// A selection is replaced as a unit. Share its lookup table across visible segments.
+const selections = new WeakMap<string[], ReadonlySet<string>>()
+export function selectionIds(ids: string[]): ReadonlySet<string> {
+  let selected = selections.get(ids)
+  if (!selected) {
+    selected = new Set(ids)
+    selections.set(ids, selected)
+  }
+  return selected
+}
+
 export async function freezeFrame(clip: Extract<Clip, { kind: 'video' }>) {
   const { project, tick } = state()
   try {
@@ -544,7 +559,8 @@ export function update(clip: Clip, group?: string) {
 export function edit(action: 'delete' | 'copy' | 'left' | 'right' | 'split') {
   const { project: p, selected, tick } = state()
   const lockedTrackIds = new Set(lanes(p.tracks).filter((l) => l.locked).map((l) => l.id))
-  const items = allClips(p.tracks).filter((c) => selected.includes(c.id))
+  const ids = selectionIds(selected)
+  const items = allClips(p.tracks).filter((c) => ids.has(c.id))
   if (items.length && items.every((c) => lockedTrackIds.has(c.trackId))) return notify('轨道已锁定')
   const editableItems = items.filter((c) => !lockedTrackIds.has(c.trackId))
   try {
@@ -709,7 +725,8 @@ export async function compound(refresh = false) {
   const { project, selected, job } = state()
   if (isBusy(job)) return notify('请等待当前任务完成')
   try {
-    const clips = allClips(project.tracks).filter((clip) => selected.includes(clip.id))
+    const ids = selectionIds(selected)
+    const clips = allClips(project.tracks).filter((clip) => ids.has(clip.id))
     if (!refresh && clips.length < 2) throw Error('请先选中至少两个片段')
     const start = refresh ? 0 : Math.min(...clips.map((clip) => clip.start))
     const child: Scene = {
@@ -721,7 +738,7 @@ export async function compound(refresh = false) {
       const trackIds = new Map<string, string>()
       const links = new Map<string, string>()
       for (const lane of lanes(child.tracks)) {
-        lane.clips = lane.clips.filter((clip) => selected.includes(clip.id))
+        lane.clips = lane.clips.filter((clip) => ids.has(clip.id))
         if (lane.clips.length && (lane.locked || lane.hidden)) throw Error('请先解锁并显示所选轨道')
         const id = uid()
         if (lane.clips.length) trackIds.set(lane.id, id)
@@ -804,10 +821,12 @@ export function isBusy(job?: Job) {
 export function nudgeSelection(frames: number) {
   const { project, selected } = state()
   const delta = frame(project.fps) * frames
-  const editable = lanes(project.tracks).filter((track) => !track.locked).flatMap((track) => track.clips)
-  const ids = new Set(selected)
-  const links = new Set(editable.filter((clip) => ids.has(clip.id) && clip.linkId).map((clip) => clip.linkId))
-  const targets = allClips(project.tracks).filter((clip) => links.has(clip.linkId) || (ids.has(clip.id) && editable.includes(clip)))
+  const editable = new Set(lanes(project.tracks).filter((track) => !track.locked).map((track) => track.id))
+  const ids = selectionIds(selected)
+  const clips = allClips(project.tracks)
+  const chosen = (clip: Clip) => ids.has(clip.id) && editable.has(clip.trackId)
+  const links = new Set(clips.filter((clip) => chosen(clip) && clip.linkId).map((clip) => clip.linkId))
+  const targets = clips.filter((clip) => links.has(clip.linkId) || chosen(clip))
   if (targets.some((clip) => clip.start + delta < 0)) return notify('片段已到时间线起点')
   commit('微移片段', targets.map((c) => replace({ ...c, start: c.start + delta, end: c.end + delta })))
 }
@@ -937,7 +956,7 @@ function applySticker(
 ): StickerOutcome {
   const current = sticker.sceneId === project.sceneId && sticker.revision === project.revision
   if (current && sticker.bubbleTarget && !hasWarnings) {
-    const target = allClips(project.tracks).find((clip) => clip.id === sticker.bubbleTarget)
+    const target = clipById(project.tracks).get(sticker.bubbleTarget)
     if (target?.kind === 'text') {
       const style = bubbleStyle({ template: 'image', assetId: asset.id })
       if (commit('生成气泡底图', [...ops, replace({ ...target, ...style })], [target.id])) {

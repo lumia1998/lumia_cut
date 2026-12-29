@@ -83,16 +83,26 @@ def _adapters():
         _method(factory, 2)(factory)
 
 
-def devices():
+_DEVICES_CACHE: tuple[float, list[dict]] | None = None
+_DEVICES_TTL = 30.0
+
+
+def devices(refresh: bool = False):
+    global _DEVICES_CACHE
     if os.name != 'nt':
         return []
+    now = time.monotonic()
+    if not refresh and _DEVICES_CACHE and now - _DEVICES_CACHE[0] < _DEVICES_TTL:
+        return [dict(item) for item in _DEVICES_CACHE[1]]
+    result: list[dict] = []
     try:
         import onnxruntime as ort
         if 'DmlExecutionProvider' in ort.get_available_providers():
-            return sorted(_adapters(), key=lambda entry: -entry['vram'])
+            result = sorted(_adapters(), key=lambda entry: -entry['vram'])
     except (ImportError, OSError):
         pass
-    return []
+    _DEVICES_CACHE = (now, result)
+    return [dict(item) for item in result]
 
 
 def select_device(device_id):

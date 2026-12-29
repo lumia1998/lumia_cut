@@ -1,4 +1,4 @@
-import { produce } from 'immer'
+import { freeze, isDraft, produce } from 'immer'
 export * from './assistant'
 export * from './motion'
 export * from './distill'
@@ -14,6 +14,7 @@ import {
   SECOND,
   allClips,
   bubbleCatalog,
+  duration,
   frame,
   initialTransform,
   isSubtitle,
@@ -37,6 +38,77 @@ import {
 } from '@lumia/core-schema'
 
 export const uid = () => crypto.randomUUID()
+
+// IPC returns plain objects. Adopt the same immutable boundary as Immer commits.
+export function freezeProject(p: Project) {
+  return freeze(p, true)
+}
+
+function derived<K extends object, V>(build: (key: K) => V) {
+  const cache = new WeakMap<K, V>()
+  return (key: K): V => {
+    if (isDraft(key) || !Object.isFrozen(key)) return build(key)
+    const cached = cache.get(key)
+    if (cached !== undefined) return cached
+    const value = build(key)
+    cache.set(key, value)
+    return value
+  }
+}
+
+export const assetById = derived((assets: MediaAsset[]): ReadonlyMap<string, MediaAsset> =>
+  new Map(assets.map((asset) => [asset.id, asset])),
+)
+
+export const clipById = derived((tracks: SceneTracks): ReadonlyMap<string, Clip> => {
+  const clips = new Map<string, Clip>()
+  for (const lane of lanes(tracks)) for (const clip of lane.clips) clips.set(clip.id, clip)
+  return clips
+})
+
+const trackView = derived((clips: Clip[]) => {
+  // Older projects validate against a sorted copy but keep their original order.
+  const ordered = clips.every((clip, i) => !i || clips[i - 1].start <= clip.start)
+  const sorted = ordered ? clips : [...clips].sort((a, b) => a.start - b.start)
+  const order = ordered ? undefined : new Map(clips.map((clip, i) => [clip, i]))
+  return { sorted, order }
+})
+
+export function sortedClips(clips: Clip[]): readonly Clip[] {
+  return trackView(clips).sorted
+}
+
+export const timelineDuration = derived((tracks: SceneTracks) => {
+  if (!Object.isFrozen(tracks)) return duration(tracks)
+  let end = 0
+  for (const lane of lanes(tracks)) end = Math.max(end, sortedClips(lane.clips).at(-1)?.end ?? 0)
+  return end
+})
+
+function lowerBound<T>(items: readonly T[], before: (item: T) => boolean) {
+  let lo = 0
+  let hi = items.length
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1
+    if (before(items[mid])) lo = mid + 1
+    else hi = mid
+  }
+  return lo
+}
+
+// Project tracks never overlap. Keep the caller's coordinate conversion for exact pixel boundaries.
+export function clipsInRange(clips: Clip[], from: number, to: number, position = (tick: number) => tick) {
+  if (!Object.isFrozen(clips)) {
+    return clips.filter((clip) => position(clip.end) > from && position(clip.start) < to)
+  }
+  const { sorted, order } = trackView(clips)
+  const first = lowerBound(sorted, (clip) => position(clip.end) <= from)
+  const result: Clip[] = []
+  for (let i = first; i < sorted.length && position(sorted[i].start) < to; i++) result.push(sorted[i])
+  if (order) result.sort((a, b) => order.get(a)! - order.get(b)!)
+  return result
+}
+
 export function makeTrack(kind: Kind): Track {
   return { id: uid(), kind: trackKind(kind), clips: [], locked: false, hidden: false, muted: false }
 }
@@ -278,12 +350,70 @@ function execute(p: Project, op: Op) {
   }
 }
 
+type ClipOp = Extract<Op, { type: 'remove' | 'insert' | 'replace' }>
+
+function batchClips(p: Project, ops: ClipOp[]) {
+  const tracks = new Map<string, Track>()
+  const owners = new Map<string, Track>()
+  for (const lane of lanes(p.tracks)) {
+    if (tracks.has(lane.id)) return false
+    tracks.set(lane.id, lane)
+    for (const clip of lane.clips) {
+      if (owners.has(clip.id)) return false
+      owners.set(clip.id, lane)
+    }
+  }
+  const seen = new Set<string>()
+  const dirty = new Map<Track, Clip[]>()
+  const removed = new Set<string>()
+  // Check in execution order, without mutating the draft until the whole run is independent.
+  for (const op of ops) {
+    const id = op.type === 'remove' ? op.id : op.clip.id
+    if (seen.has(id) || (op.type === 'insert' && owners.has(id))) return false
+    seen.add(id)
+    if (op.type !== 'insert') {
+      const lane = editable(required(owners.get(id)))
+      removed.add(id)
+      if (!dirty.has(lane)) dirty.set(lane, [])
+    }
+    if (op.type !== 'remove') {
+      const lane = editable(required(tracks.get(op.clip.trackId)))
+      const additions = dirty.get(lane) ?? []
+      additions.push(op.clip)
+      dirty.set(lane, additions)
+    }
+  }
+  for (const [lane, additions] of dirty) {
+    const kept = lane.clips.filter((clip) => !removed.has(clip.id))
+    lane.clips = additions.length ? kept.concat(additions).sort((a, b) => a.start - b.start) : kept
+  }
+  return true
+}
+
+function executeAll(p: Project, operations: Op[]) {
+  const pending: ClipOp[] = []
+  const flush = () => {
+    if (pending.length < 2 || !batchClips(p, pending)) {
+      for (const op of pending) execute(p, op)
+    }
+    pending.length = 0
+  }
+  for (const op of operations) {
+    if (op.type === 'insert' || op.type === 'remove' || op.type === 'replace') pending.push(op)
+    else {
+      flush()
+      execute(p, op)
+    }
+  }
+  flush()
+}
+
 export function apply(p: Project, input: PatchProposal): Project {
   const change = proposal.parse(input)
   if (change.projectId && change.projectId !== p.id) throw Error('工程已切换')
   if (change.baseRevision !== p.revision) throw new Error('版本冲突，请重新生成修改')
   const updated = produce(p, (draft) => {
-    change.operations.forEach((op) => execute(draft, op))
+    executeAll(draft, change.operations)
     if (change.operations.some((op) => op.type === 'remove' || op.type === 'replace')) {
       draft.tracks.audio = draft.tracks.audio.filter((t) => t.clips.length || t.locked || t.keepEmpty)
       draft.tracks.overlay = draft.tracks.overlay.filter((t) => t.clips.length || t.locked || t.keepEmpty)
@@ -357,10 +487,16 @@ export function dropPosition(
   const rows = timelineRows(p.tracks)
   const type = trackKind(kind)
   const main = p.tracks.overlay.length
-  const fits = (lane: Track) =>
-    lane.kind === type &&
-    !lane.locked &&
-    lane.clips.every((c) => c.id === movingId || c.end <= start || c.start >= end)
+  const fits = (lane: Track) => {
+    if (lane.kind !== type || lane.locked) return false
+    // dropAssets also calls this while building a mutable, partially applied draft.
+    if (!Object.isFrozen(lane.clips))
+      return lane.clips.every((c) => c.id === movingId || c.end <= start || c.start >= end)
+    const clips = sortedClips(lane.clips)
+    let i = lowerBound(clips, (clip) => clip.end <= start)
+    if (clips[i]?.id === movingId) i++
+    return !clips[i] || clips[i].start >= end
+  }
   const target = rows.findIndex((t) => t.id === spot.trackId)
   const preferred = rows[target]
   if (preferred && fits(preferred)) return { lane: preferred, row: target }
@@ -629,21 +765,25 @@ export function cut(c: Clip, at: number, side: 'left' | 'right' | 'split'): Op[]
   ]
 }
 
+function attachmentHost(hosts: readonly Clip[], clip: Clip, tolerance: number) {
+  if (clip.unlinked) return
+  const host = hosts[lowerBound(hosts, (item) => item.end <= clip.start)]
+  if (host && clip.start >= host.start && clip.end <= host.end + tolerance) return host
+}
+
 /**
  * Finds unlocked non-main clips anchored to the given main-track clips
  * (starting inside a host main clip and not spanning past it, unless marked `unlinked`).
  */
 export function attachedClips(p: Project, mainClips: Clip[]): Clip[] {
-  const hosts = mainClips.filter((c) => c.trackId === p.tracks.main.id)
+  const hosts = mainClips.filter((c) => c.trackId === p.tracks.main.id).sort((a, b) => a.start - b.start)
   if (!hosts.length) return []
   const tol = frame(p.fps)
   const secondary = [...p.tracks.overlay, ...p.tracks.audio].filter((lane) => !lane.locked)
   const result: Clip[] = []
   for (const lane of secondary) {
     for (const c of lane.clips) {
-      if (c.unlinked) continue
-      const anchored = hosts.some((m) => c.start >= m.start && c.start < m.end && c.end <= m.end + tol)
-      if (anchored) result.push(c)
+      if (attachmentHost(hosts, c, tol)) result.push(c)
     }
   }
   return result
@@ -656,23 +796,92 @@ export function setClipUnlinked(clip: Clip, unlinked: boolean): Op {
   return replace(next)
 }
 
+type Span = Pick<Clip, 'start' | 'end'>
+
+// Two pulled spans overlap iff they share at least one of their start times.
+// Index just those points so even a legacy lane in arbitrary order can keep
+// first-fit placement without scanning destinations or splicing sorted arrays.
+function pullPlacement(ranges: Span[]) {
+  ranges.sort((a, b) => a.start - b.start)
+  if (ranges.every((range, i) => !i || ranges[i - 1].end <= range.start)) {
+    return (_range: Span, blocked: boolean) => blocked ? 2n : 1n
+  }
+
+  // One bit per destination, including the original lane at bit 0. Each node
+  // records the lanes covering any point in its interval and those covering all.
+  const any = Array<bigint>(4 * ranges.length).fill(0n)
+  const full = Array<bigint>(4 * ranges.length).fill(0n)
+  function visit(range: Span, mark: bigint, node = 1, lo = 0, hi = ranges.length): bigint {
+    const first = ranges[lo].start
+    const last = ranges[hi - 1].start
+    if (last < range.start || first >= range.end) return 0n
+    if (mark) any[node] |= mark
+    if (first >= range.start && last < range.end) {
+      if (mark) full[node] |= mark
+      return any[node]
+    }
+    const mid = (lo + hi) >>> 1
+    return full[node] | visit(range, mark, node * 2, lo, mid) | visit(range, mark, node * 2 + 1, mid, hi)
+  }
+  return (range: Span, blocked: boolean) => {
+    const occupied = visit(range, 0n) | (blocked ? 1n : 0n)
+    const firstFree = (occupied + 1n) & ~occupied
+    visit(range, firstFree)
+    return firstFree
+  }
+}
+
+function pullLane(
+  lane: Track, removed: Set<string>, main: Clip[], prefix: number[], tolerance: number, ops: Op[],
+) {
+  const fixed: Span[] = []
+  const moves: { clip: Clip; range: Span }[] = []
+  for (const clip of lane.clips) {
+    if (removed.has(clip.id)) continue
+    const count = lowerBound(main, (item) => item.end <= clip.start)
+    const next = main[count]
+    // Spanning clips (e.g. a full-length BGM) stay in place.
+    if (clip.unlinked || !count || (next && clip.end > next.end + tolerance)) {
+      fixed.push(clip)
+      continue
+    }
+    const start = Math.max(0, clip.start - prefix[count])
+    moves.push({ clip, range: { start, end: start + (clip.end - clip.start) } })
+  }
+  if (!moves.length) return
+  fixed.sort((a, b) => a.start - b.start)
+  const place = pullPlacement(moves.map((move) => move.range))
+  const destinations = new Map([[1n, lane.id]])
+  for (const { clip, range } of moves) {
+    const obstacle = fixed[lowerBound(fixed, (item) => item.end <= range.start)]
+    const slot = place(range, !!obstacle && obstacle.start < range.end)
+    let trackId = destinations.get(slot)
+    if (!trackId) {
+      const track = makeTrack(lane.kind)
+      ops.push({ type: 'addTrack', track })
+      trackId = track.id
+      destinations.set(slot, trackId)
+    }
+    ops.push(replace({ ...clip, trackId, ...range }))
+  }
+}
+
 export function remove(p: Project, selected: string[], forceRipple?: boolean, forceMagnetic?: boolean): Op[] {
   const lockedIds = new Set(
     lanes(p.tracks)
       .filter((lane) => lane.locked)
       .flatMap((lane) => lane.clips.map((c) => c.id)),
   )
-  const removable = selected.filter((id) => !lockedIds.has(id))
-  if (!removable.length && selected.length) throw Error('轨道已锁定')
+  const removedSet = new Set(selected.filter((id) => !lockedIds.has(id)))
+  if (!removedSet.size && selected.length) throw Error('轨道已锁定')
   const magnetic = forceMagnetic ?? Boolean(p.settings.magnetic)
   const removedMain =
     magnetic && !p.tracks.main.locked
-      ? p.tracks.main.clips.filter((c) => removable.includes(c.id)).sort((a, b) => a.start - b.start)
+      ? sortedClips(p.tracks.main.clips).filter((c) => removedSet.has(c.id))
       : []
-  const autoAttached = removedMain.length
-    ? attachedClips(p, removedMain).filter((c) => !removable.includes(c.id))
-    : []
-  const removedSet = new Set([...removable, ...autoAttached.map((c) => c.id)])
+  for (const clip of attachedClips(p, removedMain)) removedSet.add(clip.id)
+  const prefix = [0]
+  for (const clip of removedMain) prefix.push(prefix[prefix.length - 1] + (clip.end - clip.start))
   const ops: Op[] = [...removedSet].map((id) => ({ type: 'remove', id }))
   const doRipple = forceRipple ?? p.settings.ripple
   if (doRipple || removedMain.length) {
@@ -680,39 +889,7 @@ export function remove(p: Project, selected: string[], forceRipple?: boolean, fo
       if (lane.locked) continue
       const isMain = lane.id === p.tracks.main.id
       if (!isMain && removedMain.length) {
-        // Magnetic main-track pull: shift unlocked, linked non-main clips following deleted main spans.
-        const tol = frame(p.fps)
-        const fixedRanges = lane.clips
-          .filter(
-            (c) =>
-              !removedSet.has(c.id) &&
-              (c.unlinked ||
-                removedMain.every((m) => c.start < m.end) ||
-                removedMain.some((m) => c.start < m.end && c.end > m.end + tol)),
-          )
-          .map((c) => ({ start: c.start, end: c.end }))
-        const destinations = [{ id: lane.id, ranges: fixedRanges }]
-        for (const c of lane.clips) {
-          if (removedSet.has(c.id)) continue
-          if (c.unlinked) continue
-          // Spanning clips (e.g. full-length BGM starting before a deleted clip and ending after it) stay in place.
-          if (removedMain.some((m) => c.start < m.end && c.end > m.end + tol)) continue
-          const shift = removedMain.reduce((sum, m) => (m.end <= c.start ? sum + (m.end - m.start) : sum), 0)
-          if (!shift) continue
-          const nextStart = Math.max(0, c.start - shift)
-          const nextEnd = nextStart + (c.end - c.start)
-          let destination = destinations.find(({ ranges }) =>
-            ranges.every((r) => r.end <= nextStart || r.start >= nextEnd),
-          )
-          if (!destination) {
-            const track = makeTrack(lane.kind)
-            ops.push({ type: 'addTrack', track })
-            destination = { id: track.id, ranges: [] }
-            destinations.push(destination)
-          }
-          destination.ranges.push({ start: nextStart, end: nextEnd })
-          ops.push(replace({ ...c, trackId: destination.id, start: nextStart, end: nextEnd }))
-        }
+        pullLane(lane, removedSet, removedMain, prefix, frame(p.fps), ops)
         continue
       }
       if (!doRipple && !isMain) continue
@@ -735,14 +912,16 @@ export function magneticRemove(p: Project, selected: string[]): Op[] {
 }
 
 export function linkClips(p: Project, selected: string[]): Op[] {
-  const clips = allClips(p.tracks).filter((c) => selected.includes(c.id))
+  const ids = new Set(selected)
+  const clips = allClips(p.tracks).filter((c) => ids.has(c.id))
   if (clips.length < 2) throw Error('请先选中至少两个片段以建立联动')
   const shared = uid()
   return clips.map((c) => replace({ ...c, linkId: shared }))
 }
 
 export function unlinkClips(p: Project, selected: string[]): Op[] {
-  const clips = allClips(p.tracks).filter((c) => selected.includes(c.id) && c.linkId)
+  const ids = new Set(selected)
+  const clips = allClips(p.tracks).filter((c) => ids.has(c.id) && c.linkId)
   if (!clips.length) return []
   const groupIds = new Set(clips.map((c) => c.linkId!))
   return allClips(p.tracks)
@@ -760,7 +939,7 @@ export function unlinkClips(p: Project, selected: string[]): Op[] {
 export function slipEdit(p: Project, clip: Clip, deltaTicks: number): Op[] {
   if (clip.kind !== 'video' && clip.kind !== 'audio') throw Error('仅视频或音频支持滑移编辑')
   if ('speedCurve' in clip && clip.speedCurve) throw Error('曲线变速片段暂不支持滑移编辑')
-  const asset = required(p.assets.find((a) => a.id === clip.assetId))
+  const asset = required(assetById(p.assets).get(clip.assetId))
   const step = frame(p.fps)
   const snapped = Math.round(deltaTicks / step) * step
   if (!snapped) return []
@@ -785,7 +964,7 @@ export function rollEdit(p: Project, left: Clip, right: Clip, deltaTicks: number
     left.start + step - left.end,
     right.kind === 'video' || right.kind === 'audio' ? -Math.floor(right.in / rightSpd) : -Infinity,
   )
-  const leftAsset = 'assetId' in left ? p.assets.find((a) => a.id === left.assetId) : undefined
+  const leftAsset = 'assetId' in left ? assetById(p.assets).get(left.assetId) : undefined
   const maxByLeftSource =
     (left.kind === 'video' || left.kind === 'audio') && leftAsset
       ? Math.floor((leftAsset.durationTicks - left.out) / leftSpd)
@@ -820,18 +999,24 @@ export function addAdjustmentLayer(p: Project, at: number, lengthTicks = 5 * SEC
 }
 
 export function duplicate(p: Project, selected: string[]): Op[] {
-  const items = allClips(p.tracks).filter((c) => selected.includes(c.id))
+  const ids = new Set(selected)
+  const items = allClips(p.tracks).filter((c) => ids.has(c.id))
   if (!items.length) return []
   const offset = Math.max(...items.map((c) => c.end)) - Math.min(...items.map((c) => c.start))
   const linkMap = new Map<string, string>()
   const trackMap = new Map<string, string>()
   const ops: Op[] = []
   for (const lane of lanes(p.tracks)) {
-    const copies = items.filter((c) => c.trackId === lane.id)
+    const copies = lane.clips.filter((c) => ids.has(c.id))
     if (!copies.length) continue
     editable(lane)
     let trackId = lane.id
-    if (copies.some((c) => lane.clips.some((o) => o.start < c.end + offset && o.end > c.start + offset))) {
+    const ordered = sortedClips(lane.clips)
+    const overlaps = copies.some((c) => {
+      const obstacle = ordered[lowerBound(ordered, (other) => other.end <= c.start + offset)]
+      return obstacle && obstacle.start < c.end + offset
+    })
+    if (overlaps) {
       const track = makeTrack(lane.kind)
       ops.push({ type: 'addTrack', track })
       trackId = track.id
@@ -859,23 +1044,103 @@ export function duplicate(p: Project, selected: string[]): Op[] {
 
 function moveGroup(p: Project, movable: Clip[], ids: string[]) {
   const moving = new Set(ids)
-  let added = movable.filter((c) => moving.has(c.id))
-  // A link can bring in a main clip, and a magnetic attachment can bring in another link.
-  while (added.length) {
-    const links = new Set(added.map((c) => c.linkId).filter((id): id is string => !!id))
-    const attached = new Set(p.settings.magnetic ? attachedClips(p, added) : [])
-    if (!links.size && !attached.size) break
-    added = movable.filter((c) => !moving.has(c.id) && (attached.has(c) || (c.linkId && links.has(c.linkId))))
-    for (const c of added) moving.add(c.id)
+  const links = new Map<string, Clip[]>()
+  const attachments = new Map<string, Clip[]>()
+  const main = p.tracks.main
+  const hosts = p.settings.magnetic && !main.locked ? sortedClips(main.clips) : undefined
+  const tolerance = frame(p.fps)
+  const queue: Clip[] = []
+  function add(map: Map<string, Clip[]>, id: string, clip: Clip) {
+    const group = map.get(id) ?? []
+    group.push(clip)
+    map.set(id, group)
   }
-  return movable.filter((c) => moving.has(c.id))
+  for (const clip of movable) {
+    if (moving.has(clip.id)) queue.push(clip)
+    if (clip.linkId) add(links, clip.linkId, clip)
+    if (hosts && clip.trackId !== main.id) {
+      const host = attachmentHost(hosts, clip, tolerance)
+      if (host) add(attachments, host.id, clip)
+    }
+  }
+  // Follow each link and attachment once, even when they form a cycle.
+  function expand(map: Map<string, Clip[]>, id: string) {
+    const children = map.get(id)
+    if (!children) return
+    map.delete(id)
+    for (const child of children) {
+      if (moving.has(child.id)) continue
+      moving.add(child.id)
+      queue.push(child)
+    }
+  }
+  for (const clip of queue) {
+    if (clip.linkId) expand(links, clip.linkId)
+    expand(attachments, clip.id)
+  }
+  return movable.filter((clip) => moving.has(clip.id))
 }
+
+type Anchor = { at: number; order: number }
+
+function snapAnchors(p: Project, excluded?: Set<string>) {
+  const points = new Set([0])
+  for (const bookmark of p.bookmarks) points.add(bookmark.at)
+  for (const lane of lanes(p.tracks)) {
+    for (const clip of lane.clips) {
+      if (excluded?.has(clip.id)) continue
+      points.add(clip.start)
+      points.add(clip.end)
+    }
+  }
+  // Reserve priority 1 for the live cursor. Duplicate times retain their earliest source.
+  return Array.from(points, (at, i) => ({ at, order: i ? i + 1 : 0 })).sort((a, b) => a.at - b.at)
+}
+
+function closestAnchor(anchors: Anchor[], cursor: number, minimum: number, gap: (at: number) => number) {
+  const i = lowerBound(anchors, (point) => point.at < minimum || gap(point.at) < 0)
+  let best: Anchor | undefined
+  let distance = Infinity
+  for (const point of [anchors[i - 1], anchors[i], { at: cursor, order: 1 }]) {
+    if (!point || point.at < minimum) continue
+    const d = Math.abs(gap(point.at))
+    if (!best || d < distance || (d === distance && point.order < best.order)) {
+      best = point
+      distance = d
+    }
+  }
+  return best
+}
+
+const dropAnchors = derived((p: Project) => snapAnchors(p))
+
+export function snapDrop(p: Project, at: number, span: number, cursor: number, tolerance: number) {
+  const anchors = dropAnchors(p)
+  let snapped: Anchor | undefined
+  let start = at
+  let distance = tolerance
+  // Drop prioritizes anchor order before edge order, unlike dragging an existing clip.
+  for (const offset of span ? [0, span] : [0]) {
+    const point = closestAnchor(anchors, cursor, offset, (tick) => tick - offset - at)
+    if (!point) continue
+    const candidate = point.at - offset
+    const d = Math.abs(at - candidate)
+    if (d < distance || (d === distance && snapped && point.order < snapped.order)) {
+      snapped = point
+      start = candidate
+      distance = d
+    }
+  }
+  return { start, snapped: snapped?.at }
+}
+
+type DragEdge = 'move' | 'start' | 'end'
 
 export function drag(
   p: Project,
   ids: string[],
   primary: Clip,
-  edge: 'move' | 'start' | 'end',
+  edge: DragEdge,
   delta: number,
   tolerance: number,
   cursor: number,
@@ -883,38 +1148,46 @@ export function drag(
   onSnap?: (at: number) => void,
   disableSnap = false,
 ): Clip[] {
-  const lockedTrackIds = new Set(lanes(p.tracks).filter((lane) => lane.locked).map((lane) => lane.id))
-  if (lockedTrackIds.has(primary.trackId)) return []
-  const items = allClips(p.tracks)
-  const group =
-    edge === 'move' ? moveGroup(p, items.filter((c) => !lockedTrackIds.has(c.trackId)), ids) : [primary]
-  if (edge === 'move' && group.length === 1 && target && lockedTrackIds.has(target)) return []
-  const minShift = edge === 'move' ? -Math.min(...group.map((c) => c.start)) : -Infinity
-  const anchors = [
-    0,
-    cursor,
-    ...p.bookmarks.map((b) => b.at),
-    ...items.filter((c) => !group.includes(c) && c.id !== primary.id).flatMap((c) => [c.start, c.end]),
-  ]
-  let shift = delta
-  let distance = tolerance
-  let snapped: number | undefined
-  if (p.settings.snapping && !disableSnap) {
-    for (const point of edge === 'move' ? [primary.start, primary.end] : [primary[edge]]) {
-      for (const anchor of anchors) {
-        const gap = anchor - (point + delta)
-        if (Math.abs(gap) < distance && anchor - point >= minShift) {
+  const session = prepareDragSession(p, ids, primary, edge, cursor, disableSnap)
+  return session(delta, tolerance, target, onSnap, disableSnap)
+}
+
+export function prepareDragSession(
+  p: Project, ids: string[], primary: Clip, edge: DragEdge, cursor: number, deferSnap = false,
+) {
+  const tracks = lanes(p.tracks)
+  const locked = new Set(tracks.filter((lane) => lane.locked).map((lane) => lane.id))
+  if (locked.has(primary.trackId)) return () => []
+  const group = edge === 'move'
+    ? moveGroup(p, tracks.filter((lane) => !lane.locked).flatMap((lane) => lane.clips), ids)
+    : [primary]
+  const minShift = edge === 'move' ? -group.reduce((min, c) => Math.min(min, c.start), Infinity) : -Infinity
+  const points = edge === 'move' ? [primary.start, primary.end] : [primary[edge]]
+  const buildAnchors = () => snapAnchors(p, new Set([primary.id, ...group.map((clip) => clip.id)]))
+  let anchors = p.settings.snapping && !deferSnap ? buildAnchors() : undefined
+  const step = frame(p.fps)
+  return (delta: number, tolerance: number, target?: string, onSnap?: (at: number) => void, disableSnap = false): Clip[] => {
+    if (edge === 'move' && group.length === 1 && target && locked.has(target)) return []
+    let shift = delta
+    let distance = tolerance
+    let snapped: number | undefined
+    if (p.settings.snapping && !disableSnap) {
+      anchors ??= buildAnchors()
+      for (const point of points) {
+        const value = point + delta
+        const anchor = closestAnchor(anchors, cursor, point + minShift, (at) => at - value)
+        if (!anchor) continue
+        const gap = anchor.at - value
+        if (Math.abs(gap) < distance) {
           distance = Math.abs(gap)
           shift = delta + gap
-          snapped = anchor
+          snapped = anchor.at
         }
       }
     }
-  }
-  const step = frame(p.fps)
-  shift = Math.round(shift / step) * step
-  if (snapped !== undefined) onSnap?.(snapped)
-  if (edge === 'move') {
+    shift = Math.round(shift / step) * step
+    if (snapped !== undefined) onSnap?.(snapped)
+    if (edge !== 'move') return trimEdge(p, primary, edge, step, shift)
     shift = Math.max(shift, minShift)
     return group.map((c) => ({
       ...c,
@@ -923,7 +1196,9 @@ export function drag(
       trackId: group.length === 1 && target ? target : c.trackId,
     }))
   }
-  const c = primary
+}
+
+function trimEdge(p: Project, c: Clip, edge: 'start' | 'end', step: number, shift: number): Clip[] {
   if ('speedCurve' in c && c.speedCurve) {
     const at = edge === 'start' ? Math.min(c.end - step, c.start + shift) : Math.max(c.start + step, c.end + shift)
     const [trimmed] = cut(c, at, edge === 'start' ? 'left' : 'right')
@@ -931,7 +1206,7 @@ export function drag(
   }
   const spd = 'speed' in c && c.speed ? c.speed : 1
   if ((c.kind === 'video' || c.kind === 'audio') && c.reversed) {
-    const total = required(p.assets.find((asset) => asset.id === c.assetId)).durationTicks
+    const total = required(assetById(p.assets).get(c.assetId)).durationTicks
     if (edge === 'start') {
       shift = Math.max(-c.start, -Math.floor((total - c.out) / spd), Math.min(shift, c.end - c.start - step))
       return [trimClipKeys({ ...c, start: c.start + shift, out: c.out - Math.round(shift * spd) }, c.start)]
@@ -947,7 +1222,7 @@ export function drag(
   }
   const sourceLimit =
     c.kind === 'video' || c.kind === 'audio'
-      ? required(p.assets.find((a) => a.id === c.assetId)).durationTicks - c.out
+      ? required(assetById(p.assets).get(c.assetId)).durationTicks - c.out
       : c.kind === 'text' && c.effect
         ? SECOND * 60 - c.out
         : Infinity

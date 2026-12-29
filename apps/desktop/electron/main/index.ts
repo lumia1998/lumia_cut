@@ -389,32 +389,60 @@ async function hydrateProjectFiles(loaded: ProjectLoad) {
   if (!store.isCurrent(loaded.project)) throw Error('工程已更新，请重新打开')
   online.resetContext()
   mcp.project = undefined
-  const missing: string[] = []
-  const originals: string[] = []
   // Overlap tool validation with restoring existing media. Jobs await the same
   // promise in start(), and a failed check can be retried on the next request.
   const mediaReady = loaded.project.assets.length ? tools.verify() : undefined
   void mediaReady?.catch(log)
-  for (const media of loaded.project.assets) {
-    if (!(await stat(media.sourcePath).catch(() => null))?.isFile()) {
-      originals.push(media.name)
-      // Keep using any surviving proxy. Rebuilding requires a linked original.
-      continue
+  const statCache = new Map<string, Promise<Awaited<ReturnType<typeof stat>> | null>>()
+  const cachedStat = (path: string) => {
+    let pending = statCache.get(path)
+    if (!pending) {
+      pending = stat(path).catch(() => null)
+      statCache.set(path, pending)
     }
-    // Older projects used an opaque H.264 preview even for transparent ProRes clips.
-    if (media.kind === 'video' && media.proxyPath?.endsWith('.mp4') &&
-        (/\.mov$/i.test(media.sourcePath) || !(await stat(media.proxyPath).catch(() => null)))) {
-      const probe = await mediaReady?.then(() => tools.probe(media.sourcePath)).catch(() => undefined)
-      const video = probe?.streams.find((s) => s.codec_type === 'video' && !s.disposition?.attached_pic)
-      if (video?.codec_name === 'prores' && video.pix_fmt?.startsWith('yuva'))
-        media.proxyPath = media.proxyPath.slice(0, -4) + '.webm'
-    }
-    for (const path of [media.proxyPath, media.thumbnail]) {
-      if (path && !(await stat(path).catch(() => null))) {
-        missing.push(media.id)
-        break
+    return pending
+  }
+  const assets = loaded.project.assets
+  const results = new Array<{ original?: string; missing?: string }>(assets.length)
+  let nextIndex = 0
+  const workers = Array.from({ length: Math.min(4, assets.length) }, async () => {
+    while (true) {
+      const idx = nextIndex++
+      if (idx >= assets.length) return
+      const media = assets[idx]
+      const sourceInfo = await cachedStat(media.sourcePath)
+      if (!sourceInfo?.isFile()) {
+        // Keep using any surviving proxy. Rebuilding requires a linked original.
+        results[idx] = { original: media.name }
+        continue
       }
+      // Older projects used an opaque H.264 preview even for transparent ProRes clips.
+      if (
+        media.kind === 'video' &&
+        media.proxyPath?.endsWith('.mp4') &&
+        (/\.mov$/i.test(media.sourcePath) || !(await cachedStat(media.proxyPath)))
+      ) {
+        const probe = await mediaReady?.then(() => tools.probe(media.sourcePath)).catch(() => undefined)
+        const video = probe?.streams.find((s) => s.codec_type === 'video' && !s.disposition?.attached_pic)
+        if (video?.codec_name === 'prores' && video.pix_fmt?.startsWith('yuva'))
+          media.proxyPath = media.proxyPath.slice(0, -4) + '.webm'
+      }
+      let isMissing = false
+      for (const path of [media.proxyPath, media.thumbnail]) {
+        if (path && !(await cachedStat(path))) {
+          isMissing = true
+          break
+        }
+      }
+      results[idx] = isMissing ? { missing: media.id } : {}
     }
+  })
+  await Promise.all(workers)
+  const missing: string[] = []
+  const originals: string[] = []
+  for (const r of results) {
+    if (r?.original) originals.push(r.original)
+    if (r?.missing) missing.push(r.missing)
   }
   if (!store.isCurrent(loaded.project)) throw Error('工程已更新，请重新打开')
   const queue = await store.loadExportQueue().catch((error) => {
@@ -1535,7 +1563,7 @@ function setupIpc() {
     const file = chosen.filePaths[0]
     await tools.verify()
     if (await checksum(file) !== asset.hash) throw Error('文件内容有变化，请选择相同的原始素材')
-    const next = await importOne(tools, directory, file, height, AbortSignal.timeout(3600000), () => {})
+    const next = await importOne(tools, directory, file, height, AbortSignal.timeout(3600000), () => {}, asset.hash)
     if (directory !== store.directory || next.hash !== asset.hash) throw Error('工程或素材已变化')
     next.origin = asset.origin
     next.visemes = asset.visemes
@@ -1556,8 +1584,14 @@ function setupIpc() {
             throw Error('源文件已变化，请重新导入 ' + source.name)
           const size = source.proxyPath?.match(/-(540|720|1080)\.(?:mp4|m4a|webm)$/i)?.[1]
           const height = size === '540' ? 540 : size === '720' ? 720 : 1080
-          await importOne(tools, directory, source.sourcePath, height, signal, (value) =>
-            report((index + value) / ids.length, '重建预览 ' + source.name),
+          await importOne(
+            tools,
+            directory,
+            source.sourcePath,
+            height,
+            signal,
+            (value) => report((index + value) / ids.length, '重建预览 ' + source.name),
+            source.hash,
           )
           restoredIds.push(key)
         } catch (error) {
@@ -1589,19 +1623,38 @@ function setupIpc() {
     if (!paths.length) return null
     if (session !== store.projectSession) throw Error('当前工程已更换')
     return start('import', async (signal, report) => {
-      const assets: MediaAsset[] = []
+      const ordered = new Array<MediaAsset | undefined>(paths.length)
       const warnings: string[] = []
-      for (const [i, file] of paths.entries()) {
-        try {
-          const media = await importOne(tools, directory, file, height, signal, (value, stage) =>
-            report((i + value) / paths.length, stage),
-          )
-          assets.push(media)
-        } catch (error) {
-          signal.throwIfAborted()
-          warnings.push(log(file + ' ' + error))
-        }
+      const progressByFile = new Float64Array(paths.length)
+      let highest = 0
+      let nextIndex = 0
+      const emitProgress = (i: number, value: number, stage: string) => {
+        progressByFile[i] = Math.max(progressByFile[i], Math.min(1, value))
+        let sum = 0
+        for (let k = 0; k < progressByFile.length; k++) sum += progressByFile[k]
+        highest = Math.max(highest, sum / paths.length)
+        report(highest, stage)
       }
+      const workers = Array.from({ length: Math.min(3, paths.length) }, async () => {
+        while (true) {
+          const i = nextIndex++
+          if (i >= paths.length) return
+          const file = paths[i]
+          try {
+            const media = await importOne(tools, directory, file, height, signal, (value, stage) =>
+              emitProgress(i, value, stage),
+            )
+            ordered[i] = media
+            emitProgress(i, 1, '导入 ' + media.name)
+          } catch (error) {
+            signal.throwIfAborted()
+            warnings.push(log(file + ' ' + error))
+            emitProgress(i, 1, '跳过失败素材')
+          }
+        }
+      })
+      await Promise.all(workers)
+      const assets = ordered.filter((item): item is MediaAsset => Boolean(item))
       if (!assets.length) throw Error(warnings.join('\n'))
       return { assets, warnings }
     })
@@ -1867,10 +1920,13 @@ function fitEditorWindow(win: BrowserWindow) {
 
 async function run() {
   await mkdir(join(root, 'logs'), { recursive: true })
-  await studio.init().catch(log)
-  if ((await checksum(font)) !== fonts.sha256) throw Error('OPPO Sans 字体文件损坏')
+  const [, fontHash] = await Promise.all([
+    studio.init().catch(log),
+    checksum(font),
+    online.load().catch(log),
+  ])
+  if (fontHash !== fonts.sha256) throw Error('OPPO Sans 字体文件损坏')
   protocol.handle('lumia', assetResponse)
-  await online.load().catch(log)
   await mcp.configure(online.settings.mcp).catch(log)
   session.defaultSession.setPermissionRequestHandler((contents, permission, callback, details) => {
     callback(

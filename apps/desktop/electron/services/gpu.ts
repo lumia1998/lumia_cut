@@ -147,6 +147,70 @@ export function shaderFrameSize(
   }
 }
 
+function isStaticImagePlan(plan: PicturePlan) {
+  const { clip, effects } = plan
+  if (clip.kind !== 'image') return false
+  if (effects.length > 0) return false
+  if (clip.transitionIn || clip.transitionOut) return false
+  if (clip.filter?.grain) return false
+  if (clip.mask?.keys?.length) return false
+  if (clip.portrait && clip.portrait.points.length > 1) return false
+  return true
+}
+
+async function renderStaticFrame(host: RenderHost, tools: MediaTools, setup: Setup, args: string[], file: string,
+  first: number, signal: AbortSignal) {
+  signal.throwIfAborted()
+  const session = randomUUID()
+  const common = ['-hide_banner', '-v', 'error', '-nostdin', '-y']
+  const binary = join(tools.folder, 'ffmpeg.exe')
+  const { width, height } = setup
+  const options = { windowsHide: true, shell: false }
+  const decoder = spawn(binary, [...common, ...args, '-frames:v', '1', '-an',
+    '-pix_fmt', 'rgba', '-f', 'rawvideo', 'pipe:1'], options)
+  const stopDecoder = () => decoder.kill()
+  signal.addEventListener('abort', stopDecoder, { once: true })
+  const decoding = completion(decoder, signal)
+  void decoding.catch(stopDecoder)
+  const bytes = Buffer.allocUnsafe(width * height * 4)
+  let offset = 0
+  try {
+    for await (const chunk of decoder.stdout) {
+      signal.throwIfAborted()
+      const take = Math.min(chunk.length, bytes.length - offset)
+      chunk.copy(bytes, offset, 0, take)
+      offset += take
+      if (offset >= bytes.length) break
+    }
+    await decoding
+    if (offset !== bytes.length) throw Error('静态特效帧解码不完整')
+    const rendered = await processFrame(host, session, 0, first, bytes, signal, setup)
+    const encoder = spawn(binary, [...common, '-f', 'rawvideo', '-pix_fmt', 'rgba',
+      '-video_size', width + 'x' + height, '-i', 'pipe:0', '-frames:v', '1',
+      '-c:v', 'png', '-compression_level', '1', file], options)
+    const stopEncoder = () => encoder.kill()
+    signal.addEventListener('abort', stopEncoder, { once: true })
+    const encoding = completion(encoder, signal)
+    void encoding.catch(stopEncoder)
+    encoder.stdin.on('error', stopEncoder)
+    try {
+      await new Promise<void>((resolve, reject) => {
+        encoder.stdin.end(rendered, (error?: Error | null) => error ? reject(error) : resolve())
+      })
+      await encoding
+    } finally {
+      signal.removeEventListener('abort', stopEncoder)
+      stopEncoder()
+      await Promise.allSettled([encoding])
+    }
+  } finally {
+    signal.removeEventListener('abort', stopDecoder)
+    stopDecoder()
+    await Promise.allSettled([decoding])
+    if (!host.client.isDestroyed()) host.client.send('lumia:releaseRenderer', session)
+  }
+}
+
 export async function preparePictures(tools: MediaTools, p: Project, options: ExportOptions, work: ExportWork,
   signal: AbortSignal, report: Progress, host: RenderHost | undefined,
   timing: (clip: PicturePlan['clip'], rate: string) => string[]) {
@@ -174,6 +238,16 @@ export async function preparePictures(tools: MediaTools, p: Project, options: Ex
     const first = Math.ceil(clip.start / step) * step
     const count = Math.max(1, Math.ceil((clip.end - first) / step))
     const { width, height } = shaderFrameSize({ width: asset.width, height: asset.height }, dims, clip)
+    if (isStaticImagePlan(plan)) {
+      const filters = ['scale=' + width + ':' + height, 'format=rgba']
+      const args = [...inputFile(asset.sourcePath), '-vf', filters.join(',')]
+      const { file } = await work.encode('picture-' + clip.id + '.png', (target) =>
+        renderStaticFrame(host, tools, { width, height, plan }, args, target, first, signal))
+      report(.01 + .48 * (i + 1) / plans.length, `画面渲染 ${i + 1}/${plans.length} · 静态帧`)
+      result.set(clip.id, file)
+      plan.lut = undefined
+      continue
+    }
     const source = clip.kind === 'image'
       ? ['-framerate', rate, '-loop', '1', '-t', seconds(count * step)]
       : ['-ss', seconds(clip.in), '-t', seconds(clip.out - clip.in)]

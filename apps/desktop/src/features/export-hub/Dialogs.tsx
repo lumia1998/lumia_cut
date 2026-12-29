@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type ReactNode } from 'react'
+import { lazy, Suspense, useEffect, useMemo, useState, type ReactNode } from 'react'
 import {
   AlertTriangle,
   Check,
@@ -82,12 +82,19 @@ import {
 import { flushQueue, setQueue, useExportQueue } from '../editor/exportQueueState'
 import { ImportDialog } from '../style-skills/Assets'
 import { Colors } from '../editor/Inspector'
-import { Cover } from './Cover'
-import { ExchangeDialog } from './Exchange'
-import { ScriptToVideoModal } from '../editor/CreatorTools'
-import { StyleCompareModal } from '../editor/StyleCompareModal'
-import { ProductionStudioModal } from '../editor/ProductionStudio'
 import { fontFamily, renderLayers } from '../editor/graphics'
+
+const Cover = lazy(() => import('./Cover').then((m) => ({ default: m.Cover })))
+const ExchangeDialog = lazy(() => import('./Exchange').then((m) => ({ default: m.ExchangeDialog })))
+const ScriptToVideoModal = lazy(() =>
+  import('../editor/CreatorTools').then((m) => ({ default: m.ScriptToVideoModal })),
+)
+const StyleCompareModal = lazy(() =>
+  import('../editor/StyleCompareModal').then((m) => ({ default: m.StyleCompareModal })),
+)
+const ProductionStudioModal = lazy(() =>
+  import('../editor/ProductionStudio').then((m) => ({ default: m.ProductionStudioModal })),
+)
 
 function formatBytes(bytes: number) {
   if (bytes < 1024) return `${bytes} B`
@@ -1211,13 +1218,15 @@ export function Dialogs() {
       {modal === 'projects' && <ProjectsModal />}
       {modal === 'licenses' && <LicensesModal />}
       {modal === 'shortcuts' && <ShortcutsModal />}
-      {modal === 'script2video' && <ScriptToVideoModal />}
-      {modal === 'styleCompare' && <StyleCompareModal />}
-      {modal === 'production' && <ProductionStudioModal />}
+      <Suspense fallback={null}>
+        {modal === 'script2video' && <ScriptToVideoModal />}
+        {modal === 'styleCompare' && <StyleCompareModal />}
+        {modal === 'production' && <ProductionStudioModal />}
+        {modal === 'exchange' && <ExchangeDialog />}
+        {modal === 'cover' && <Cover />}
+      </Suspense>
       {modal === 'storage' && <StorageModal />}
       {modal === 'paste' && <PasteModal />}
-      {modal === 'exchange' && <ExchangeDialog />}
-      {modal === 'cover' && <Cover />}
       {modal === 'errors' && <Errors />}
       {modal === 'export' && <Export />}
       {modal === 'bookmark' && <Mark />}

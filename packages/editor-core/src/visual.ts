@@ -3,7 +3,8 @@ import {
   type Clip, type ClipTransition, type EffectClip, type FacePoint, type PictureClip, type Project,
   type TimelineOperation, type Track, type VideoEffectType,
 } from '@lumia/core-schema'
-import { insert, replace, type DropSpot } from './index'
+import { isDraft } from 'immer'
+import { clipsInRange, insert, replace, sortedClips, type DropSpot } from './index'
 import { linearKeyValue, sourceTick, transformAt } from './motion'
 
 export function insertEffect(
@@ -16,12 +17,32 @@ export function insertEffect(
   return ops
 }
 
+function indexEffects(tracks: Project['tracks']) {
+  const above = new Map<string, number>()
+  const effects: Track[] = []
+  for (const track of lanes(tracks)) {
+    if (!track.hidden && track.kind === 'effect') effects.push(track)
+    above.set(track.id, effects.length)
+  }
+  return { above, effects }
+}
+
+const effectIndexes = new WeakMap<Project['tracks'], ReturnType<typeof indexEffects>>()
+
 export function pictureEffects(p: Project, clip: PictureClip): EffectClip[] {
-  const tracks = lanes(p.tracks)
-  const layer = tracks.findIndex((track) => track.id === clip.trackId)
-  return tracks.slice(layer + 1).filter((track) => !track.hidden && track.kind === 'effect')
-    .flatMap((track) => track.clips)
-    .filter((fx): fx is EffectClip => fx.kind === 'effect' && fx.start < clip.end && fx.end > clip.start)
+  const { tracks } = p
+  let index = effectIndexes.get(tracks)
+  if (!index) {
+    index = indexEffects(tracks)
+    if (!isDraft(tracks) && Object.isFrozen(tracks)) effectIndexes.set(tracks, index)
+  }
+  const result: EffectClip[] = []
+  for (let i = index.above.get(clip.trackId) ?? 0; i < index.effects.length; i++) {
+    for (const fx of clipsInRange(index.effects[i].clips, clip.start, clip.end)) {
+      if (fx.kind === 'effect') result.push(fx)
+    }
+  }
+  return result
 }
 
 export function needsShader(clip: PictureClip, effects: EffectClip[]) {
@@ -89,7 +110,7 @@ export function transitionPreview(clip: Clip, tick: number): {
 
 // Hold the outgoing picture under an adjacent entrance. Audio and timeline edits stay on the cut.
 export function visualLayers(track: Track) {
-  const clips = [...track.clips].sort((a, b) => a.start - b.start)
+  const clips = sortedClips(track.clips)
   return clips.map((clip, i) => {
     const next = clips[i + 1]
     if ((clip.kind === 'video' || clip.kind === 'image') && next?.start === clip.end &&

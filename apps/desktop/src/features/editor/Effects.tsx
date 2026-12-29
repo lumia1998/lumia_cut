@@ -1,4 +1,3 @@
-import '@hyperframes/player'
 import type { HyperframesPlayer } from '@hyperframes/player'
 import { memo, useEffect, useRef, useState } from 'react'
 import { Scissors, ImagePlus, Layers3, MessageCircle, RotateCcw, Star } from 'lucide-react'
@@ -41,8 +40,7 @@ export const Motion = memo(function Motion({ clip }: { clip: Extract<Clip, { kin
   }, [start, clipIn])
   useEffect(() => {
     const current = clipRef.current
-    const player = document.createElement('hyperframes-player') as HyperframesPlayer
-    playerRef.current = player
+    let player: HyperframesPlayer | null = null
     const canvas = document.createElement('canvas')
     const controller = new AbortController()
     const { signal } = controller
@@ -50,36 +48,41 @@ export const Motion = memo(function Motion({ clip }: { clip: Extract<Clip, { kin
     const sync = () => {
       const latest = clipRef.current
       const seconds = (state().tick - latest.start + latest.in) / SECOND
-      if (player.ready && seconds >= 0) player.seek(seconds)
+      if (player?.ready && seconds >= 0) player.seek(seconds)
     }
     const stop = useEditor.subscribe((s, prev) => {
       if (s.tick !== prev.tick) sync()
     })
-    player.setAttribute('sandbox-origin', 'opaque')
-    player.setAttribute('src-carries-runtime', '')
-    player.setAttribute('disable-click-to-play', '')
-    player.setAttribute('audio-locked', '')
-    player.setAttribute('assets-loading-ui', 'none')
     const fallback = () => {
       if (signal.aborted) return
       controller.abort()
-      player.remove()
+      player?.remove()
       box.current?.replaceChildren(canvas)
       notify('动效预览加载失败，暂时显示静态文字')
     }
     const timeout = window.setTimeout(fallback, 15000)
-    player.addEventListener('ready', () => {
-      window.clearTimeout(timeout)
-      sync()
-    })
-    player.addEventListener('error', () => {
-      window.clearTimeout(timeout)
-      fallback()
-    })
-    void renderGraphic(current, canvasSize, canvas, signal).then(async (image) => {
+    void Promise.all([
+      import('@hyperframes/player'),
+      renderGraphic(current, canvasSize, canvas, signal),
+    ]).then(async ([, image]) => {
       if (signal.aborted) return
       key = await window.lumia.fx(current, image, canvasSize)
       if (signal.aborted) return void window.lumia.releaseFx(key)
+      player = document.createElement('hyperframes-player') as HyperframesPlayer
+      playerRef.current = player
+      player.setAttribute('sandbox-origin', 'opaque')
+      player.setAttribute('src-carries-runtime', '')
+      player.setAttribute('disable-click-to-play', '')
+      player.setAttribute('audio-locked', '')
+      player.setAttribute('assets-loading-ui', 'none')
+      player.addEventListener('ready', () => {
+        window.clearTimeout(timeout)
+        sync()
+      })
+      player.addEventListener('error', () => {
+        window.clearTimeout(timeout)
+        fallback()
+      })
       player.setAttribute('src', 'lumia://fx/' + key)
       box.current?.appendChild(player)
     }).catch(() => {
@@ -91,7 +94,7 @@ export const Motion = memo(function Motion({ clip }: { clip: Extract<Clip, { kin
       window.clearTimeout(timeout)
       playerRef.current = null
       stop()
-      player.remove()
+      player?.remove()
       canvas.remove()
       if (key) void window.lumia.releaseFx(key)
     }

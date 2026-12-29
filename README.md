@@ -2,7 +2,7 @@
 
 LumiaCut 是 Windows x64 上的本地视频剪辑客户端。可以从一段口播开始，在同一工程里完成多轨剪辑、字幕、配音、封面和多版本导出。剪辑和导出本地素材无需配置 AI。
 
-[v9 修订说明](docs/v9-update.md) · [工作流、实测与已知限制](docs/v9.md) · [本地模型下载与显卡选择](docs/models.md) · [与 Concat 的操作和成片对照](docs/concat-comparison.md)
+[本地模型下载与显卡选择](docs/models.md) · [性能基准与实测记录](scripts/bench/RESULTS.md) · [第三方许可声明](THIRD_PARTY_NOTICES.md)
 
 **快速导航 / 想做什么看哪一节**
 
@@ -346,6 +346,15 @@ LumiaCut 是 Windows x64 上的本地视频剪辑客户端。可以从一段口�
 
 </details>
 
+<details>
+<summary>当前已知限制</summary>
+
+- **显卡与桌面环境**：视频人像抠像（DirectML）已在 AMD RX 9070 实机验证，NVIDIA 使用相同 DirectML/ONNX 路径仍建议先用短片段实测；物理触摸屏与真实麦克风录音受具体驱动影响。
+- **调色与抠像精度**：复杂叠层、变换或特效画面上的调节图层在预览时采用近似基础调色，高级调色与 LUT 请以导出结果为准；快速运动时的细发丝边缘可通过「抠像边缘细修」微调，普通话自动转写短句建议人工校对。
+- **自定义二维角色**：自定义透明图片角色采用固定嘴部叠加位置，适合正面清晰人像，不含任意角度人脸网格变形。
+
+</details>
+
 <a id="development"></a>
 
 ## 13 从源码运行、测试与打包
@@ -373,7 +382,28 @@ pnpm dev
 | `pnpm bench` | 构建后测量 1080p、720p 预览和硬件导出。[基准与复测说明](scripts/bench/RESULTS.md) |
 | `pnpm package:win` | 依次执行 `setup:media`、`test:ui`（含构建）和 Windows 打包脚本，默认输出 `release\LumiaCut\`。 |
 
-界面交付还需分别在电脑、平板、手机视口操作实际窗口，逐屏查看截图。涉及模型、语音、链接样例的测试需另配环境变量。[界面设计与交付规则](AGENTS.md) · [测试样例与环境变量](docs/v9.md#运行测试)
+界面交付建议在电脑（`1440 × 900`）、平板（`820 × 1180`）、手机（`390 × 844`）三种视口独立渲染检查。常规离线 E2E 会自动跳过依赖大模型权重或外网链接的用例，需要全量复测时可按需配置以下环境变量：
+
+<details>
+<summary>可选模型与实包 E2E 环境变量</summary>
+
+```powershell
+$env:LUMIA_PACKAGED = '1'
+$env:LUMIA_RELEASE_DIR = 'release'
+$env:LUMIA_MODELS = '1'
+$env:LUMIA_MODEL_DIR = '<含已校验权重的目录>'
+$env:LUMIA_SPEECH_SAMPLE = '<16 kHz 单声道 PCM16 普通话 WAV 完整路径>'
+$env:LUMIA_LINK_SAMPLE = '<可用的区间导入链接>'
+$env:LUMIA_FULL_LINK = '<可用的整片导入链接>'
+$env:LUMIA_ENDURANCE_SECONDS = '120'
+$env:PYTHONUTF8 = '1'
+$env:PYTHONIOENCODING = 'utf-8'
+pnpm exec playwright test --output test-results/release
+```
+
+如需运行文字逐帧像素对比单测，可将 `LUMIA_TEST_CANVAS` 指向本地 `@napi-rs/canvas` 模块目录。
+
+</details>
 
 ### 用发布目录里的 EXE 跑 Playwright
 

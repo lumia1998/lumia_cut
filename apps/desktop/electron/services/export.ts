@@ -582,6 +582,7 @@ export function exportGraph(
       const sourceSpan = seconds(clip.out - clip.in)
       const sourceSpanSec = (clip.out - clip.in) / SECOND
       const baked = rendered.get(clip.id)
+      const bakedStill = !!baked && baked.endsWith('.png')
       const sequence = (clip.kind === 'text' && !animated && clip.karaoke?.enabled && clip.karaoke.words.length) ||
         (clip.kind === 'shape' && clip.presenter?.mouths.length)
       const staticGraphic = !baked && !sequence && still && (clip.kind === 'text' || clip.kind === 'shape')
@@ -589,7 +590,13 @@ export function exportGraph(
       const graded = baked || clip.kind === 'text' || clip.kind === 'shape'
       const videoInput = inputIndex++
       let audioInput = videoInput
-      if (baked) {
+      if (bakedStill) {
+        inputs.push('-framerate', rate, '-loop', '1', '-t', span, ...inputFile(baked))
+        if (hasAudio) {
+          audioInput = inputIndex++
+          inputs.push('-ss', seconds(clip.in), '-t', sourceSpan, ...inputFile(file))
+        }
+      } else if (baked) {
         inputs.push(...inputFile(baked))
         if (hasAudio) {
           audioInput = inputIndex++

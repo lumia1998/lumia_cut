@@ -1,7 +1,8 @@
 import { createRoot } from 'react-dom/client'
-import { useEffect, useState, type CSSProperties, type PointerEvent as ReactPointerEvent } from 'react'
-import { Workshop } from './features/style-skills/Workshop'
+import { lazy, Suspense, useEffect, useState, type CSSProperties, type PointerEvent as ReactPointerEvent } from 'react'
 import { failure, invokeStudio, saveDraft, useStudio } from './features/style-skills/client'
+
+const Workshop = lazy(() => import('./features/style-skills/Workshop').then((m) => ({ default: m.Workshop })))
 import {
   ArrowUpFromLine,
   ArrowLeftRight,
@@ -322,7 +323,9 @@ function App() {
         </Button>
       </header>
       {workshop ? (
-        <Workshop back={back} />
+        <Suspense fallback={null}>
+          <Workshop back={back} />
+        </Suspense>
       ) : (
         <>
           <div className="upper" data-pane={showLibrary ? 'library' : 'inspector'}>

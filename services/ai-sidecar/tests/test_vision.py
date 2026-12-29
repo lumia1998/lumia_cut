@@ -1,5 +1,5 @@
 import numpy as np
-from app.vision import SECOND, compute_reframe_trajectory, inpaint_array, track_template_frames
+from app.vision import SECOND, _ncc_score_map, compute_reframe_trajectory, inpaint_array, track_template_frames
 
 
 def test_auto_reframe_tracks_subject_moving_left_to_right():
@@ -69,3 +69,21 @@ def test_inpaint_array_cleanly_erases_watermark_patch():
     repaired = inpaint_array(corrupted, mask, iterations=40)
     err = np.abs(repaired[mask].astype(float) - bg[mask].astype(float)).mean()
     assert err < 5.0
+
+
+def test_ncc_score_map_matches_naive_zero_mean_ncc():
+    rng = np.random.default_rng(7)
+    region = rng.uniform(0.0, 255.0, size=(45, 53)).astype(np.float32)
+    template = region[11:27, 17:35].copy() + rng.normal(0, 3.0, size=(16, 18)).astype(np.float32)
+    t_zero = template - template.mean()
+    t_norm = float(np.linalg.norm(t_zero)) + 1e-6
+    fast = _ncc_score_map(region, t_zero, t_norm)
+    th, tw = template.shape
+    naive = np.empty_like(fast)
+    for dy in range(fast.shape[0]):
+        for dx in range(fast.shape[1]):
+            cand = region[dy : dy + th, dx : dx + tw]
+            cz = cand - cand.mean()
+            denom = float(np.linalg.norm(cz)) * t_norm
+            naive[dy, dx] = float((cz * t_zero).sum() / denom) if denom > 1e-5 else -1.0
+    assert np.allclose(fast, naive, atol=1e-4)

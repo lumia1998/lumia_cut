@@ -1,7 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto'
 import type { BigIntStats } from 'node:fs'
 import { lstat, mkdir, open, readFile, readdir, rename, rm, stat } from 'node:fs/promises'
-import { isDeepStrictEqual } from 'node:util'
 import { join, resolve } from 'node:path'
 import { availableParallelism, totalmem } from 'node:os'
 import {
@@ -48,13 +47,41 @@ function parseProject(value: unknown, key: string) {
   return project
 }
 
+function sameJsonValue(a: unknown, b: unknown): boolean {
+  if (a === b) return true
+  if (a === null || b === null || typeof a !== 'object' || typeof b !== 'object') return false
+  if (Array.isArray(a)) {
+    if (!Array.isArray(b) || a.length !== b.length) return false
+    for (let i = 0; i < a.length; i++) {
+      if (!sameJsonValue(a[i] === undefined ? null : a[i], b[i] === undefined ? null : b[i])) return false
+    }
+    return true
+  }
+  if (Array.isArray(b)) return false
+  const left = a as Record<string, unknown>
+  const right = b as Record<string, unknown>
+  const leftKeys = Object.keys(left)
+  let definedLeft = 0
+  for (let i = 0; i < leftKeys.length; i++) {
+    const key = leftKeys[i]
+    const lv = left[key]
+    if (lv === undefined) continue
+    definedLeft++
+    const rv = right[key]
+    if (rv === undefined || !sameJsonValue(lv, rv)) return false
+  }
+  const rightKeys = Object.keys(right)
+  let definedRight = 0
+  for (let i = 0; i < rightKeys.length; i++) {
+    if (right[rightKeys[i]] !== undefined) definedRight++
+  }
+  return definedLeft === definedRight
+}
+
 function sameProject(a: Project, b: Project) {
   if (a === b) return true
   if (a.id !== b.id || a.revision !== b.revision) return false
-  // IPC can include optional keys with undefined values, JSON omits them.
-  const left = JSON.stringify(a)
-  const right = JSON.stringify(b)
-  return left === right || isDeepStrictEqual(JSON.parse(left), JSON.parse(right))
+  return sameJsonValue(a, b)
 }
 
 function fileDigest(bytes: string | Buffer | undefined) {

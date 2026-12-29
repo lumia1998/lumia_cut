@@ -1,13 +1,56 @@
 import type { DragEvent } from 'react'
-import { dropPosition, insertEffect, type DropSpot } from '@lumia/editor-core'
-import { SECOND, allClips, frame, snapFrame, videoEffectType, type Kind } from '@lumia/core-schema'
+import { assetById, dropPosition, insertEffect, snapDrop, type DropSpot } from '@lumia/editor-core'
+import { SECOND, frame, snapFrame, videoEffectType, type Kind } from '@lumia/core-schema'
 import { add, commit, importMedia, notify, seek, set, state } from './state'
 
 export const gutter = 128
-export function spotAt(content: HTMLElement, y: number): DropSpot {
-  const rows = content.querySelectorAll<HTMLElement>('[data-lane]')
-  for (const [index, row] of rows.entries()) {
-    const rect = row.getBoundingClientRect()
+
+function measureRows(content: HTMLElement) {
+  return Array.from(content.querySelectorAll<HTMLElement>('[data-lane]'), (row) => ({
+    row,
+    rect: row.getBoundingClientRect(),
+    top: row.offsetTop,
+    height: row.offsetHeight,
+  }))
+}
+
+export function watchDropGeometry(content: HTMLElement) {
+  const scroll = content.parentElement!
+  let cached: { box: DOMRect; rows: ReturnType<typeof measureRows> } | undefined
+  const invalidate = () => { cached = undefined }
+  const observer = new ResizeObserver(invalidate)
+  let observing = false
+  window.addEventListener('scroll', invalidate, true)
+  window.addEventListener('resize', invalidate)
+  let zoom = state().zoom
+  let tracks = state().project.tracks
+  return {
+    read() {
+      const current = state()
+      if (!cached || zoom !== current.zoom || tracks !== current.project.tracks) {
+        zoom = current.zoom
+        cached = { box: scroll.getBoundingClientRect(), rows: measureRows(content) }
+        if (!observing || tracks !== current.project.tracks) {
+          tracks = current.project.tracks
+          observer.disconnect()
+          observer.observe(scroll)
+          observer.observe(content)
+          for (const { row } of cached.rows) observer.observe(row)
+          observing = true
+        }
+      }
+      return cached
+    },
+    dispose() {
+      observer.disconnect()
+      window.removeEventListener('scroll', invalidate, true)
+      window.removeEventListener('resize', invalidate)
+    },
+  }
+}
+
+export function spotAt(content: HTMLElement, y: number, rows = measureRows(content)): DropSpot {
+  for (const [index, { rect, row }] of rows.entries()) {
     if (y < rect.top + 9) return { boundary: index }
     if (y < rect.bottom - 9) return { trackId: row.dataset.lane }
   }
@@ -40,18 +83,19 @@ export function showGuide(
   start: number,
   end: number,
   movingId?: string,
+  rows = measureRows(content),
 ) {
   const { project, zoom } = state()
   const guide = content.querySelector<HTMLElement>('.drop-guide')!
-  const rows = content.querySelectorAll<HTMLElement>('[data-lane]')
   const { row, lane } = dropPosition(project, kind, start, end, spot, movingId)
   const target = rows[row]
-  const top = target?.offsetTop ?? rows[rows.length - 1].offsetTop + rows[rows.length - 1].offsetHeight
+  const last = rows[rows.length - 1]
+  const top = target?.top ?? last.top + last.height
   const create = !lane
   guide.hidden = false
   guide.classList.toggle('new-track', create)
   guide.style.top = top + (create ? -9 : 4) + 'px'
-  guide.style.height = (create ? 18 : target.offsetHeight - 8) + 'px'
+  guide.style.height = (create ? 18 : target.height - 8) + 'px'
   guide.style.left = gutter + (start / SECOND) * zoom + 'px'
   guide.style.width = Math.max(12, ((end - start) / SECOND) * zoom) + 'px'
 }
@@ -64,33 +108,19 @@ export function dropOnTimeline(event: DragEvent<HTMLDivElement>, final: boolean)
   const effect = data.types.includes('application/x-lumia-effect')
   if (!external && !effect && !data.types.includes('application/x-lumia')) return
   event.preventDefault()
-  const asset =
-    draggingAsset ?? project.assets.find((item) => item.id === data.getData('application/x-lumia'))
+  const asset = draggingAsset ?? assetById(project.assets).get(data.getData('application/x-lumia'))
   if (!external && !effect && !asset) return
-  const spot = spotAt(content, event.clientY)
+  const rows = measureRows(content)
+  const spot = spotAt(content, event.clientY, rows)
   const x = event.clientX - content.getBoundingClientRect().left - gutter
   const step = frame(project.fps)
   const span = asset ? Math.floor(asset.durationTicks / step) * step : SECOND
   let at = Math.max(0, (x / zoom) * SECOND)
   let snappedPoint: number | undefined
   if (project.settings.snapping && !event.altKey) {
-    let distance = (8 / zoom) * SECOND
-    const points = [
-      0,
-      tick,
-      ...project.bookmarks.map((b) => b.at),
-      ...allClips(project.tracks).flatMap((c) => [c.start, c.end]),
-    ]
-    const original = at
-    for (const point of points) {
-      for (const candidate of asset ? [point, point - span] : [point]) {
-        if (candidate >= 0 && Math.abs(original - candidate) < distance) {
-          distance = Math.abs(original - candidate)
-          at = candidate
-          snappedPoint = point
-        }
-      }
-    }
+    const snap = snapDrop(project, at, asset ? span : 0, tick, (8 / zoom) * SECOND)
+    at = snap.start
+    snappedPoint = snap.snapped
   }
   at = snapFrame(at, project.fps)
   if (final) {
@@ -110,7 +140,7 @@ export function dropOnTimeline(event: DragEvent<HTMLDivElement>, final: boolean)
   }
   const kind = effect ? 'effect' : asset?.kind ?? (data.items[0]?.type.startsWith('audio/') ? 'audio' : 'video')
   try {
-    showGuide(content, spot, kind, at, at + span)
+    showGuide(content, spot, kind, at, at + span, undefined, rows)
     if (snappedPoint !== undefined) showSnapLine(content, snappedPoint)
     else clearSnapLine(content)
     data.dropEffect = 'copy'

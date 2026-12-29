@@ -13,9 +13,9 @@ import {
 import { Expand, Pause, Play, SkipBack, SkipForward, Monitor, Maximize2, Minimize2, Scan } from 'lucide-react'
 import {
   SECOND,
-  duration,
   frame,
   isAdjustmentLayer,
+  isGpuTransition,
   karaokeStops,
   lanes,
   mouthAt,
@@ -28,15 +28,19 @@ import {
   type ClipFilter,
   type ClipMask,
   type Project,
+  type Track,
 } from '@lumia/core-schema'
 import { Tool } from '../../components/ui'
 import { trackPointer } from '../../components/pointer'
-import { choose, notify, seek, set, state, toggle, update, useEditor } from './state'
+import { choose, notify, seek, selectionIds, set, state, toggle, update, useEditor } from './state'
 import { layerSize, paint, type Graphic } from './graphics'
 import { TextContent } from './TextContent'
 import { Motion } from './Effects'
 import { useAI, aiSet } from './assistantState'
-import { activeLayers, cropWindow, needsShader, pictureEffects, pictureLayout, resolveMaskAt, scaleAxes, sourceTick, transformAt, transitionPreview, updateTransform, visualLayers, volumeFactorAt } from '@lumia/editor-core'
+import {
+  activeLayers, cropWindow, needsShader, pictureEffects, pictureLayout, resolveMaskAt, scaleAxes,
+  sourceTick, timelineDuration as duration, transformAt, transitionPreview, updateTransform, visualLayers, volumeFactorAt,
+} from '@lumia/editor-core'
 import { pictureRenderer } from '../../../shared/picture'
 import { instantaneousSpeed } from '@lumia/core-schema'
 import { createAudioFxGraph, prepareAudioFx, scheduleAudioGain, type AudioFxGraph } from './audioFx'
@@ -216,6 +220,10 @@ function drawBackdrop(
 
 type AdjustmentClip = Extract<Clip, { kind: 'shape' }>
 
+function animatedMask(mask?: ClipMask) {
+  return Boolean(mask?.keys?.length || mask?.layers?.some((layer) => layer.keys?.length))
+}
+
 const Picture = memo(function Picture({
   clip, effects, version, shader, backdrop, adjustment, compositeBackground, ...playback
 }: {
@@ -311,11 +319,15 @@ const Picture = memo(function Picture({
     draw()
     const events = ['load', 'loadeddata', 'seeked', 'canplay']
     for (const event of events) node.addEventListener(event, draw)
-    const unsubscribe = useEditor.subscribe((next, prev) => {
-      if (next.tick !== prev.tick && (gpu || node instanceof HTMLVideoElement)) draw()
-    })
+    const animated = node instanceof HTMLVideoElement || (gpu && (
+      effects.length || grade.filter?.grain || animatedMask(grade.mask) || clip.portrait ||
+      isGpuTransition(clip.transitionIn?.type) || isGpuTransition(clip.transitionOut?.type)
+    ))
+    const unsubscribe = animated ? useEditor.subscribe((next, prev) => {
+      if (next.tick !== prev.tick) draw()
+    }) : undefined
     return () => {
-      unsubscribe()
+      unsubscribe?.()
       for (const event of events) node.removeEventListener(event, draw)
     }
   }, [clip, effects, gpu, version, path, lut, backdrop, adjustment, compositeBackground])
@@ -454,7 +466,7 @@ function renderMaskAlpha(
 function cssMaskStyle(mask?: ClipMask, localTick = 0): CSSProperties {
   const active = resolveMaskAt(mask, localTick)
   if (!active || active.shape === 'none') return {}
-  const animated = Boolean(mask?.keys?.length || mask?.layers?.some((l) => l.keys?.length))
+  const animated = animatedMask(mask)
   if (!animated && mask) {
     const cached = masks.get(mask)
     if (cached) return cached
@@ -656,6 +668,58 @@ function marquee(e: PointerEvent<HTMLDivElement>, onOpenAssistant: () => void) {
     choose(keys)
   })
 }
+
+function prepareLayer(p: Project, lane: Track, clip: Clip) {
+  const bg = p.settings.background
+  const picture = clip.kind === 'video' || clip.kind === 'image'
+  const backdrop: Backdrop | undefined = picture && lane === p.tracks.main &&
+    (bg?.mode === 'blur' || bg?.mode === 'extend')
+    ? {
+        ref: createRef<HTMLCanvasElement>(),
+        mode: bg.mode,
+        radius: bg.mode === 'extend' ? 14 : (bg.blur ?? 24),
+        size: p.canvas,
+      }
+    : undefined
+  return {
+    lane, clip, backdrop, size: layerSize(clip, p),
+    effects: picture ? pictureEffects(p, clip) : [],
+  }
+}
+
+// Keep canvas refs local to this preview. Only measure and resolve effects for visible clips.
+function createLayerCache() {
+  const lanesByTrack = new WeakMap<Track, ReturnType<typeof visualLayers>>()
+  return (p: Project) => {
+    const tracks = lanes(p.tracks)
+    const items = tracks.filter((lane) => !lane.hidden).map((lane) => {
+      let layers = lanesByTrack.get(lane)
+      if (!layers) {
+        layers = visualLayers(lane)
+        lanesByTrack.set(lane, layers)
+      }
+      return { lane, layers }
+    })
+    const prepared = new WeakMap<Clip, ReturnType<typeof prepareLayer>>()
+    const activeAt = (tick: number, missing: Set<string>) => {
+      const active = []
+      for (const { lane, layers } of items) {
+        for (const { clip } of activeLayers(layers, tick)) {
+          if ('assetId' in clip && missing.has(clip.assetId)) continue
+          let layer = prepared.get(clip)
+          if (!layer) {
+            layer = prepareLayer(p, lane, clip)
+            prepared.set(clip, layer)
+          }
+          active.push(layer)
+        }
+      }
+      return active
+    }
+    return { anySolo: tracks.some((lane) => lane.solo), activeAt }
+  }
+}
+
 const Layers = memo(function Layers({
   p,
   playing,
@@ -674,32 +738,14 @@ const Layers = memo(function Layers({
   onEndEditText: () => void
 }) {
   const tick = useEditor((s) => s.tick)
-  const selected = useEditor((s) => s.selected)
+  const selected = useEditor((s) => selectionIds(s.selected))
   const missing = useEditor((s) => s.missing)
+  const missingIds = useMemo(() => new Set(missing), [missing])
   const version = useEditor((s) => s.mediaVersion)
   const bg = p.settings.background
-  const items = useMemo(
-    () =>
-      lanes(p.tracks)
-        .filter((t) => !t.hidden)
-        .map((lane) => visualLayers(lane).map(({ clip, hold }) => ({
-          lane, clip, hold, size: layerSize(clip, p),
-          effects: clip.kind === 'video' || clip.kind === 'image' ? pictureEffects(p, clip) : [],
-          backdrop: (bg?.mode === 'blur' || bg?.mode === 'extend') && lane.id === p.tracks.main.id &&
-            (clip.kind === 'video' || clip.kind === 'image')
-            ? {
-                ref: createRef<HTMLCanvasElement>(),
-                mode: bg.mode,
-                radius: bg.mode === 'extend' ? 14 : (bg.blur ?? 24),
-                size: p.canvas,
-              } satisfies Backdrop
-            : undefined,
-        }))),
-    [p, bg],
-  )
-  const active = items
-    .flatMap((lane) => activeLayers(lane, tick))
-    .filter(({ clip }) => !('assetId' in clip && missing.includes(clip.assetId)))
+  const [prepare] = useState(createLayerCache)
+  const { activeAt, anySolo } = useMemo(() => prepare(p), [prepare, p])
+  const active = activeAt(tick, missingIds)
   // A single full-canvas source and its solid background can be composited inside the shader.
   // All other stacks keep the adjustment above the composite in track order.
   const visuals = active.filter(({ clip }) => clip.kind !== 'audio' && clip.kind !== 'effect')
@@ -780,7 +826,7 @@ const Layers = memo(function Layers({
           </div>
         )}
         <div
-          className={'plane ' + (selected.includes(clip.id) && !playing && !readOnly ? 'current' : '')}
+          className={'plane ' + (selected.has(clip.id) && !playing && !readOnly ? 'current' : '')}
           style={{
             translate: `var(--drag-offset, ${t.x * 100 + tr.offsetXPercent}% ${t.y * 100}%)`,
             transform: `var(--drag-transform, rotate(${t.rotation}deg) scale(${scale.x}, ${scale.y}))`,
@@ -824,12 +870,12 @@ const Layers = memo(function Layers({
             ) : clip.kind === 'video' || clip.kind === 'image' ? (
               <Picture clip={clip} effects={effects} shader={shader} version={version} backdrop={backdrop} adjustment={adjustment}
                 compositeBackground={adjustment ? canvasColor : undefined}
-                muted={lane.muted || (lanes(p.tracks).some((l) => l.solo) && !lane.solo)}
+                muted={lane.muted || (anySolo && !lane.solo)}
                 playing={playing && tick < clip.end} trackGain={lane.gain} trackPan={lane.pan} />
             ) : (
               <Playback
                 clip={clip}
-                muted={lane.muted || (lanes(p.tracks).some((l) => l.solo) && !lane.solo)}
+                muted={lane.muted || (anySolo && !lane.solo)}
                 playing={playing}
                 trackGain={lane.gain ?? 1}
                 trackPan={lane.pan ?? 0}
@@ -871,7 +917,7 @@ const Layers = memo(function Layers({
               {inlineEditing && clip.kind === 'text' ? (
                 <TextContent clip={clip} onEnd={onEndEditText} />
               ) : (
-                selected.includes(clip.id) && (
+                selected.has(clip.id) && (
                   <>
                     <i data-handle="scale-nw" title="缩放" style={handleStyle} />
                     <i data-handle="scale-ne" title="缩放" style={handleStyle} />

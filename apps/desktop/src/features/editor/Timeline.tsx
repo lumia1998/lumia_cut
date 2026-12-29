@@ -1,4 +1,4 @@
-import { memo, useLayoutEffect, useMemo, useRef, useState, type PointerEvent, type RefObject } from 'react'
+import { memo, useCallback, useLayoutEffect, useMemo, useRef, useState, type PointerEvent, type RefObject } from 'react'
 import {
   AudioLines,
   BookmarkPlus,
@@ -34,29 +34,32 @@ import {
 } from 'lucide-react'
 import {
   addAdjustmentLayer,
+  assetById,
+  clipById,
+  clipsInRange,
   detachSound,
   detectBeatBookmarks,
-  drag,
   dropClip,
   linkClips,
   magneticRemove,
   makeTrack,
+  prepareDragSession,
   replace,
   rippleRemove,
   rollEdit,
   setClipSpeed,
   setClipUnlinked,
   slipEdit,
+  timelineDuration as duration,
   timelineTick,
   timelineRows,
   uid,
   unlinkClips,
   type DropSpot,
 } from '@lumia/editor-core'
-import { clearGuide, clearSnapLine, dropOnTimeline, gutter, showGuide, showSnapLine, spotAt } from './drop'
+import { clearGuide, clearSnapLine, dropOnTimeline, gutter, showGuide, showSnapLine, spotAt, watchDropGeometry } from './drop'
 import {
   SECOND,
-  duration,
   filterCatalog,
   frame,
   isAdjustmentLayer,
@@ -64,6 +67,7 @@ import {
   transitionCatalog,
   videoEffects,
   type Clip,
+  type MediaAsset,
   type Project,
   type Track,
 } from '@lumia/core-schema'
@@ -89,6 +93,7 @@ import {
   pasteClipAttributes,
   scene,
   seek,
+  selectionIds,
   set,
   splitScenes,
   state,
@@ -115,9 +120,8 @@ function Toolbar({
   const redo = useEditor((s) => s.redo)
   const disabled = useEditor((s) => !s.selected.length)
   const selection = useEditor((store) => store.selected)
-  const video = p.tracks.main.clips.concat(p.tracks.overlay.flatMap((lane) => lane.clips))
-    .find((clip) => selection.length === 1 && clip.id === selection[0])
-  const nested = video?.kind === 'video' && p.assets.find((asset) => asset.id === video.assetId)?.compoundSceneId
+  const video = selection.length === 1 ? clipById(p.tracks).get(selection[0]) : undefined
+  const nested = video?.kind === 'video' && assetById(p.assets).get(video.assetId)?.compoundSceneId
   const toggle = (key: 'snapping' | 'ripple') =>
     commit('编辑模式', [{ type: 'settings', settings: { ...p.settings, [key]: !p.settings[key] } }])
   return (
@@ -374,7 +378,7 @@ function selectArea(event: PointerEvent<HTMLDivElement>, scroll: HTMLDivElement)
     const from = (left - gutter) * SECOND / zoom
     const to = (right - gutter) * SECOND / zoom
     const ids = regions.filter((r) => r.lane && !r.lane.locked && r.bottom > top && r.top < bottom)
-      .flatMap((r) => r.lane.clips.filter((clip) => clip.end > from && clip.start < to).map((clip) => clip.id))
+      .flatMap((r) => clipsInRange(r.lane.clips, from, to).map((clip) => clip.id))
     choose(event.ctrlKey ? [...new Set([...selected, ...ids])] : ids)
   }
   trackPointer(event.pointerId, move, (e) => {
@@ -389,7 +393,7 @@ function beginDrag(event: PointerEvent<HTMLButtonElement>, item: Clip, lane: Tra
   const { project: p, tick, selected } = state()
   const handle = (event.target as HTMLElement).dataset.edge
   const multi = event.ctrlKey || event.metaKey || (event.shiftKey && !handle)
-  const active = selected.includes(item.id)
+  const active = selectionIds(selected).has(item.id)
   const ids = multi
     ? active
       ? selected.filter((id) => id !== item.id)
@@ -399,7 +403,7 @@ function beginDrag(event: PointerEvent<HTMLButtonElement>, item: Clip, lane: Tra
       : [item.id]
   choose(ids)
   set({ playing: false })
-  if (lane.locked || !ids.includes(item.id)) return
+  if (lane.locked || !selectionIds(ids).has(item.id)) return
   const edge = ((event.target as HTMLElement).dataset.edge ?? 'move') as 'start' | 'end' | 'move'
   const isSlip = edge === 'move' && event.altKey && (item.kind === 'video' || item.kind === 'audio')
   const adjacentForRoll =
@@ -409,8 +413,14 @@ function beginDrag(event: PointerEvent<HTMLButtonElement>, item: Clip, lane: Tra
   const origin = event.clientX
   const content = event.currentTarget.closest<HTMLElement>('.track-inner')!
   const source = event.currentTarget
+  const drag = isSlip || adjacentForRoll
+    ? undefined
+    : prepareDragSession(p, ids, item, edge, tick, event.altKey || event.shiftKey)
+  let geometry: ReturnType<typeof watchDropGeometry> | undefined
   const targets = new Map(
-    [...document.querySelectorAll<HTMLElement>('[data-clip]')].map((el) => [el.dataset.clip, el]),
+    [...document.querySelectorAll<HTMLElement>('[data-clip]')].map((el) => [
+      el.dataset.clip, { el, left: parseFloat(el.style.left) },
+    ] as const),
   )
   let changes: Clip[] = []
   let slipDelta = 0
@@ -419,10 +429,20 @@ function beginDrag(event: PointerEvent<HTMLButtonElement>, item: Clip, lane: Tra
   const reset = () => {
     clearGuide(content)
     source.style.opacity = ''
-    for (const el of targets.values()) {
+    for (const { el } of targets.values()) {
       el.style.translate = ''
       el.style.pointerEvents = ''
       el.style.removeProperty('--proposed')
+    }
+  }
+  const paintChanges = () => {
+    for (const c of changes) {
+      const target = targets.get(c.id)
+      if (!target) continue
+      const { el, left } = target
+      el.style.pointerEvents = 'none'
+      el.style.translate = (c.start / SECOND) * zoom - left + 'px'
+      el.style.setProperty('--proposed', ((c.end - c.start) / SECOND) * zoom + 'px')
     }
   }
   const move = (e: globalThis.PointerEvent) => {
@@ -443,60 +463,35 @@ function beginDrag(event: PointerEvent<HTMLButtonElement>, item: Clip, lane: Tra
         changes = []
       }
       if (!changes.length) return reset()
-      for (const c of changes) {
-        const el = targets.get(c.id)
-        if (!el) continue
-        el.style.pointerEvents = 'none'
-        const dx = (c.start / SECOND) * zoom - parseFloat(el.style.left)
-        el.style.translate = dx + 'px'
-        el.style.setProperty('--proposed', ((c.end - c.start) / SECOND) * zoom + 'px')
-      }
-      return
+      return paintChanges()
     }
-    const bypassSnap = !isSlip && (e.altKey || (!adjacentForRoll && e.shiftKey))
+    if (!drag) return
     let snappedAt: number | undefined
-    changes = drag(
-      p,
-      ids,
-      item,
-      edge,
-      delta,
-      (7 / zoom) * SECOND,
-      tick,
-      undefined,
-      (at) => {
-        snappedAt = at
-      },
-      bypassSnap,
-    )
-    if (snappedAt !== undefined) showSnapLine(content, snappedAt)
-    else clearSnapLine(content)
+    changes = drag(delta, (7 / zoom) * SECOND, undefined, (at) => { snappedAt = at }, e.altKey || e.shiftKey)
     if (edge === 'move' && changes.length === 1) {
-      const box = content.parentElement!.getBoundingClientRect()
+      geometry ??= watchDropGeometry(content)
+      const { box, rows } = geometry.read()
       invalid =
         e.clientY < box.top || e.clientY > box.bottom || e.clientX < box.left || e.clientX > box.right
       if (invalid) return clearGuide(content)
-      spot = spotAt(content, e.clientY)
+      spot = spotAt(content, e.clientY, rows)
       source.style.opacity = '0.4'
       try {
-        showGuide(content, spot, item.kind, changes[0].start, changes[0].end, item.id)
+        showGuide(content, spot, item.kind, changes[0].start, changes[0].end, item.id, rows)
         if (snappedAt !== undefined) showSnapLine(content, snappedAt)
+        else clearSnapLine(content)
       } catch {
         invalid = true
         clearGuide(content)
       }
       return
     }
-    for (const c of changes) {
-      const el = targets.get(c.id)
-      if (!el) continue
-      el.style.pointerEvents = 'none'
-      const dx = (c.start / SECOND) * zoom - parseFloat(el.style.left)
-      el.style.translate = dx + 'px'
-      el.style.setProperty('--proposed', ((c.end - c.start) / SECOND) * zoom + 'px')
-    }
+    if (snappedAt !== undefined) showSnapLine(content, snappedAt)
+    else clearSnapLine(content)
+    paintChanges()
   }
   trackPointer(event.pointerId, move, (e) => {
+    geometry?.dispose()
     reset()
     if (!e || invalid) return
     if (p !== state().project) return notify('工程已更新，请重新拖动')
@@ -528,24 +523,33 @@ function beginDrag(event: PointerEvent<HTMLButtonElement>, item: Clip, lane: Tra
 const Segment = memo(function Segment({
   item,
   lane,
-  p,
+  asset,
+  fps,
   zoom,
   onMenu,
 }: {
   item: Clip
   lane: Track
-  p: Project
+  asset?: MediaAsset
+  fps: Project['fps']
   zoom: number
   onMenu: (e: React.MouseEvent, item: Clip, lane: Track) => void
 }) {
-  const active = useEditor((s) => s.selected.includes(item.id))
   const ref = useRef<HTMLButtonElement>(null)
+  const active = useEditor((s) => selectionIds(s.selected).has(item.id))
   useLayoutEffect(() => {
     if (active && state().selected.length === 1 && state().selected[0] === item.id) {
       ref.current?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
     }
   }, [active, item.id, item.trackId])
-  const asset = 'assetId' in item ? p.assets.find((a) => a.id === item.assetId) : undefined
+  const waveform = useMemo(() => {
+    if (!asset?.waveform) return null
+    const peaks = asset.waveform.slice(
+      Math.floor((item.in / asset.durationTicks) * 384),
+      Math.ceil((item.out / asset.durationTicks) * 384),
+    )
+    return <Waveform peaks={peaks} />
+  }, [asset, item.in, item.out])
   const name =
     item.kind === 'effect' ? videoEffects[item.fx.type].label : isAdjustmentLayer(item)
       ? '调节图层'
@@ -651,14 +655,7 @@ const Segment = memo(function Segment({
       {asset?.thumbnail && (
         <div className="strip" style={{ backgroundImage: 'url(lumia://thumbnail/' + asset.id + ')' }} />
       )}
-      {asset?.waveform && (
-        <Waveform
-          peaks={asset.waveform.slice(
-            Math.floor((item.in / asset.durationTicks) * 384),
-            Math.ceil((item.out / asset.durationTicks) * 384),
-          )}
-        />
-      )}
+      {waveform}
       {fadeIn > 0 && (
         <span
           className="clip-fade in"
@@ -694,7 +691,7 @@ const Segment = memo(function Segment({
       <span className="clip-name truncate">
         {name}
         {clipWidth > 155 && (
-          <span className="clip-length">{timecode(item.end - item.start, p.fps).slice(3)}</span>
+          <span className="clip-length">{timecode(item.end - item.start, fps).slice(3)}</span>
         )}
       </span>
       {badges.length > 0 && clipWidth - badgeLeft - badgeRight >= 34 && (
@@ -727,6 +724,7 @@ type ContextState =
 
 export function Timeline() {
   const p = useEditor((s) => s.project)
+  const assets = assetById(p.assets)
   const zoom = useEditor((s) => s.zoom)
   const scroll = useRef<HTMLDivElement>(null)
   const zoomAnchorRef = useRef<{ timeAtCursor: number; pointerX: number } | null>(null)
@@ -776,13 +774,13 @@ export function Timeline() {
     }
   }, [])
   const closeMenu = () => setMenu(null)
-  const openClipMenu = (e: React.MouseEvent, item: Clip, lane: Track) => {
+  const openClipMenu = useCallback((e: React.MouseEvent, item: Clip, lane: Track) => {
     e.preventDefault()
     e.stopPropagation()
-    if (!state().selected.includes(item.id)) choose([item.id])
+    if (!selectionIds(state().selected).has(item.id)) choose([item.id])
     set({ playing: false })
     setMenu({ kind: 'clip', x: e.clientX, y: e.clientY, clip: item, lane })
-  }
+  }, [])
   const openTrackMenu = (e: React.MouseEvent) => {
     if ((e.target as HTMLElement).closest('[data-clip]')) return
     e.preventDefault()
@@ -827,7 +825,7 @@ export function Timeline() {
   }
   const menuClipAsset =
     menu?.kind === 'clip' && 'assetId' in menu.clip
-      ? p.assets.find((a) => a.id === (menu.clip as Extract<Clip, { assetId: string }>).assetId)
+      ? assets.get(menu.clip.assetId)
       : undefined
   return (
     <section className="panel timeline" aria-label="时间线">
@@ -942,15 +940,18 @@ export function Timeline() {
                   </span>
                 )}
                 <Ghost lane={lane.id} zoom={zoom} />
-                {lane.clips
-                  .filter(
-                    (c) =>
-                      (c.end / SECOND) * zoom > bounds.left - 300 &&
-                      (c.start / SECOND) * zoom < bounds.left + bounds.width + 300,
-                  )
-                  .map((c) => (
-                    <Segment key={c.id} p={p} lane={lane} item={c} zoom={zoom} onMenu={openClipMenu} />
-                  ))}
+                {clipsInRange(lane.clips, bounds.left - 300, bounds.left + bounds.width + 300,
+                  (tick) => (tick / SECOND) * zoom).map((c) => (
+                  <Segment
+                    key={c.id}
+                    lane={lane}
+                    item={c}
+                    asset={'assetId' in c ? assets.get(c.assetId) : undefined}
+                    fps={p.fps}
+                    zoom={zoom}
+                    onMenu={openClipMenu}
+                  />
+                ))}
               </div>
             </div>
           ))}

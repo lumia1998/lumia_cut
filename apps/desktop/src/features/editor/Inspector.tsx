@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useMemo, useState } from 'react'
 import {
   AlignCenter,
   AlignLeft,
@@ -51,6 +51,7 @@ import {
   type Clip,
   type FilterPreset,
   type MaskShape,
+  type PictureClip,
   type PresenterExpression,
   type ProxySize,
   type TextBubble,
@@ -59,6 +60,8 @@ import {
   type VoicePreset,
 } from '@lumia/core-schema'
 import {
+  assetById,
+  clipById,
   autoCutToBeats,
   autoDuckBgm,
   autoMatchSfx,
@@ -174,11 +177,11 @@ export function Colors({
 }
 import { Control } from './Control'
 
-function VolumeControls({ item, tick, locked }: {
+function VolumeControls({ item, locked }: {
   item: Extract<Clip, { kind: 'video' | 'audio' }>
-  tick: number
   locked: boolean
 }) {
+  const tick = useEditor((s) => s.tick)
   const local = tick - item.start
   const keys = item.volumeKeys ?? []
   const value = volumeFactorAt(keys, local)
@@ -368,12 +371,53 @@ function VideoMattingControls({ item, height, disabled }: {
   )
 }
 
-function Properties({ item }: { item: Exclude<Clip, { kind: 'effect' }> }) {
+function LiveMaskEditor({ item, locked }: { item: PictureClip; locked: boolean }) {
+  const tick = useEditor((s) => s.tick)
+  return <MaskEditor item={item} mask={item.mask!} tick={tick} locked={locked} />
+}
+
+function MouthControls({ item }: { item: Extract<Clip, { kind: 'shape' }> }) {
+  const frameIdx = useEditor((s) => {
+    const localTick = Math.max(0, Math.min(item.out - 1, item.in + Math.max(0, s.tick - item.start)))
+    return Math.min(item.presenter!.mouths.length - 1, Math.floor((localTick * mouthRate) / SECOND))
+  })
+  const curMouth = Number(item.presenter!.mouths[frameIdx] ?? '0')
+  const setMouthRange = (mouth: number) => {
+    const chars = item.presenter!.mouths.split('')
+    const radius = 2
+    for (let i = Math.max(0, frameIdx - radius); i <= Math.min(chars.length - 1, frameIdx + radius); i++) {
+      chars[i] = String(mouth)
+    }
+    update({ ...item, presenter: { ...item.presenter!, mouths: chars.join('') } })
+  }
+  return (
+    <div className="flex flex-col gap-1 pt-1 border-t border-[var(--slate-4)]">
+      <span className="text-xs text-[var(--muted)]">
+        口型手动修正（当前第 {frameIdx + 1} 格 · 状态 {curMouth}）
+      </span>
+      <div className="flex gap-1" role="group" aria-label="手动修正口型">
+        {(['闭嘴', '微张', '中开', '大张', '圆唇'] as const).map((label, m) => (
+          <Button
+            key={m}
+            className="small grow"
+            aria-pressed={curMouth === m}
+            onClick={() => setMouthRange(m)}
+          >
+            {label}
+          </Button>
+        ))}
+      </div>
+    </div>
+  )
+}
+
+function TransformControls({ item, locked }: {
+  item: Exclude<Clip, { kind: 'audio' | 'effect' }>
+  locked: boolean
+}) {
   const p = useEditor((s) => s.project)
-  const locked = Boolean(lanes(p.tracks).find((lane) => lane.id === item.trackId)?.locked)
-  const asset = 'assetId' in item ? p.assets.find((a) => a.id === item.assetId) : undefined
-  const currentTick = useEditor((s) => s.tick)
-  const at = item.keyframes?.length ? currentTick : item.start
+  const asset = 'assetId' in item ? assetById(p.assets).get(item.assetId) : undefined
+  const at = useEditor((s) => item.keyframes?.length ? s.tick : item.start)
   const keyOutOfRange = locked || (!!item.keyframes?.length && (at < item.start || at >= item.end))
   const t = transformAt(item, at)
   const axes = scaleAxes(item, t.scale)
@@ -381,6 +425,126 @@ function Properties({ item }: { item: Exclude<Clip, { kind: 'effect' }> }) {
     if (keyOutOfRange || t[key] === value) return
     update(updateTransform(item, at, { ...t, [key]: value }), group ? item.id + ':' + group : undefined)
   }
+  const cropVal = 'crop' in item && item.crop ? item.crop : { top: 0, right: 0, bottom: 0, left: 0 }
+  const framePicture = (mode: 'fit' | 'fill') => {
+    if (keyOutOfRange || !asset?.width || !asset.height) return
+    const picture = pictureLayout({ width: asset.width, height: asset.height }, p.canvas, cropVal)
+    const ratio = scaleAxes(item, 1)
+    const requested = frameScale({ width: picture.width * ratio.x, height: picture.height * ratio.y }, p.canvas, t.rotation, mode)
+    const scale = Math.max(0.05, Math.min(4, requested))
+    update(updateTransform(item, at, { ...t, x: 0, y: 0, scale }))
+    if (scale !== requested) notify('已达到缩放范围限制，当前画面无法完全' + (mode === 'fill' ? '填满' : '适配') + '画布')
+  }
+  return <>
+    <div className="flex items-center justify-between">
+      <h3 className="grow">变换</h3>
+      <Tool
+        icon={item.stretch?.locked === false ? Unlink2 : Link2}
+        label={item.stretch?.locked === false ? '锁定宽高比' : '解锁宽高比'}
+        disabled={keyOutOfRange}
+        onClick={() => {
+          const { x, y, locked = true } = item.stretch ?? { x: 1, y: 1 }
+          update({ ...item, stretch: !locked && x === y ? undefined : { x, y, locked: !locked } })
+        }}
+      />
+      <Tool
+        icon={RotateCcw}
+        label="还原变换"
+        size={14}
+        disabled={keyOutOfRange}
+        onClick={() => {
+          if (keyOutOfRange) return
+          update(updateTransform({ ...item, stretch: undefined }, at, { ...initialTransform, volume: t.volume }))
+        }}
+      />
+    </div>
+    <Keyframes item={item} />
+    {locked ? <p>轨道已锁定</p> : keyOutOfRange && <p>请将播放头移到片段范围内编辑关键帧</p>}
+    {(item.kind === 'video' || item.kind === 'image') && (
+      <div className="flex flex-wrap gap-2">
+        <Button className="small" disabled={keyOutOfRange || !asset?.width || !asset.height}
+          onClick={() => framePicture('fit')}>适配画布</Button>
+        <Button className="small" disabled={keyOutOfRange || !asset?.width || !asset.height}
+          onClick={() => framePicture('fill')}>填满画布</Button>
+      </div>
+    )}
+    <Control
+      label="缩放"
+      min={5}
+      max={400}
+      defaultValue={100}
+      value={t.scale * 100}
+      unit="%"
+      disabled={keyOutOfRange}
+      onChange={(n, group) => transform('scale', n / 100, group)}
+    />
+    {item.stretch?.locked === false && (
+      <>
+        {(['x', 'y'] as const).map((axis) => (
+          <Control key={axis} label={axis === 'x' ? '横向缩放' : '纵向缩放'}
+            min={Math.min(5, Math.floor(axes[axis] * 100))} max={400} step={0.1}
+            defaultValue={100} value={axes[axis] * 100} unit="%"
+            disabled={keyOutOfRange}
+            onChange={(n, group) => {
+              if (!keyOutOfRange) update(updateAxisScale(item, at, axis, n / 100), group && item.id + ':' + group)
+            }} />
+        ))}
+        {!!item.keyframes?.length && <p>宽高比应用于整个片段，缩放关键帧按此比例播放。</p>}
+      </>
+    )}
+    <Control
+      label="水平"
+      min={-200}
+      max={200}
+      step={0.1}
+      defaultValue={0}
+      value={t.x * 100}
+      unit="%"
+      disabled={keyOutOfRange}
+      onChange={(n, group) => transform('x', n / 100, group)}
+    />
+    <Control
+      label="垂直"
+      min={-200}
+      max={200}
+      step={0.1}
+      defaultValue={0}
+      value={t.y * 100}
+      unit="%"
+      disabled={keyOutOfRange}
+      onChange={(n, group) => transform('y', n / 100, group)}
+    />
+    <Control
+      label="旋转"
+      min={-360}
+      max={360}
+      defaultValue={0}
+      value={t.rotation}
+      unit="°"
+      disabled={keyOutOfRange}
+      onChange={(n, group) => transform('rotation', n, group)}
+    />
+    <Control
+      label="不透明度"
+      min={0}
+      max={100}
+      defaultValue={100}
+      value={t.opacity * 100}
+      unit="%"
+      disabled={keyOutOfRange}
+      onChange={(n, group) => transform('opacity', n / 100, group)}
+    />
+  </>
+}
+
+function Properties({ item }: { item: Exclude<Clip, { kind: 'effect' }> }) {
+  const p = useEditor((s) => s.project)
+  const locked = Boolean(lanes(p.tracks).find((lane) => lane.id === item.trackId)?.locked)
+  const assets = assetById(p.assets)
+  const asset = 'assetId' in item ? assets.get(item.assetId) : undefined
+  const trackables = useMemo(() => item.kind === 'video' ? allClips(p.tracks).filter(
+    (c) => c.id !== item.id && !isAdjustmentLayer(c) && (c.kind === 'text' || c.kind === 'image' || c.kind === 'shape'),
+  ) : [], [p.tracks, item.id, item.kind])
   const { selection, run, apply: applyText } = useTextSelection(item.kind === 'text' ? item : undefined)
   const busy = useEditor((s) => isBusy(s.job))
   const adjustment = isAdjustmentLayer(item)
@@ -417,15 +581,6 @@ function Properties({ item }: { item: Exclude<Clip, { kind: 'effect' }> }) {
       ? item.filter
       : { preset: 'none' as FilterPreset, brightness: 0, contrast: 1, saturation: 1, temperature: 0, vignette: 0 }
   const cropVal = 'crop' in item && item.crop ? item.crop : { top: 0, right: 0, bottom: 0, left: 0 }
-  const framePicture = (mode: 'fit' | 'fill') => {
-    if (keyOutOfRange || !asset?.width || !asset.height) return
-    const picture = pictureLayout({ width: asset.width, height: asset.height }, p.canvas, cropVal)
-    const ratio = scaleAxes(item, 1)
-    const requested = frameScale({ width: picture.width * ratio.x, height: picture.height * ratio.y }, p.canvas, t.rotation, mode)
-    const scale = Math.max(0.05, Math.min(4, requested))
-    update(updateTransform(item, at, { ...t, x: 0, y: 0, scale }))
-    if (scale !== requested) notify('已达到缩放范围限制，当前画面无法完全' + (mode === 'fill' ? '填满' : '适配') + '画布')
-  }
   const updateFilter = (patchFilter: Partial<typeof filterVal>, group?: string) => {
     if (locked || item.kind === 'audio') return
     const next = { ...filterVal, ...patchFilter }
@@ -796,38 +951,7 @@ function Properties({ item }: { item: Exclude<Clip, { kind: 'effect' }> }) {
                   </option>
                 ))}
             </select>
-            {(() => {
-              const localTick = Math.max(0, Math.min(item.out - 1, item.in + Math.max(0, currentTick - item.start)))
-              const frameIdx = Math.min(item.presenter.mouths.length - 1, Math.floor((localTick * mouthRate) / SECOND))
-              const curMouth = Number(item.presenter.mouths[frameIdx] ?? '0')
-              const setMouthRange = (mouth: number) => {
-                const chars = item.presenter!.mouths.split('')
-                const radius = 2
-                for (let i = Math.max(0, frameIdx - radius); i <= Math.min(chars.length - 1, frameIdx + radius); i++) {
-                  chars[i] = String(mouth)
-                }
-                update({ ...item, presenter: { ...item.presenter!, mouths: chars.join('') } })
-              }
-              return (
-                <div className="flex flex-col gap-1 pt-1 border-t border-[var(--slate-4)]">
-                  <span className="text-xs text-[var(--muted)]">
-                    口型手动修正（当前第 {frameIdx + 1} 格 · 状态 {curMouth}）
-                  </span>
-                  <div className="flex gap-1" role="group" aria-label="手动修正口型">
-                    {(['闭嘴', '微张', '中开', '大张', '圆唇'] as const).map((label, m) => (
-                      <Button
-                        key={m}
-                        className="small grow"
-                        aria-pressed={curMouth === m}
-                        onClick={() => setMouthRange(m)}
-                      >
-                        {label}
-                      </Button>
-                    ))}
-                  </div>
-                </div>
-              )
-            })()}
+            <MouthControls item={item} />
           </div>
         )}
         {item.kind === 'shape' && !item.presenter && !adjustment && (
@@ -866,104 +990,7 @@ function Properties({ item }: { item: Exclude<Clip, { kind: 'effect' }> }) {
       {item.kind !== 'audio' && (
         <>
           {!adjustment && <section>
-            <div className="flex items-center justify-between">
-              <h3 className="grow">变换</h3>
-              <Tool
-                icon={item.stretch?.locked === false ? Unlink2 : Link2}
-                label={item.stretch?.locked === false ? '锁定宽高比' : '解锁宽高比'}
-                disabled={keyOutOfRange}
-                onClick={() => {
-                  const { x, y, locked = true } = item.stretch ?? { x: 1, y: 1 }
-                  update({ ...item, stretch: !locked && x === y ? undefined : { x, y, locked: !locked } })
-                }}
-              />
-              <Tool
-                icon={RotateCcw}
-                label="还原变换"
-                size={14}
-                disabled={keyOutOfRange}
-                onClick={() => {
-                  if (keyOutOfRange) return
-                  update(updateTransform({ ...item, stretch: undefined }, at, { ...initialTransform, volume: t.volume }))
-                }}
-              />
-            </div>
-            <Keyframes item={item} />
-            {locked ? <p>轨道已锁定</p> : keyOutOfRange && <p>请将播放头移到片段范围内编辑关键帧</p>}
-            {(item.kind === 'video' || item.kind === 'image') && (
-              <div className="flex flex-wrap gap-2">
-                <Button className="small" disabled={keyOutOfRange || !asset?.width || !asset.height}
-                  onClick={() => framePicture('fit')}>适配画布</Button>
-                <Button className="small" disabled={keyOutOfRange || !asset?.width || !asset.height}
-                  onClick={() => framePicture('fill')}>填满画布</Button>
-              </div>
-            )}
-            <Control
-              label="缩放"
-              min={5}
-              max={400}
-              defaultValue={100}
-              value={t.scale * 100}
-              unit="%"
-              disabled={keyOutOfRange}
-              onChange={(n, group) => transform('scale', n / 100, group)}
-            />
-            {item.stretch?.locked === false && (
-              <>
-                {(['x', 'y'] as const).map((axis) => (
-                  <Control key={axis} label={axis === 'x' ? '横向缩放' : '纵向缩放'}
-                    min={Math.min(5, Math.floor(axes[axis] * 100))} max={400} step={0.1}
-                    defaultValue={100} value={axes[axis] * 100} unit="%"
-                    disabled={keyOutOfRange}
-                    onChange={(n, group) => {
-                      if (!keyOutOfRange) update(updateAxisScale(item, at, axis, n / 100), group && item.id + ':' + group)
-                    }} />
-                ))}
-                {!!item.keyframes?.length && <p>宽高比应用于整个片段，缩放关键帧按此比例播放。</p>}
-              </>
-            )}
-            <Control
-              label="水平"
-              min={-200}
-              max={200}
-              step={0.1}
-              defaultValue={0}
-              value={t.x * 100}
-              unit="%"
-              disabled={keyOutOfRange}
-              onChange={(n, group) => transform('x', n / 100, group)}
-            />
-            <Control
-              label="垂直"
-              min={-200}
-              max={200}
-              step={0.1}
-              defaultValue={0}
-              value={t.y * 100}
-              unit="%"
-              disabled={keyOutOfRange}
-              onChange={(n, group) => transform('y', n / 100, group)}
-            />
-            <Control
-              label="旋转"
-              min={-360}
-              max={360}
-              defaultValue={0}
-              value={t.rotation}
-              unit="°"
-              disabled={keyOutOfRange}
-              onChange={(n, group) => transform('rotation', n, group)}
-            />
-            <Control
-              label="不透明度"
-              min={0}
-              max={100}
-              defaultValue={100}
-              value={t.opacity * 100}
-              unit="%"
-              disabled={keyOutOfRange}
-              onChange={(n, group) => transform('opacity', n / 100, group)}
-            />
+            <TransformControls item={item} locked={locked} />
             <div className="flex flex-wrap gap-1 pt-1">
               <Button
                 className="small"
@@ -1434,7 +1461,7 @@ function Properties({ item }: { item: Exclude<Clip, { kind: 'effect' }> }) {
                     ))}
                   </select>
                   {item.mask && item.mask.shape !== 'none' && (
-                    <MaskEditor item={item} mask={item.mask} tick={currentTick} locked={locked} />
+                    <LiveMaskEditor item={item} locked={locked} />
                   )}
                   <label className="flex items-center gap-2 pt-1 border-t border-[var(--slate-5)]">
                     <input
@@ -1677,77 +1704,68 @@ function Properties({ item }: { item: Exclude<Clip, { kind: 'effect' }> }) {
                     <Sparkles size={13} />
                     {visionBusy ? '分析中…' : '智能转比例 (Auto Reframe)'}
                   </Button>
-                  {(() => {
-                    const trackables = allClips(p.tracks).filter(
-                      (c) => c.id !== item.id && !isAdjustmentLayer(c) && (c.kind === 'text' || c.kind === 'image' || c.kind === 'shape'),
-                    )
-                    return (
-                      <>
-                        {trackables.length > 0 && (
-                          <select
-                            aria-label="跟踪绑定图层"
-                            value={trackTargetId}
-                            onChange={(e) => setTrackTargetId(e.target.value)}
-                          >
-                            <option value="">自动新建追踪文字标签</option>
-                            {trackables.map((c) => (
-                              <option key={c.id} value={c.id}>
-                                绑定已有图层：{c.kind === 'text' ? c.text.slice(0, 18) : p.assets.find((a) => 'assetId' in c && a.id === c.assetId)?.name ?? titles[c.kind]}
-                              </option>
-                            ))}
-                          </select>
-                        )}
-                        <Button
-                          className="secondary small"
-                          disabled={busy || visionBusy}
-                          title="追踪预览区「圈选给 AI」框选的目标（未圈选则追踪画面中心），自动绑定到文字/贴纸图层"
-                          onClick={async () => {
-                            setVisionBusy(true)
-                            try {
-                              const region = useAI.getState().region
-                              const box = region
-                                ? { x: region.x, y: region.y, w: region.width, h: region.height }
-                                : { x: 0.4, y: 0.35, w: 0.2, h: 0.2 }
-                              const res = await window.lumia.trackObject(item.assetId, item.in, item.out, box)
-                              if (state().project !== p) throw Error('追踪期间工程已变化，请重新执行目标追踪')
-                              if (!res.keyframes.length) throw Error('未追踪到有效运动轨迹')
-                              const target = trackTargetId
-                                ? trackables.find((c) => c.id === trackTargetId)
-                                : undefined
-                              if (target && target.kind !== 'audio') {
-                                const remapped = res.keyframes.map((k) => ({ ...k, at: Math.min(target.out - 1, target.in + k.at) }))
-                                  .filter((k, i, arr) => i === 0 || k.at > arr[i - 1].at)
-                                if (commit('绑定文字/贴纸跟踪轨迹', [replace({ ...target, keyframes: remapped })], [target.id])) {
-                                  notify(`已将 ${remapped.length} 个跟踪关键帧绑定到选中图层`, 'ok')
-                                }
-                              } else {
-                                const ops = insert(state().project, 'text', item.start)
-                                const last = ops.at(-1)
-                                if (last?.type === 'insert' && last.clip.kind === 'text') {
-                                  last.clip.end = item.end
-                                  last.clip.out = item.end - item.start
-                                  last.clip.text = '追踪标签'
-                                  last.clip.hexColor = '#FFE600'
-                                  last.clip.strokeColor = '#000000'
-                                  last.clip.strokeWidth = 3
-                                  last.clip.keyframes = res.keyframes
-                                  if (commit('目标运动追踪', ops, [last.clip.id])) {
-                                    notify(`目标追踪完成，已生成跟随标签（${res.keyframes.length} 关键帧）`, 'ok')
-                                  }
-                                }
-                              }
-                            } catch (err) {
-                              notify(err)
-                            } finally {
-                              setVisionBusy(false)
+                  {trackables.length > 0 && (
+                    <select
+                      aria-label="跟踪绑定图层"
+                      value={trackTargetId}
+                      onChange={(e) => setTrackTargetId(e.target.value)}
+                    >
+                      <option value="">自动新建追踪文字标签</option>
+                      {trackables.map((c) => (
+                        <option key={c.id} value={c.id}>
+                          绑定已有图层：{c.kind === 'text' ? c.text.slice(0, 18) : ('assetId' in c ? assets.get(c.assetId)?.name : undefined) ?? titles[c.kind]}
+                        </option>
+                      ))}
+                    </select>
+                  )}
+                  <Button
+                    className="secondary small"
+                    disabled={busy || visionBusy}
+                    title="追踪预览区「圈选给 AI」框选的目标（未圈选则追踪画面中心），自动绑定到文字/贴纸图层"
+                    onClick={async () => {
+                      setVisionBusy(true)
+                      try {
+                        const region = useAI.getState().region
+                        const box = region
+                          ? { x: region.x, y: region.y, w: region.width, h: region.height }
+                          : { x: 0.4, y: 0.35, w: 0.2, h: 0.2 }
+                        const res = await window.lumia.trackObject(item.assetId, item.in, item.out, box)
+                        if (state().project !== p) throw Error('追踪期间工程已变化，请重新执行目标追踪')
+                        if (!res.keyframes.length) throw Error('未追踪到有效运动轨迹')
+                        const target = trackTargetId
+                          ? trackables.find((c) => c.id === trackTargetId)
+                          : undefined
+                        if (target && target.kind !== 'audio') {
+                          const remapped = res.keyframes.map((k) => ({ ...k, at: Math.min(target.out - 1, target.in + k.at) }))
+                            .filter((k, i, arr) => i === 0 || k.at > arr[i - 1].at)
+                          if (commit('绑定文字/贴纸跟踪轨迹', [replace({ ...target, keyframes: remapped })], [target.id])) {
+                            notify(`已将 ${remapped.length} 个跟踪关键帧绑定到选中图层`, 'ok')
+                          }
+                        } else {
+                          const ops = insert(state().project, 'text', item.start)
+                          const last = ops.at(-1)
+                          if (last?.type === 'insert' && last.clip.kind === 'text') {
+                            last.clip.end = item.end
+                            last.clip.out = item.end - item.start
+                            last.clip.text = '追踪标签'
+                            last.clip.hexColor = '#FFE600'
+                            last.clip.strokeColor = '#000000'
+                            last.clip.strokeWidth = 3
+                            last.clip.keyframes = res.keyframes
+                            if (commit('目标运动追踪', ops, [last.clip.id])) {
+                              notify(`目标追踪完成，已生成跟随标签（${res.keyframes.length} 关键帧）`, 'ok')
                             }
-                          }}
-                        >
-                          {trackTargetId ? '应用运动跟踪到选中文字/贴纸' : '目标运动追踪（生成跟随标签）'}
-                        </Button>
-                      </>
-                    )
-                  })()}
+                          }
+                        }
+                      } catch (err) {
+                        notify(err)
+                      } finally {
+                        setVisionBusy(false)
+                      }
+                    }}
+                  >
+                    {trackTargetId ? '应用运动跟踪到选中文字/贴纸' : '目标运动追踪（生成跟随标签）'}
+                  </Button>
                   <VideoMattingControls item={item} height={p.settings.proxy} disabled={busy || visionBusy} />
                   <div className="flex gap-1">
                     <Button
@@ -2048,7 +2066,7 @@ function Properties({ item }: { item: Exclude<Clip, { kind: 'effect' }> }) {
                   )
                 }
               />
-              <VolumeControls item={item} tick={currentTick} locked={locked} />
+              <VolumeControls item={item} locked={locked} />
             </div>
           </details>
           <div className="flex flex-wrap gap-1 pt-1">
@@ -2166,7 +2184,7 @@ export function Inspector() {
   const project = useEditor((s) => s.project)
   const [drafts, setDrafts] = useState<Record<string, string>>({})
   const draftKey = JSON.stringify([project.id, project.sceneId])
-  const item = panel === 'ai' ? undefined : allClips(project.tracks).find((c) => c.id === selected[0])
+  const item = panel === 'ai' ? undefined : clipById(project.tracks).get(selected[0])
   return (
     <aside className="panel inspector">
       <div className="segmented">

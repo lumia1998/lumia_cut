@@ -1,7 +1,7 @@
 import { amber, blue, green, red, violet, gray, grayDark } from '@radix-ui/colors'
 import type { CanvasSize, Clip, CubeLut, Project, Still, TextClip, TextRange } from '@lumia/core-schema'
 import { isAdjustmentLayer, isSubtitle, karaokeStops, lanes, mouthAt, textBoundaries } from '@lumia/core-schema'
-import { keywordRanges, pictureLayout } from '@lumia/editor-core'
+import { assetById, keywordRanges, pictureLayout } from '@lumia/editor-core'
 import { layoutTextLines } from './textLayout'
 import { bubbleBounds, bubbleImage, imageBounds, imageBubble } from './bubbles'
 import { paintPresenter } from './presenter'
@@ -33,6 +33,7 @@ export async function loadFonts() {
   document.fonts.add(font)
   document.documentElement.style.setProperty('--font', '"' + fontFamily + '", ' + fonts.fallback)
   await document.fonts.ready
+  textLayouts.clear()
 }
 
 export type Graphic = Extract<Clip, { kind: 'text' | 'shape' }>
@@ -48,9 +49,26 @@ function scaleFactor(size: CanvasSize) {
 
 const measure = document.createElement('canvas').getContext('2d')!
 
-function textLayout(ctx: CanvasRenderingContext2D, clip: TextClip, size: CanvasSize) {
+const textLayouts = new Map<string, ReturnType<typeof measureLayout>>()
+
+function textLayout(clip: TextClip, size: CanvasSize) {
+  // Karaoke states share line breaks and run metrics, but paint different highlights.
+  const key = JSON.stringify([
+    size.width, size.height, clip.text, clip.textRuns, clip.fontFamily, clip.fontSize, clip.bold,
+    clip.letterSpacing, clip.lineHeight, clip.bubble?.template, !!clip.backgroundColor,
+    isSubtitle(clip) ? clip.transform.y : null,
+  ])
+  const cached = textLayouts.get(key)
+  const layout = cached ?? measureLayout(clip, size)
+  if (cached) textLayouts.delete(key)
+  textLayouts.set(key, layout)
+  if (textLayouts.size > 256) textLayouts.delete(textLayouts.keys().next().value!)
+  return layout
+}
+
+function measureLayout(clip: TextClip, size: CanvasSize) {
   const k = scaleFactor(size)
-  const { lines, width, height, px } = layoutTextLines(ctx, clip, k, size.width, fontFamily)
+  const { lines, width, height, px } = layoutTextLines(measure, clip, k, size.width, fontFamily)
   const image = clip.bubble?.template === 'image'
   const measureBubble = image ? imageBounds : bubbleBounds
   const bounds = clip.bubble
@@ -80,11 +98,11 @@ export function layerSize(clip: Clip, p: Project) {
       height = (clip.shape === 'rectangle' ? 340 : 500) * k
     }
   } else if (clip.kind === 'text') {
-    const { bounds, fit } = textLayout(measure, clip, p.canvas)
+    const { bounds, fit } = textLayout(clip, p.canvas)
     width = bounds.width * fit
     height = bounds.height * fit
   } else if (clip.kind === 'video' || clip.kind === 'image') {
-    const source = p.assets.find((a) => a.id === clip.assetId)
+    const source = assetById(p.assets).get(clip.assetId)
     if (source?.width && source.height) {
       const layout = pictureLayout({ width: source.width, height: source.height }, p.canvas, clip.crop)
       width = layout.width
@@ -261,7 +279,7 @@ async function paintContent(
   thumbnail = false,
 ) {
   const k = scaleFactor(size)
-  const layout = clip.kind === 'text' ? textLayout(measure, clip, size) : undefined
+  const layout = clip.kind === 'text' ? textLayout(clip, size) : undefined
   let bubble: HTMLImageElement | undefined
   if (clip.kind === 'text' && clip.bubble && layout) {
     const { bounds, fit, px } = layout
@@ -270,9 +288,22 @@ async function paintContent(
       : await bubbleImage(clip.bubble, Math.ceil(bounds.width * fit), Math.ceil(bounds.height * fit), px * fit)
     if (signal?.aborted) return
   }
-  canvas.width = thumbnail ? 380 : size.width
-  canvas.height = thumbnail ? 200 : size.height
+  const width = thumbnail ? 380 : size.width
+  const height = thumbnail ? 200 : size.height
+  const reuse = canvas.width === width && canvas.height === height
+  if (!reuse) {
+    canvas.width = width
+    canvas.height = height
+  }
   const ctx = canvas.getContext('2d', { alpha: true })!
+  // Also reset transforms, text spacing and the previous grade's 'copy' operation.
+  if (reuse) {
+    if (typeof ctx.reset === 'function') ctx.reset()
+    else {
+      canvas.width = width
+      canvas.height = height
+    }
+  }
   ctx.translate(canvas.width / 2, canvas.height / 2)
   if (clip.kind === 'shape') {
     if (clip.presenter) {

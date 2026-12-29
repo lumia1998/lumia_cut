@@ -114,43 +114,58 @@ export class MediaTools {
     const key = codec + ':' + bitDepth
     if (this.hardwareEncoders.get(key) === encoder) this.hardwareEncoders.delete(key)
   }
+  private readonly hardwareProbes = new Map<string, Promise<string>>()
   async hardware(signal: AbortSignal, codec: Codec = 'h264', bitDepth: ExportOptions['bitDepth'] = 8) {
     signal.throwIfAborted()
     const key = codec + ':' + bitDepth
     const cached = this.hardwareEncoders.get(key)
     if (cached) return cached
-    for (const engine of ['nvenc', 'qsv', 'amf', 'mf']) {
-      const encoder = codec + '_' + engine
+    const inflight = this.hardwareProbes.get(key)
+    if (inflight) {
+      const resolved = await inflight
       signal.throwIfAborted()
-      try {
-        await this.ffmpeg(
-          [
-            '-v',
-            'error',
-            '-f',
-            'lavfi',
-            '-i',
-            'color=size=1280x720:duration=0.1',
-            '-frames:v',
-            '1',
-            '-c:v',
-            encoder,
-            '-pix_fmt',
-            encoderPixelFormat(bitDepth, true),
-            '-f',
-            'null',
-            '-',
-          ],
-          { timeout: 7000, signal },
-        )
-        signal.throwIfAborted()
-        this.hardwareEncoders.set(key, encoder)
-        return encoder
-      } catch {
-        signal.throwIfAborted()
-      }
+      return resolved
     }
-    return softwareEncoders[codec]
+    const probe = (async () => {
+      for (const engine of ['nvenc', 'qsv', 'amf', 'mf']) {
+        const encoder = codec + '_' + engine
+        signal.throwIfAborted()
+        try {
+          await this.ffmpeg(
+            [
+              '-v',
+              'error',
+              '-f',
+              'lavfi',
+              '-i',
+              'color=size=1280x720:duration=0.1',
+              '-frames:v',
+              '1',
+              '-c:v',
+              encoder,
+              '-pix_fmt',
+              encoderPixelFormat(bitDepth, true),
+              '-f',
+              'null',
+              '-',
+            ],
+            { timeout: 7000, signal },
+          )
+          signal.throwIfAborted()
+          this.hardwareEncoders.set(key, encoder)
+          return encoder
+        } catch {
+          signal.throwIfAborted()
+        }
+      }
+      return softwareEncoders[codec]
+    })()
+    this.hardwareProbes.set(key, probe)
+    try {
+      return await probe
+    } finally {
+      if (this.hardwareProbes.get(key) === probe) this.hardwareProbes.delete(key)
+    }
   }
 }
 export interface Probe {
