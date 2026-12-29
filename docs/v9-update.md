@@ -1,6 +1,6 @@
 # LumiaCut v9 更新说明
 
-本次修订基于 `dcd0920`，应用版本为 9.0.0。Windows x64 测试机上的启动文件为 `release\v9-revision\LumiaCut\LumiaCut.exe`。移动程序时请复制整个 LumiaCut 目录。源码打包和运行步骤见 [README](../README.md)。
+本次修订基于 `dcd0920`，应用版本为 9.0.0。Windows x64 版默认从 `release\LumiaCut\LumiaCut.exe` 启动。移动程序时请复制整个 LumiaCut 目录。源码打包和运行步骤见 [README](../README.md)。
 
 ## 编辑与制作
 
@@ -48,6 +48,8 @@
 | 手机 390 × 844 | 素材、属性与 AI 可切换。封面预览与设置分区，横竖封面都能定位标题。多选工具、主轨、缩放、配音和口型控件可操作。 |
 
 ## 验证范围
+
+本次修订验收使用测试机上的 `release\v9-revision\LumiaCut\LumiaCut.exe`。
 
 | 检查 | 本轮结果 |
 | --- | --- |

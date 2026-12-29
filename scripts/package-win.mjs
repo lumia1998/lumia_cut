@@ -12,11 +12,11 @@ const appName = 'LumiaCut'
 const exeName = appName + '.exe'
 const dir = resolve(process.env.LUMIA_RELEASE_DIR || 'release')
 const target = join(dir, appName)
+const pkg = JSON.parse(await readFile('apps/desktop/package.json', 'utf8'))
 await mkdir(dir, { recursive: true })
 const stage = await mkdtemp(join(dir, '.build-'))
 const previous = join(dir, '.old-' + randomUUID())
 const marker = 'resources/app/package.json'
-const pkg = JSON.parse(await readFile('apps/desktop/package.json', 'utf8'))
 let rotated = false
 
 async function embedAppResources(executablePath) {
@@ -50,6 +50,7 @@ async function embedAppResources(executablePath) {
         ProductVersion: pkg.version,
       })
       info.removeStringValue(language, 'LegalCopyright')
+      info.removeStringValue(language, 'SquirrelAwareVersion')
     }
     info.outputToResourceEntries(resources.entries)
   }
@@ -108,9 +109,12 @@ async function bundleEffects(stageDir) {
   const installedRoot = new Map()
   const visited = new Set()
 
-  async function install(pkgName, fromDir, parentModules) {
+  async function install(pkgName, fromDir, parentModules, required = false) {
     const resolved = resolvePackage(fromDir, pkgName)
-    if (!resolved) return
+    if (!resolved) {
+      if (required) throw Error(`无法解析必需的动效依赖 ${pkgName}，请先运行 pnpm install --frozen-lockfile`)
+      return
+    }
     const { root, meta } = resolved
     const version = meta.version ?? ''
     const existing = installedRoot.get(pkgName)
@@ -137,7 +141,7 @@ async function bundleEffects(stageDir) {
 
   const desktopDir = resolve('apps/desktop')
   for (const name of ['hyperframes', 'gsap', '@hyperframes/player']) {
-    await install(name, desktopDir, rootModules)
+    await install(name, desktopDir, rootModules, true)
   }
 }
 
@@ -211,9 +215,7 @@ try {
   for (const name of ['FFmpeg-LICENSE.txt', 'media-tools.json', 'yt-dlp.json']) {
     await cp(join('vendor', name), join(stage, 'resources/vendor', name))
   }
-  if (existsSync('THIRD_PARTY_NOTICES.md')) {
-    await cp('THIRD_PARTY_NOTICES.md', join(stage, 'resources/THIRD_PARTY_NOTICES.md'))
-  }
+  await cp('THIRD_PARTY_NOTICES.md', join(stage, 'resources/THIRD_PARTY_NOTICES.md'))
   await bundleEffects(stage)
   await bundleSidecar(stage)
   await writeFile(
