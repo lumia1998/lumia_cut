@@ -30,47 +30,6 @@ export function linkFailure(stderr: string) {
   return '链接提取失败'
 }
 
-export function danmakuHeat(xml: string, duration: number) {
-  const bins = new Map<number, number>()
-  for (const match of xml.matchAll(/<d\s+p="(\d+(?:\.\d+)?),/g)) {
-    const at = Number(match[1])
-    if (at >= duration) continue
-    const bucket = Math.floor(at / 3) * 3
-    bins.set(bucket, (bins.get(bucket) ?? 0) + 1)
-  }
-  const peak = Math.max(1, ...bins.values())
-  return [...bins].map(([start_time, count]) => ({
-    start_time,
-    end_time: Math.min(duration, start_time + 3),
-    value: count / peak,
-    reason: '弹幕热度',
-  }))
-}
-
-async function comments(url: string, duration: number, signal: AbortSignal) {
-  if (!/^https:\/\/comment\.bilibili\.com\/\d+\.xml$/.test(url)) return []
-  const response = await fetch(url, {
-    redirect: 'error',
-    signal: AbortSignal.any([signal, AbortSignal.timeout(6000)]),
-  })
-  if (!response.ok || !response.body) return []
-  const reader = response.body.getReader()
-  const data: Buffer[] = []
-  let size = 0
-  try {
-    for (;;) {
-      const { done, value } = await reader.read()
-      if (done) break
-      size += value.byteLength
-      if (size > 4 * 1024 * 1024) return []
-      data.push(Buffer.from(value))
-    }
-    return danmakuHeat(Buffer.concat(data).toString(), duration)
-  } finally {
-    await reader.cancel().catch(() => {})
-  }
-}
-
 export function section(start: number, end: number, duration: number) {
   const from = Math.max(0, start - 2 * SECOND)
   const until = Math.min(duration, end + 2 * SECOND)
@@ -94,6 +53,7 @@ export class Links {
     signal: AbortSignal,
     allowPlaylist = false,
     downloadProgress?: Progress,
+    progressLabel = '下载完整视频',
   ) {
     const link = sourceUrl.parse(url)
     if (this.running) throw Error('已有链接任务正在运行')
@@ -173,7 +133,7 @@ export class Links {
             const [received, total, estimated] = line.slice(6).trim().split(/\s+/).map(Number)
             const bytes = total || estimated
             if (received > 0) downloadProgress?.(bytes ? Math.min(0.99, received / bytes) : 0,
-              '下载完整视频 · ' + (received / 1048576).toFixed(1) + ' MiB')
+              progressLabel + ' · ' + (received / 1048576).toFixed(1) + ' MiB')
           } else if (line.startsWith('RESULT ')) out = line.slice(7)
         }
         const lineReader = () => {
@@ -260,65 +220,57 @@ export class Links {
     url: string,
     cookie: string | undefined,
     signal: AbortSignal,
-    withHeat = true,
   ) {
-    const isBili = withHeat && /(^|\.)(bilibili\.com|b23\.tv)$/i.test(new URL(url).hostname)
-    const read = (danmaku: boolean) =>
-      this.run(
-        dir,
-        url,
-        cookie,
-        [
-          '--simulate',
-          '--skip-download',
-          ...(danmaku ? ['--write-subs', '--sub-langs', 'danmaku'] : []),
-          '--print',
-          '%(.{title,duration,heatmap,extractor_key,subtitles.danmaku.0.url})j',
-        ],
-        signal,
-      )
-    const data = await read(isBili).catch((error) => {
-      if (!isBili || signal.aborted) throw error
-      return read(false)
-    })
+    const data = await this.run(
+      dir,
+      url,
+      cookie,
+      [
+        '--simulate',
+        '--skip-download',
+        '--print',
+        '%(.{title,duration,extractor_key})j',
+      ],
+      signal,
+    )
     const parsed = z
       .object({
         title: z.string(),
         duration: z.number().positive().max(86400),
         extractor_key: z.string().optional(),
-        'subtitles.danmaku.0.url': z.string().nullish(),
-        heatmap: z
-          .array(z.object({ start_time: z.number(), end_time: z.number(), value: z.number() }))
-          .nullish(),
       })
       .parse(JSON.parse(data.trim()))
-    const commentUrl = parsed['subtitles.danmaku.0.url']
-    const heat = parsed.heatmap ?? []
-    if (isBili && commentUrl) {
-      const density = await comments(commentUrl, parsed.duration, signal).catch(() => {
-        signal.throwIfAborted()
-        return []
-      })
-      heat.push(...density)
-    }
     return {
       name: parsed.title.slice(0, 180),
       duration: Math.round(parsed.duration * SECOND),
       platform: parsed.extractor_key ?? '网络视频',
-      heat,
     }
   }
 
-  async downloadFull(dir: string, url: string, cookie: string | undefined, signal: AbortSignal, report: Progress) {
+  async downloadFull(
+    dir: string,
+    url: string,
+    cookie: string | undefined,
+    signal: AbortSignal,
+    report: Progress,
+    options?: { maxHeight?: number; label?: string },
+  ) {
     // YouTube may advertise an unavailable HLS rendition above working direct streams.
     // Check the selected streams and prefer resumable HTTPS at the same size and fps.
+    const maxHeight = options?.maxHeight
+    const format = maxHeight
+      ? `bv*[height<=${maxHeight}][ext=mp4]+ba[ext=m4a]/b[height<=${maxHeight}][ext=mp4]/bv*[height<=${maxHeight}]+ba/b[height<=${maxHeight}]`
+      : 'bv[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/bv+ba/b'
+    const ytSort = maxHeight
+      ? `lang,res:${maxHeight},fps,proto,vcodec:h264`
+      : 'lang,res,fps,hdr:12,proto,vcodec:h264'
     const result = await this.run(dir, url, cookie, [
       '--no-simulate', '--quiet', '--continue', '--part', '--abort-on-unavailable-fragments',
       '--match-filter', '!is_live', '--print', 'after_move:RESULT %(.{title,duration})j',
-      ...(isYouTube(url) ? ['--check-formats', '-S', 'lang,res,fps,hdr:12,proto,vcodec:h264'] : []),
-      '-f', 'bv[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/bv+ba/b',
+      ...(isYouTube(url) ? ['--check-formats', '-S', ytSort] : []),
+      '-f', format,
       '--merge-output-format', 'mp4', '--remux-video', 'mp4', '-o', 'video.%(ext)s',
-    ], signal, false, report)
+    ], signal, false, report, options?.label)
     if (!result) throw Error('无法下载完整视频，请检查链接是否为可用的录播视频')
     const meta = z.object({ title: z.string(), duration: z.number().nullish() }).parse(JSON.parse(result))
     const file = join(dir, 'video.mp4')

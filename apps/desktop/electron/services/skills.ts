@@ -498,6 +498,7 @@ export class Skills {
     change: (items: Evidence[], dir: string) => Promise<void>,
     markdown?: string,
     mutateManifest?: (manifest: SkillManifest) => SkillManifest,
+    beforeCommit?: () => void,
   ) {
     return this.serial(async () => {
       const current = await this.load(id)
@@ -515,6 +516,7 @@ export class Skills {
           for (const name of await readdir(join(temp, folder))) paths.push(folder + '/' + name)
         }
         paths.push('index.json', 'SKILL.md', 'skill.json')
+        beforeCommit?.()
         await commitSkill(temp, dir, id, paths)
         if (this.attached?.id === id) this.mounted = view
         return view

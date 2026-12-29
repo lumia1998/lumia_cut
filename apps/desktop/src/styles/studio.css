@@ -1,6 +1,3 @@
-.topbar .skill {
-  max-width: 155px;
-}
 .studio-assets,
 .sound-tools,
 .link-form,
@@ -705,9 +702,6 @@
   .outline-actions {
     flex-wrap: wrap;
   }
-  .topbar .skill {
-    max-width: 126px;
-  }
 }
 @media (width < 1090px) {
   .studio {
@@ -872,8 +866,23 @@
     max-height: 50dvh;
     overscroll-behavior-y: auto;
   }
+  .studio {
+    padding-bottom: 72px;
+  }
+  .studio ~ .notifications {
+    left: 12px;
+    right: 12px;
+    bottom: 10px;
+    justify-items: end;
+  }
   .studio ~ .notifications .toast {
-    max-width: min(480px, 100vw - 32px);
+    max-width: min(380px, calc(100vw - 24px));
+    padding: 8px 12px;
+    gap: 8px;
+    font-size: 12px;
+  }
+  .studio ~ .notifications .toast > span {
+    max-height: 76px;
   }
   @media (width < 760px) {
     .studio .source-bar .search-input,

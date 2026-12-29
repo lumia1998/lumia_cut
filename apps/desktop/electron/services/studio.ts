@@ -28,6 +28,7 @@ type PendingTask = { controller: AbortController; done: Promise<void> }
 interface Host {
   root: string
   node: string
+  font?: string
   tools: MediaTools
   ai: Sidecar
   online?: Online
@@ -59,6 +60,7 @@ export class Studio {
       () => host.project()?.transcripts ?? [],
       host.online,
       host.node,
+      host.font,
     )
   }
   async init() {
@@ -415,7 +417,7 @@ export class Studio {
       }
       case 'export': {
         const name = (await skills.manifest(c.skillId)).name.replace(/[\\/:*?"<>|]/g, '_')
-        const path = await this.save('完整备份含视频、原声和逐字稿，仅用于已获授权的场景', 'zip', name + '.zip')
+        const path = await this.save('导出完整技能包', 'zip', name + '.zip')
         if (!path) return {}
         report(0.2, '打包凭证和素材')
         await skills.pack(c.skillId, path, signal)
@@ -423,16 +425,16 @@ export class Studio {
       }
       case 'exportShare': {
         const name = (await skills.manifest(c.skillId)).name.replace(/[\\/:*?"<>|]/g, '_')
-        const path = await this.save('工坊公开分享包（自动脱敏，不含原视频、原声、分离音轨和逐字稿）', 'zip', name + '-share.zip')
+        const path = await this.save('导出公开分享包', 'zip', name + '-share.zip')
         if (!path) return {}
-        report(0.2, '打包脱敏工坊分享包')
+        report(0.2, '打包公开分享包')
         await skills.packShare(c.skillId, path, signal)
-        return { output: path, notice: '工坊公开分享包已导出（不含原作者影音与逐字稿）' }
+        return { output: path, notice: '公开分享包已导出' }
       }
       case 'exportRecipe': {
         const name = (await skills.manifest(c.skillId)).name.replace(/[\\/:*?"<>|]/g, '_')
         const ext = c.format
-        const path = await this.save('导出轻量风格配方（不含受版权保护原视频）', ext, name + '.' + ext)
+        const path = await this.save('导出风格配方', ext, name + '.' + ext)
         if (!path) return {}
         report(0.3, '生成 ' + ext.toUpperCase() + ' 风格配方')
         const content = await skills.exportRecipe(c.skillId, c.format)
@@ -444,7 +446,7 @@ export class Studio {
         } finally {
           await rm(temp, { force: true })
         }
-        return { output: path, notice: '配方已导出（' + ext.toUpperCase() + '，可直接分享到工坊）' }
+        return { output: path, notice: '配方已导出（' + ext.toUpperCase() + '）' }
       }
       case 'importRecipe': {
         const path = await this.pick('导入 YAML / JSON 风格配方', ['yaml', 'yml', 'json'])

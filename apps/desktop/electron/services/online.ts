@@ -36,8 +36,10 @@ import {
   normalizeGatewayUrl,
   probeProviderEndpoint,
   ProposalAccumulator,
+  resolveProtocol,
   runAgentLoop,
   stripV1,
+  type InlineMedia,
 } from './agent'
 
 // SAPI viseme IDs 0–21, from silence through bilabials, grouped by mouth opening.
@@ -541,13 +543,30 @@ export class Online {
     return Boolean(this.optionalKey(provider))
   }
 
+  resolvedProtocol() {
+    const { model: discoveredModel } = this.currentDiscoveredModel()
+    return resolveProtocol(
+      this.settings.provider,
+      this.settings.protocol,
+      this.settings.model,
+      discoveredModel?.ownedBy,
+      this.settings.routeProtocols,
+    )
+  }
+
+  supportsNativeVideo() {
+    return this.canUseRemoteLlm() && this.resolvedProtocol() === 'gemini-v1beta'
+  }
+
   async complete(
     systemPrompt: string,
     userText: string,
     signal: AbortSignal,
     images?: string[],
+    media?: InlineMedia[],
   ): Promise<string> {
-    if (images?.length && !this.settings.shareFrames) throw Error('请先在 AI 设置中允许发送参考画面')
+    if ((images?.length || media?.length) && !this.settings.shareFrames)
+      throw Error('请先在 AI 设置中允许发送参考画面')
     const apiKey =
       this.settings.provider === 'ollama'
         ? undefined
@@ -561,6 +580,7 @@ export class Online {
       systemPrompt,
       userText,
       images,
+      media,
       tools: [],
       signal,
       maxSteps: 1,

@@ -26,6 +26,7 @@ import { bubbleStyle, editableTexts, insert, replace, subtitleStyle, timedCaptio
 import { Button } from '../../components/ui'
 import { commit, notify, state, useEditor } from './state'
 import { paint } from './graphics'
+import { filterCover, transitionCover } from './previewCovers'
 
 type VisualClip = Exclude<Clip, { kind: 'audio' | 'effect' }>
 
@@ -111,8 +112,8 @@ export function TransitionsPanel() {
           onClick={() => applyTransition(null)}
         >
           <span className="visual-swatch tr-preview none">
-            <i>A</i>
-            <i>B</i>
+            <img className="visual-cover" src={transitionCover('none')} alt="" draggable={false} />
+            {!currentType && <Check size={13} className="swatch-check" />}
           </span>
           <span className="visual-label">无转场</span>
         </button>
@@ -125,8 +126,7 @@ export function TransitionsPanel() {
             onClick={() => applyTransition(t)}
           >
             <span className={'visual-swatch tr-preview ' + t}>
-              <i>A</i>
-              <i>B</i>
+              <img className="visual-cover" src={transitionCover(t)} alt="" draggable={false} />
               {currentType === t && <Check size={13} className="swatch-check" />}
             </span>
             <span className="visual-label">{transitionCatalog[t].label}</span>
@@ -135,17 +135,6 @@ export function TransitionsPanel() {
       </div>
     </div>
   )
-}
-
-const filterPreviewStyle: Record<FilterPreset, string> = {
-  none: 'none',
-  cinematic: 'contrast(1.16) saturate(0.92) sepia(0.18)',
-  vintage: 'brightness(1.03) contrast(0.92) saturate(0.75) sepia(0.32)',
-  bw: 'contrast(1.18) saturate(0)',
-  vivid: 'brightness(1.04) contrast(1.12) saturate(1.45)',
-  warm: 'brightness(1.03) contrast(1.04) saturate(1.15) sepia(0.28)',
-  cool: 'contrast(1.06) saturate(0.95) hue-rotate(-18deg)',
-  cyber: 'contrast(1.22) saturate(1.4) hue-rotate(-24deg)',
 }
 
 export function FiltersPanel() {
@@ -201,12 +190,8 @@ export function FiltersPanel() {
             className={'visual-card' + (currentPreset === preset ? ' active' : '')}
             onClick={() => applyFilter(preset)}
           >
-            <span
-              className="visual-swatch filter-preview"
-              style={{ filter: filterPreviewStyle[preset] }}
-            >
-              <span className="filter-sun" />
-              <span className="filter-hill" />
+            <span className="visual-swatch filter-preview">
+              <img className="visual-cover" src={filterCover(preset)} alt="" draggable={false} />
               {currentPreset === preset && <Check size={13} className="swatch-check" />}
             </span>
             <span className="visual-label">{filterCatalog[preset].label}</span>

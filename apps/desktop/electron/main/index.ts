@@ -1,4 +1,4 @@
-import { app, BrowserWindow, dialog, ipcMain, protocol, screen, session, shell } from 'electron'
+import { app, BrowserWindow, dialog, ipcMain, net, protocol, screen, session, shell } from 'electron'
 import { randomUUID } from 'node:crypto'
 import { appendFile, copyFile, mkdir, readdir, rename, stat, statfs, writeFile, readFile, rm, rmdir } from 'node:fs/promises'
 import { mkdirSync } from 'node:fs'
@@ -42,6 +42,7 @@ import { Studio } from '../services/studio'
 import { composition, effectPaths } from '../services/effects'
 import { seconds, withTemp } from '../services/media'
 import { listBuiltinSfx, writeBuiltinSfx } from '../services/sfx'
+import { AppUpdater, DEFAULT_UPDATE_REPO, UpgradeSaveCoordinator } from '../services/updater'
 
 app.setName('LumiaCut')
 const profile = app.commandLine.getSwitchValue('user-data-dir') || join(app.getPath('appData'), 'LumiaCut')
@@ -71,6 +72,7 @@ let closing = false
 let loadingProject = false
 let ready = false
 let closed = false
+let upgradeSave: UpgradeSaveCoordinator | undefined
 let lastExport: { projectId: string; output: string } | undefined
 let queueJobId: string | undefined
 const online = new Online(root)
@@ -152,6 +154,7 @@ const sidecar = new Sidecar(
 const studio = new Studio({
   root,
   node: effects.node,
+  font,
   tools,
   ai: sidecar,
   online,
@@ -638,13 +641,13 @@ async function analyzeSpeechMouths(asset: MediaAsset): Promise<string> {
   return digits.toString('ascii')
 }
 
-async function requestFinalSave() {
+async function requestFinalSave(token?: string) {
   // Send terminal import events before requesting the renderer's last revision.
   // Export cancellation is coordinated by stopQueue in the renderer.
   const imports = [...tasks.values()].filter((task) => task.kind === 'import')
   for (const task of imports) task.controller.abort()
   await Promise.all(imports.map((task) => task.done))
-  if (closing && ready && !window.isDestroyed()) window.webContents.send('lumia:closing')
+  if (closing && ready && !window.isDestroyed()) window.webContents.send('lumia:closing', token)
 }
 
 async function shutdownWindow() {
@@ -979,7 +982,7 @@ function setupIpc() {
     const { item, file } = await writeBuiltinSfx(sfxId, join(directory, 'media'))
     const asset = await importOne(tools, directory, file, height, AbortSignal.timeout(60000), () => {})
     if (directory !== store.directory) throw Error('当前工程已更换')
-    asset.name = '[CC0] ' + item.name + '.wav'
+    asset.name = item.name + '.wav'
     asset.origin = { provider: 'LumiaCut', author: 'LumiaCut', license: 'CC0-1.0', redistribution: 'allowed' }
     files.set(asset.id, asset)
     return asset
@@ -1518,11 +1521,62 @@ function setupIpc() {
       : join(app.getAppPath(), '../../vendor/FFmpeg-LICENSE.txt')
     const ffmpegLicense = (await readFile(ffmpegLicensePath, 'utf8').catch(() => '')).slice(0, 2400)
     return [
-      { title: 'OPPO Sans 4.0（显著声明 / Prominent Notice）', license: 'OPPO Sans Fonts License Agreement', text: oppoNotice },
-      { title: '第三方开源组件与版权规范', license: 'Mixed Open Source / CC0', text: thirdParty },
-      { title: 'FFmpeg 媒体工具许可摘要', license: 'GNU GPL v3 或更高版本', text: ffmpegLicense },
+      { title: 'OPPO Sans 4.0', license: 'OPPO Sans Fonts License Agreement', text: oppoNotice },
+      { title: '第三方开源组件许可', license: 'Mixed Open Source', text: thirdParty },
+      { title: 'FFmpeg 媒体工具许可', license: 'GNU GPL v3 或更高版本', text: ffmpegLicense },
     ]
   })
+  upgradeSave = new UpgradeSaveCoordinator({
+    isWindowReady: () => Boolean(ready && window && !window.isDestroyed() && !window.webContents.isDestroyed()),
+    isClosing: () => closing,
+    setClosing: (value) => {
+      closing = value
+    },
+    requestFinalSave: (token) => requestFinalSave(token),
+  })
+  const updater = new AppUpdater({
+    currentVersion: app.getVersion(),
+    repo: app.isPackaged ? DEFAULT_UPDATE_REPO : process.env.LUMIA_UPDATE_REPO || DEFAULT_UPDATE_REPO,
+    apiBaseUrl: app.isPackaged ? undefined : process.env.LUMIA_UPDATE_API || undefined,
+    fetchFn: (input, init) => net.fetch(input as string, init as Parameters<typeof net.fetch>[1]),
+    onEmit: (state) => send('update', state),
+    onPrepareQuit: async () => {
+      await upgradeSave!.prepare()
+    },
+    onAbortQuit: () => {
+      closing = false
+      closed = false
+    },
+    onFinalizeQuit: async () => {
+      // Only run irreversible teardown AFTER the installer process has spawned cleanly.
+      try {
+        for (const task of tasks.values()) task.controller.abort()
+        await Promise.all([...tasks.values()].map((task) => task.done))
+        await studio.close().catch(log)
+      } finally {
+        closed = true
+        if (window && !window.isDestroyed()) window.close()
+        app.quit()
+      }
+    },
+  })
+  handle('updateState', async () => updater.getState())
+  handle('checkUpdate', async () => updater.check(false))
+  handle('downloadUpdate', async () => updater.download())
+  handle('cancelUpdate', async () => updater.cancel())
+  handle('installUpdate', async () => {
+    await updater.install()
+  })
+  handle('openReleasePage', async () => {
+    const url = updater.getReleasePageUrl()
+    const repo = app.isPackaged ? DEFAULT_UPDATE_REPO : process.env.LUMIA_UPDATE_REPO || DEFAULT_UPDATE_REPO
+    if (url.toLowerCase().startsWith(`https://github.com/${repo.toLowerCase()}/`)) {
+      await shell.openExternal(url)
+    }
+  })
+  if (process.env.LUMIA_HEADLESS !== '1' && process.env.LUMIA_DISABLE_AUTO_UPDATE !== '1') {
+    setTimeout(() => void updater.check(true), 6000).unref()
+  }
   handle('subtitles', async (format, p, id) => {
     assertSources(p)
     const data = subtitleFile(p, id, format, fonts.family)
@@ -1840,8 +1894,12 @@ function setupIpc() {
     })
   })
   handle('cancel', (id) => tasks.get(id)?.controller.abort())
-  handle('closeReady', async (ok) => {
-    if (!closing) return
+  handle('closeReady', async (ok, token) => {
+    if (token !== undefined) {
+      upgradeSave?.complete(ok, token)
+      return
+    }
+    if (!closing || upgradeSave?.hasPending()) return
     if (!ok) {
       const { response } = await dialog
         .showMessageBox(window, {
@@ -1981,16 +2039,21 @@ async function run() {
   window.webContents.on('did-start-navigation', (event) => {
     if (!event.isMainFrame || event.isSameDocument) return
     ready = false
+    upgradeSave?.abort('页面正在重载，已取消重启升级')
     if (queueJobId) tasks.get(queueJobId)?.controller.abort()
   })
   window.webContents.on('render-process-gone', (_event, details) => {
     compositions.clear()
+    upgradeSave?.abort('渲染进程已退出，已取消重启升级')
     if (queueJobId) tasks.get(queueJobId)?.controller.abort()
     if (closed) return
     log('渲染进程已退出 ' + details.reason)
     ready = false
     closing = false
     window.reload()
+  })
+  window.on('closed', () => {
+    upgradeSave?.abort('编辑窗口已关闭，已取消重启升级')
   })
   window.once('ready-to-show', () => (headless ? window.showInactive() : window.show()))
   window.on('close', (event) => {

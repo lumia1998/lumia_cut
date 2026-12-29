@@ -94,6 +94,13 @@ const api: Desktop = {
   interpolateAsset: (assetId, factor, height) => invoke('interpolateAsset', assetId, factor, height),
   fonts: () => invoke('fonts'),
   licenses: () => invoke('licenses'),
+  updateState: () => invoke('updateState'),
+  checkUpdate: () => invoke('checkUpdate'),
+  downloadUpdate: () => invoke('downloadUpdate'),
+  cancelUpdate: () => invoke('cancelUpdate'),
+  installUpdate: () => invoke('installUpdate'),
+  openReleasePage: () => invoke('openReleasePage'),
+  onUpdate: (listener) => listen('lumia:update', listener),
   ready: () => invoke('ready'),
   restoreMedia: (ids) => invoke('restoreMedia', ids),
   relink: (id, height) => invoke('relink', id, height),
@@ -107,9 +114,9 @@ const api: Desktop = {
   exportVideo: (project, options, layers) => invoke('exportVideo', project, options, layers),
   cancel: (id) => invoke('cancel', id),
   errors: () => invoke('errors'),
-  closeReady: (ok) => invoke('closeReady', ok),
+  closeReady: (ok, token) => (token !== undefined ? invoke('closeReady', ok, token) : invoke('closeReady', ok)),
   onClose(listener) {
-    const handler = () => listener()
+    const handler = (_event: Electron.IpcRendererEvent, token?: string) => listener(token)
     ipcRenderer.on('lumia:closing', handler)
     return () => ipcRenderer.off('lumia:closing', handler)
   },

@@ -87,7 +87,7 @@ export const audioTools: McpToolDef[] = [
   }),
   defineTool({
     name: 'propose_auto_sfx',
-    description: '自动扫描转场、推近关键帧与花字，智能匹配内置 CC0 音效',
+    description: '自动扫描转场、推近关键帧与花字，智能匹配内置音效',
     scopes: ['editor'],
     requiresProject: true,
     schema: z.strictObject({}),

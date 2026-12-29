@@ -7,9 +7,9 @@ import {
   ArrowUpFromLine,
   ArrowLeftRight,
   Check,
-  ChevronDown,
   CircleAlert,
   Clapperboard,
+  Download,
   Ellipsis,
   FolderKanban,
   Keyboard,
@@ -94,7 +94,8 @@ function App() {
     Math.min(layout.right ?? (compact ? 256 : Math.min(370, Math.round(viewport.width * 0.22))), maxRight),
   )
   const maxTimeline = Math.max(180, viewport.height - 360)
-  const active = useStudio((s) => s.active)
+  const updateState = useEditor((s) => s.updateState)
+  const hasUpdate = updateState?.status === 'available' || updateState?.status === 'ready'
   const aiStatus = useAI((s) => s.status)
   useEffect(() => {
     void invokeStudio({ action: 'list' }, undefined, true).catch(failure)
@@ -261,17 +262,16 @@ function App() {
               {aiProvider === 'magpie' || magpieReady ? <PlugZap size={13} /> : <Sparkles size={13} />}
               <span className="truncate">{aiChipLabel}</span>
             </Button>
-            <Button
-              className="skill"
-              onClick={() => {
-                set({ playing: false })
-                show(true)
-              }}
-            >
-              <Layers3 size={15} />
-              <span className="truncate">{active?.name ?? '未挂载'}</span>
-              <ChevronDown size={13} />
-            </Button>
+            {hasUpdate && (
+              <Button
+                className="ai-pill ready"
+                title={`发现新版本 v${updateState?.latestVersion}，点击自动升级`}
+                onClick={() => set({ modal: 'updates', playing: false })}
+              >
+                <Download size={13} />
+                <span className="truncate">升级 v{updateState?.latestVersion}</span>
+              </Button>
+            )}
             {!workshop && (
               <Tool
                 label="创作工作台"
@@ -303,7 +303,7 @@ function App() {
               onClick={() => set({ modal: 'shortcuts' })}
             />
             <Tool
-              label="版权与许可声明"
+              label="开源许可"
               icon={ShieldCheck}
               size={16}
               onClick={() => set({ modal: 'licenses' })}
@@ -343,7 +343,7 @@ function App() {
                 <SlidersHorizontal size={16} />属性
               </Button>
               <Button aria-pressed={!showLibrary && panel === 'ai'} onClick={openAssistant}>
-                <Sparkles size={16} />AI 副驾驶
+                <Sparkles size={16} />AI 助手
               </Button>
             </div>
             <Library />

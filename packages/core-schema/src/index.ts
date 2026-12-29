@@ -1274,6 +1274,12 @@ export const request = {
   interpolateAsset: z.tuple([id, z.enum(['2x']), proxySize]),
   fonts: z.tuple([]),
   licenses: z.tuple([]),
+  updateState: z.tuple([]),
+  checkUpdate: z.tuple([]),
+  downloadUpdate: z.tuple([]),
+  cancelUpdate: z.tuple([]),
+  installUpdate: z.tuple([]),
+  openReleasePage: z.tuple([]),
   ready: z.tuple([]),
   save: z.tuple([project, z.boolean()]),
   importMedia: z.tuple([z.array(path).max(100), proxySize]),
@@ -1281,8 +1287,26 @@ export const request = {
   relink: z.tuple([id, proxySize]),
   exportVideo: z.tuple([project, exportOptions, z.array(still)]),
   cancel: z.tuple([id]),
-  closeReady: z.tuple([z.boolean()]),
+  closeReady: z.tuple([z.boolean(), z.string().max(128).optional()]),
   errors: z.tuple([]),
+}
+
+export interface UpdateState {
+  status: 'idle' | 'checking' | 'available' | 'up-to-date' | 'downloading' | 'verifying' | 'ready' | 'installing' | 'error'
+  currentVersion: string
+  repo: string
+  latestVersion?: string
+  releaseName?: string
+  releaseNotes?: string
+  releaseUrl?: string
+  assetName?: string
+  assetSize?: number
+  progress?: number
+  downloadedBytes?: number
+  totalBytes?: number
+  installerPath?: string
+  error?: string
+  checkedAt?: string
 }
 
 export interface Desktop {
@@ -1393,6 +1417,13 @@ export interface Desktop {
   interpolateAsset(assetId: string, factor: '2x', height: ProxySize): Promise<string>
   fonts(): Promise<FontInfo[]>
   licenses(): Promise<{ title: string; license: string; text: string }[]>
+  updateState(): Promise<UpdateState>
+  checkUpdate(): Promise<UpdateState>
+  downloadUpdate(): Promise<UpdateState>
+  cancelUpdate(): Promise<UpdateState>
+  installUpdate(): Promise<void>
+  openReleasePage(): Promise<void>
+  onUpdate(listener: (state: UpdateState) => void): () => void
   ready(): Promise<void>
   localVoices(): Promise<string[]>
   speechMouths(assetId: string): Promise<string>
@@ -1418,6 +1449,6 @@ export interface Desktop {
   cancel(id: string): Promise<void>
   errors(): Promise<string[]>
   onJob(listener: (event: Job) => void): () => void
-  onClose(listener: () => void): () => void
-  closeReady(ok: boolean): Promise<void>
+  onClose(listener: (token?: string) => void): () => void
+  closeReady(ok: boolean, token?: string): Promise<void>
 }

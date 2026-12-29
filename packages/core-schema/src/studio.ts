@@ -176,7 +176,13 @@ export interface SkillView {
   markdown: string
   index: EvidenceIndex[]
 }
-export const candidate = z.strictObject({ at: ticks, reason: title })
+export const candidate = z.strictObject({
+  at: ticks,
+  end: ticks.optional(),
+  reason: title,
+  note: z.string().max(400).optional(),
+  source: z.enum(['ai', 'local']).optional(),
+})
 export interface PlaylistEntry {
   title: string
   url: string
@@ -189,6 +195,7 @@ export interface Reference {
   offset: number
   preview?: string
   url?: string
+  full?: boolean
   candidates: z.infer<typeof candidate>[]
 }
 const skill = { skillId }
@@ -317,6 +324,7 @@ export type StudioResult = {
   frame?: string
   output?: string
   notice?: string
+  completed?: number
   hits?: SemanticHit[]
   candidates?: Reference['candidates']
 }

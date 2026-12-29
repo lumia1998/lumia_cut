@@ -55,7 +55,7 @@ test('visual screenshot regression covers all 16 major surfaces and states witho
   await button(page, '滤镜').click()
   await snap('07-filters', '.preset-panel')
 
-  await button(page, 'AI 副驾驶').click()
+  await button(page, 'AI 助手').click()
   await snap('08-ai-copilot', '.chatbox')
 
   await button(page, '属性').click()

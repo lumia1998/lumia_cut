@@ -34,6 +34,11 @@ export interface AgentTurnOutput {
   rawAssistant?: unknown
 }
 
+export interface InlineMedia {
+  mimeType: string
+  data: string
+}
+
 export interface AgentCallOptions {
   settings: AssistantSettings
   apiKey?: string
@@ -41,6 +46,7 @@ export interface AgentCallOptions {
   userText: string
   priorHistory?: { role: 'user' | 'assistant'; text: string }[]
   images?: string[]
+  media?: InlineMedia[]
   tools?: AgentToolSpec[]
   signal: AbortSignal
   maxSteps?: number
@@ -65,7 +71,7 @@ const TOOL_LABELS: Record<string, string> = {
   load_skill_evidences: '查阅博主风格凭证库',
   get_skill_recipe: '读取风格配方 (YAML/JSON)',
   search_sfx_semantic: '语义检索匹配音效',
-  list_builtin_sfx: '查看内置 CC0 音效库',
+  list_builtin_sfx: '查看内置音效库',
   search_fx_templates: '查看动效与滤镜模板',
   inspect_reference_video: '查看参考视频信息与高光',
   learn_reference_segment: '截取参考视频保存为凭证',
@@ -695,6 +701,7 @@ interface ConversationMessage {
   role: 'user' | 'assistant' | 'tool'
   text?: string
   images?: string[]
+  media?: InlineMedia[]
   toolCalls?: AgentToolCall[]
   toolCallId?: string
   toolName?: string
@@ -1036,6 +1043,9 @@ async function sendTurn(
     for (const msg of history) {
       if (msg.role === 'user') {
         const parts: Record<string, unknown>[] = []
+        for (const item of msg.media ?? []) {
+          parts.push({ inlineData: { mimeType: item.mimeType, data: item.data } })
+        }
         for (const img of msg.images ?? []) {
           const { mimeType, data } = splitDataUrl(img)
           parts.push({ inlineData: { mimeType, data } })
@@ -1133,12 +1143,13 @@ async function sendTurn(
     }
   }
 
+  const hasMedia = history.some((m) => (m.media?.length ?? 0) > 0)
   const response = await fetch(url, {
     method: 'POST',
     headers,
     body: JSON.stringify(body),
     redirect: 'error',
-    signal: AbortSignal.any([signal, AbortSignal.timeout(120000)]),
+    signal: AbortSignal.any([signal, AbortSignal.timeout(hasMedia ? 180000 : 120000)]),
   })
   if (!response.ok) {
     const detail = (await response.text().catch(() => '')).slice(0, 240)
@@ -1242,6 +1253,7 @@ export async function runAgentLoop(options: AgentCallOptions): Promise<{
     userText,
     priorHistory,
     images,
+    media,
     tools = [],
     signal,
     onStep,
@@ -1270,7 +1282,7 @@ export async function runAgentLoop(options: AgentCallOptions): Promise<{
       .filter((turn) => turn.text.trim().length > 0)
       .slice(-16)
       .map((turn) => ({ role: turn.role, text: turn.text.slice(0, 4000) })),
-    { role: 'user', text: userText, images },
+    { role: 'user', text: userText, images, media },
   ]
   const toolHistory: { name: string; ok: boolean }[] = []
   const trace: string[] = []

@@ -178,7 +178,7 @@ test('multi-duration proposal keeps detached sound and captions through reopen a
     await button(page, '逐字稿').click()
     await button(page, '生成字幕').click()
     await expect(page.locator('.clip.text')).toHaveCount(2)
-    await button(page, 'AI 副驾驶').click()
+    await button(page, 'AI 助手').click()
     await button(page, '多时长版本').click()
     await button(page, '接受').click()
     await expect(page.getByRole('option', { name: '15秒精剪版', exact: true })).toHaveCount(1)
@@ -319,13 +319,13 @@ test('precision timeline editing: single-undo slider, detachSound inheritance, s
     await page.locator('.ruler-hit').click({ position: { x: 126, y: 16 } })
     await button(page, '添加关键帧').click()
     await page.locator('details summary', { hasText: '滤镜与调色' }).click()
-    await page.getByLabel('开源滤镜预设').selectOption('cinematic')
+    await page.getByLabel('滤镜预设').selectOption('cinematic')
     await button(page, '复制属性').click()
 
     await page.keyboard.press('Control+d')
     await expect(page.locator('.clip.video')).toHaveCount(2)
     // Modify filter on copy -> original must remain unchanged
-    await page.getByLabel('开源滤镜预设').selectOption('vivid')
+    await page.getByLabel('滤镜预设').selectOption('vivid')
     const afterDup = await readSavedProject(page)
     const [c1, c2] = afterDup.tracks.main.clips
     expect('filter' in c1 && c1.filter?.preset).toBe('cinematic')

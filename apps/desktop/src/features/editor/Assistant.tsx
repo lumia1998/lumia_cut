@@ -2005,7 +2005,7 @@ function Preferences({ initial }: { initial: AssistantSettings }) {
             )}
               <>
                 <label>
-                  允许发送逐字稿
+                  允许发送逐字稿与视频音轨
                   <input
                     type="checkbox"
                     checked={config.shareTranscript}
@@ -2021,7 +2021,7 @@ function Preferences({ initial }: { initial: AssistantSettings }) {
                   />
                 </label>
                 <label>
-                  允许发送圈选画面和风格分析关键帧
+                  允许发送圈选画面与风格分析参考视频/关键帧
                   <input type="checkbox" checked={config.shareFrames ?? false}
                     onChange={(event) => setValue({ shareFrames: event.target.checked })} />
                 </label>
@@ -2270,7 +2270,7 @@ function Resources() {
   const [busy, wait] = useState(false)
   const configured = useAI((s) => s.status?.configured.includes(provider))
   return (
-    <Modal title="在线素材（CC0 / 免版税）">
+    <Modal title="在线素材">
       <div className="flex items-center gap-1">
         {Object.entries(sources).map(([key, name]) => (
           <Button

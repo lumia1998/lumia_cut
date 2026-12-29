@@ -94,7 +94,7 @@ test('a finished full download is published only by the import job, even after a
 
 test('a range import cannot put its output or proxy into a newly selected project', async () => {
   const { studio, task, ffmpeg, switchAway } = setup()
-  vi.spyOn(Links.prototype, 'metadata').mockResolvedValue({ name: 'clip', duration: 2 * SECOND, heat: [], platform: '' })
+  vi.spyOn(Links.prototype, 'metadata').mockResolvedValue({ name: 'clip', duration: 2 * SECOND, platform: '' })
   vi.spyOn(Links.prototype, 'download').mockImplementation(async (dir) => {
     switchAway()
     return { file: join(dir, 'partial.mp4'), trim: 0 }

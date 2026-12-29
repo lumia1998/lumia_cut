@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { Aperture, Camera, Check, ChevronLeft, ChevronRight, Diamond, RotateCcw, ScanFace, Sparkles, Trash2 } from 'lucide-react'
+import { Camera, Check, ChevronLeft, ChevronRight, Diamond, RotateCcw, ScanFace, Sparkles, Trash2 } from 'lucide-react'
 import {
   SECOND, allClips, isAdjustmentLayer, lanes, timecode, videoEffects, videoEffectType,
   type Clip, type EffectClip, type PictureClip, type VideoEffect, type VideoEffectType,
@@ -11,6 +11,7 @@ import { pictureRenderer } from '../../../shared/picture'
 import { Button, Tool } from '../../components/ui'
 import { Control } from './Control'
 import { SmartDecorations } from './SmartDecorations'
+import { effectCover } from './previewCovers'
 import { commit, notify, nudgeSelection, openPasteDialog, pasteCategories, pasteClipAttributes, seek, state, update, useEditor } from './state'
 
 function isPicture(clip: Clip): clip is PictureClip {
@@ -103,9 +104,9 @@ function EffectSamples({ target }: { target?: PictureClip }) {
               event.dataTransfer.setData('application/x-lumia-effect', JSON.stringify({ type, seconds }))
               event.dataTransfer.effectAllowed = 'copy'
             }}>
-            <span className={'fx-preview ' + videoEffects[type].group}>
-              <canvas key={id} width={192} height={108} data-effect={type} />
-              {!id && <Aperture size={22} />}
+            <span className="fx-preview">
+              <img className="visual-cover" src={effectCover(type)} alt="" draggable={false} />
+              {id && <canvas key={id} width={192} height={108} data-effect={type} />}
             </span>
             {videoEffects[type].label}
           </button>

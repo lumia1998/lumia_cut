@@ -42,6 +42,7 @@ import {
   type StudioResult,
   type PatchProposal,
   type TimelineOperation as Op,
+  type UpdateState,
 } from '@lumia/core-schema'
 import { loadShortcuts, matchAction, saveShortcuts, resetShortcuts, type ShortcutMap } from './shortcuts'
 import { flushQueue, restoreQueue, stopQueue } from './exportQueueState'
@@ -70,6 +71,7 @@ export type Popup =
   | 'production'
   | 'storage'
   | 'paste'
+  | 'updates'
   | null
 export type PasteCategory = 'transform' | 'color' | 'visual' | 'transitions' | 'audio' | 'keyframes' | 'text'
 export const allPasteCategories: PasteCategory[] = [
@@ -96,6 +98,7 @@ interface State {
   save: '已保存' | '待保存' | '保存中' | '保存失败'
   message?: string
   messageTone?: 'error' | 'ok'
+  messageScope?: string
   bookmarkId?: string
   zoom: number
   mediaVersion: number
@@ -103,6 +106,7 @@ interface State {
   copiedStyle?: Clip
   pasteTargets?: string[]
   queueActive?: boolean
+  updateState?: UpdateState
   recovery?: RecoveryInfo
   restoring: boolean
   shortcuts: ShortcutMap
@@ -237,19 +241,22 @@ export function openPasteDialog(targets: Clip[]) {
   set({ pasteTargets: compatible.map((c) => c.id), modal: 'paste' })
 }
 
-export function notify(error: unknown, tone?: 'error' | 'ok') {
+export function notify(error: unknown, tone?: 'error' | 'ok', scope?: string) {
   clearTimeout(messageTimer)
   const text = error instanceof Error ? error.message : String(error)
   const inferred =
     tone ??
     (!(error instanceof Error) &&
-    /^(?:凭证已保存|字幕已导出|技能包已导出|配方已导出|已导入风格配方|技能已重命名|技能已删除|凭证已删除|技巧标注已保存|音轨已导出|音轨已加入语义索引|已加入语义索引|封面已保存|任务已取消|已添加内置音效|已批量更新字幕样式|密钥已保存|已切换工程|已新建工程|已分离音频)/.test(
+    /^(?:凭证已保存|字幕已导出|技能包已导出|公开分享包已导出|配方已导出|已导入风格配方|技能已重命名|技能已删除|凭证已删除|技巧标注已保存|音轨已导出|音轨已加入语义索引|已加入语义索引|封面已保存|任务已取消|已添加内置音效|已批量更新字幕样式|密钥已保存|已切换工程|已新建工程|已分离音频|已由|已提炼 [1-9])/.test(
       text,
     )
       ? 'ok'
       : 'error')
-  set({ message: text, messageTone: inferred })
-  messageTimer = window.setTimeout(() => set({ message: undefined, messageTone: undefined }), 6000)
+  set({ message: text, messageTone: inferred, messageScope: scope ?? (state().modal ?? 'global') })
+  messageTimer = window.setTimeout(
+    () => set({ message: undefined, messageTone: undefined, messageScope: undefined }),
+    6000,
+  )
 }
 
 function resetPersistence(result: OpenedProject) {
@@ -1008,6 +1015,8 @@ export async function initialize(flushWorkspace?: () => Promise<unknown>) {
     shortcuts: loadShortcuts(),
   })
   if (result.warning) notify(result.warning)
+  window.lumia.onUpdate?.((updateState) => set({ updateState }))
+  void window.lumia.updateState?.().then((updateState) => set({ updateState })).catch(() => {})
   window.lumia.onJob((job) => {
     set({ job })
     if (job.kind !== 'import' || isBusy(job)) return
@@ -1017,7 +1026,7 @@ export async function initialize(flushWorkspace?: () => Promise<unknown>) {
     }
     finishImport(job)
   })
-  window.lumia.onClose(async () => {
+  window.lumia.onClose(async (token) => {
     if (document.activeElement instanceof HTMLElement) document.activeElement.blur()
     set({ playing: false })
     if (earlyImports.size) await Promise.allSettled(startingImports)
@@ -1042,7 +1051,8 @@ export async function initialize(flushWorkspace?: () => Promise<unknown>) {
     }
     finalizingClose = true
     try {
-      await window.lumia.closeReady(ok)
+      if (token !== undefined) await window.lumia.closeReady(ok, token)
+      else await window.lumia.closeReady(ok)
     } finally {
       finalizingClose = false
     }

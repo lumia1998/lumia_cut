@@ -1231,7 +1231,7 @@ export function autoMatchSfx(p: Project): PatchProposal {
     if (/重点|高潮|关键词/.test(bm.note)) addSfx(bm.at, 'ding-chime', -16)
   }
   if (!ops.length) throw Error('时间线上暂无转场、缩放关键帧或花字动效，无法自动匹配音效')
-  return { ...patch(p, `自动匹配 ${ops.length} 处 CC0 音效`, ops), actor: 'agent', atomic: true, projectId: p.id }
+  return { ...patch(p, `自动匹配 ${ops.length} 处音效`, ops), actor: 'agent', atomic: true, projectId: p.id }
 }
 
 export function autoSelectBestTakes(

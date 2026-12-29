@@ -125,27 +125,6 @@ function AssetCard({ asset }: { asset: MediaAsset }) {
         <div className="asset-name">
           <Icon size={14} />
           <span className="truncate">{asset.name}</span>
-          {asset.origin && (
-            <span
-              className="text-[10px] px-1 rounded shrink-0"
-              style={{
-                background:
-                  asset.origin.redistribution === 'allowed'
-                    ? 'rgba(34,197,94,0.18)'
-                    : asset.origin.redistribution === 'private'
-                      ? 'rgba(239,68,68,0.2)'
-                      : 'rgba(245,158,11,0.2)',
-                color: 'var(--ink)',
-              }}
-              title={`${asset.origin.provider} / ${asset.origin.license}`}
-            >
-              {asset.origin.redistribution === 'allowed'
-                ? 'CC0'
-                : asset.origin.redistribution === 'private'
-                  ? '参考'
-                  : '核条款'}
-            </span>
-          )}
         </div>
       </button>
       <div className="asset-actions">

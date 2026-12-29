@@ -86,7 +86,7 @@ export const workshopTools: McpToolDef[] = [
   }),
   defineTool({
     name: 'list_builtin_sfx',
-    description: '列出内置 CC0 免费商用音效目录',
+    description: '列出内置音效目录',
     scopes: ['editor'],
     readOnly: true,
     schema: z.strictObject({}),

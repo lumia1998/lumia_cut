@@ -95,7 +95,7 @@ test('proposals must be confirmed, can be rejected, conflict, and undo',async ({
   const {app,page}=await launch(info.outputPath('profile'))
   try{
     await button(page,'添加文字').click()
-    await button(page,'AI 副驾驶').click()
+    await button(page,'AI 助手').click()
     const command=button(page,'把当前片段后面两秒删掉')
     await command.click()
     await expect(page.locator('.ghost')).toBeVisible()
@@ -107,7 +107,7 @@ test('proposals must be confirmed, can be rejected, conflict, and undo',async ({
     }
     await ask()
     await button(page,'吸附').click()
-    await button(page,'AI 副驾驶').click()
+    await button(page,'AI 助手').click()
     await expect(page.getByText(/工程已更新/)).toBeVisible()
     await button(page,'拒绝').click()
     await ask()
@@ -518,7 +518,7 @@ test('built-in AI runs unified API tools, captures live preview_frame, supports 
   try {
     await loadAssets(app, page, [video])
     await button(page, '添加 测试 片段.mp4').click()
-    await button(page, 'AI 副驾驶').click()
+    await button(page, 'AI 助手').click()
     await page.evaluate(async (p) => {
       const status = await window.lumia.aiStatus(false)
       await window.lumia.preferences({

@@ -93,15 +93,21 @@ export function ContextMenu({
     </div>
   )
 }
-export function MessageToast() {
+export function MessageToast({ scope }: { scope?: string } = {}) {
   const message = useEditor((s) => s.message)
   const tone = useEditor((s) => s.messageTone)
+  const messageScope = useEditor((s) => s.messageScope)
   if (!message) return null
+  if (scope !== undefined && messageScope !== scope) return null
   return (
     <div className="toast" role="status">
       {tone === 'ok' ? <Check size={16} /> : <CircleX size={16} />}
       <span>{message}</span>
-      <Tool icon={X} label="忽略" onClick={() => set({ message: undefined, messageTone: undefined })} />
+      <Tool
+        icon={X}
+        label="忽略"
+        onClick={() => set({ message: undefined, messageTone: undefined, messageScope: undefined })}
+      />
     </div>
   )
 }
@@ -116,6 +122,7 @@ export function Modal({
   closeDisabled?: boolean
   children: ReactNode
 }) {
+  const modal = useEditor((s) => s.modal)
   return (
     <Dialog.Root
       open
@@ -132,7 +139,7 @@ export function Modal({
               <Tool label="关闭" icon={X} disabled={closeDisabled} />
             </Dialog.Close>
           </div>
-          <MessageToast />
+          {modal && <MessageToast scope={modal} />}
           {children}
         </Dialog.Content>
       </Dialog.Portal>

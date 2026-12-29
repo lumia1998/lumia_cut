@@ -621,7 +621,7 @@ test('runAgentLoop parses SSE text/event-stream deltas and streamed tool calls c
   })
   expect(res.answer).toBe('已为你匹配音效。')
   expect(partials.at(-1)).toBe('已为你匹配音效。')
-  expect(traces.some((t) => t.some((line) => line.includes('✓ 查看内置 CC0 音效库')))).toBe(true)
+  expect(traces.some((t) => t.some((line) => line.includes('✓ 查看内置音效库')))).toBe(true)
 })
 
 test('runAgentLoop threads priorHistory and feeds preview_frame images back into multimodal tool turns', async () => {

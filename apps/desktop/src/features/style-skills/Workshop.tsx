@@ -59,10 +59,14 @@ import {
 } from './client'
 
 const fmt = (ticks: number) => {
-  const seconds = Math.floor(ticks / SECOND)
-  return [Math.floor(seconds / 3600), Math.floor(seconds / 60) % 60, seconds % 60]
+  const wholeSec = Math.floor(ticks / SECOND)
+  const tenths = Math.round((ticks % SECOND) / (SECOND / 10))
+  const carry = tenths === 10 ? 1 : 0
+  const total = wholeSec + carry
+  const base = [Math.floor(total / 3600), Math.floor(total / 60) % 60, total % 60]
     .map((n) => String(n).padStart(2, '0'))
     .join(':')
+  return tenths > 0 && tenths < 10 ? `${base}.${tenths}` : base
 }
 const audioNames: Record<string, string> = {
   original: '原音',
@@ -1074,7 +1078,7 @@ function Outline({ view, select }: { view: SkillView; select: (id: string) => vo
           <FileArchive size={15} />
           公开分享包
         </Button>
-        <Button className="secondary" title="本地完整备份（包含参考切片、音轨与逐字稿，仅用于个人备份或已授权场景）" disabled={!!task} onClick={() => operation('export')}>
+        <Button className="secondary" title="包含参考切片、音轨与逐字稿的完整技能备份" disabled={!!task} onClick={() => operation('export')}>
           <Download size={15} />
           导出技能包
         </Button>
@@ -1107,16 +1111,22 @@ function Source({
   const [playTick, setPlayTick] = useState(0)
   const video = useRef<HTMLVideoElement>(null)
   const scrubberRef = useRef<HTMLDivElement>(null)
+  const pendingSpan = useRef<number | undefined>(undefined)
   const busy = !!task || !!batch
   const limit = source?.duration ?? 0
   const end = Math.min(limit, start + span)
   useEffect(() => {
-    position(source?.offset ?? 0)
-    setPlayTick(source?.offset ?? 0)
-    length(
-      Math.min(10, Math.floor(((source?.duration ?? 10 * SECOND) - (source?.offset ?? 0)) / SECOND)) *
-        SECOND,
-    )
+    const nextOffset = source?.offset ?? 0
+    position(nextOffset)
+    setPlayTick(nextOffset)
+    const maxAvail = Math.max(5 * SECOND, (source?.duration ?? 10 * SECOND) - nextOffset)
+    const carried = pendingSpan.current
+    pendingSpan.current = undefined
+    if (carried !== undefined) {
+      length(Math.min(15 * SECOND, Math.max(5 * SECOND, Math.min(maxAvail, carried))))
+    } else {
+      length(Math.min(10, Math.floor(maxAvail / SECOND)) * SECOND)
+    }
     rename('')
   }, [source?.id])
   const startScrub = (mode: 'move' | 'left' | 'right') => (e: React.PointerEvent) => {
@@ -1151,14 +1161,32 @@ function Source({
       }
     })
   }
-  const loadLink = (at: number, targetUrl?: string) =>
-    studio({ action: 'link', url: (targetUrl ?? url).trim(), cookies, at })
+  const loadLink = async (at: number, targetUrl?: string, carriedSpan?: number) => {
+    pendingSpan.current = carriedSpan
+    try {
+      const result = await studio({ action: 'link', url: (targetUrl ?? url).trim(), cookies, at })
+      if (!result?.reference) pendingSpan.current = undefined
+      return result
+    } catch (error) {
+      pendingSpan.current = undefined
+      throw error
+    }
+  }
   const loadPlaylist = () => studio({ action: 'playlist', url: url.trim(), cookies })
-  const jump = (at: number) => {
+  const jump = (at: number, endAt?: number) => {
     if (!source) return
     const next = Math.min(Math.max(0, at), limit - 5 * SECOND)
     position(next)
-    if (video.current && next >= source.offset && next - source.offset < video.current.duration * SECOND)
+    if (endAt !== undefined && endAt > next) {
+      const nextSpan = Math.min(15 * SECOND, Math.max(5 * SECOND, Math.min(limit - next, endAt - next)))
+      length(nextSpan)
+    }
+    if (
+      video.current &&
+      next >= source.offset &&
+      Number.isFinite(video.current.duration) &&
+      next - source.offset < video.current.duration * SECOND
+    )
       video.current.currentTime = (next - source.offset) / SECOND
   }
   const save = async () => {
@@ -1214,8 +1242,8 @@ function Source({
           : entry ? (await invokeStudio({ action: 'reference' }, entry)).reference : source
         if (!reference || stopBatch.current) break
         const current = studioState().view!
-        await invokeStudio({ action: 'learn', ...identity(current), referenceId: reference.id, count: 4 })
-        completed++
+        const learned = await invokeStudio({ action: 'learn', ...identity(current), referenceId: reference.id, count: 4 })
+        if ((learned.completed ?? 0) > 0) completed++
       }
       if (completed > 1) notify('已学习 ' + completed + ' 条参考视频', 'ok')
     } catch (error) {
@@ -1317,11 +1345,15 @@ function Source({
       <div className="ref-player">
         {source ? (
           <video
-            key={source.id}
+            key={source.preview ?? source.id}
             ref={video}
             controls
             preload="auto"
             src={'lumia://reference/' + source.preview}
+            onLoadedMetadata={(e) => {
+              if (start > source.offset && start - source.offset < e.currentTarget.duration * SECOND)
+                e.currentTarget.currentTime = (start - source.offset) / SECOND
+            }}
             onTimeUpdate={(e) => setPlayTick(source.offset + Math.round(e.currentTarget.currentTime * SECOND))}
             onError={() => notify('预览失败，请重新载入本地文件')}
           />
@@ -1352,11 +1384,15 @@ function Source({
               type="button"
               className="range-pin"
               style={{ left: `${Math.min(100, (c.at / limit) * 100)}%` }}
-              title={`高光候选 ${fmt(c.at)} / ${c.reason}`}
+              title={`${c.source === 'ai' ? 'AI 审美高光' : '本地候选'} ${fmt(c.at)}${c.end ? '–' + fmt(c.end) : ''} · ${c.reason}${c.note ? '\n' + c.note : ''}`}
               onClick={(e) => {
                 e.stopPropagation()
-                jump(c.at)
-                if (source.url) void loadLink(c.at)
+                jump(c.at, c.end)
+                const desiredEnd = c.end && c.end > c.at ? c.end : Math.min(limit, c.at + 5 * SECOND)
+                const inLoadedPreview = source.full || (c.at >= source.offset && desiredEnd <= source.offset + 15 * SECOND)
+                if (source.url && !inLoadedPreview) {
+                  void loadLink(c.at, source.url, c.end && c.end > c.at ? c.end - c.at : undefined)
+                }
               }}
             />
           ))}
@@ -1387,8 +1423,8 @@ function Source({
             >
               设为起点
             </Button>
-            {source.url && (
-              <Button disabled={busy} onClick={() => loadLink(start)}>
+            {source.url && !source.full && (
+              <Button disabled={busy} onClick={() => void loadLink(start, source.url, span)}>
                 预览此段
               </Button>
             )}
@@ -1425,6 +1461,9 @@ function Source({
                       {s} 秒
                     </option>
                   ))}
+                {span < limit - start && span % SECOND !== 0 && (
+                  <option value={span}>{(span / SECOND).toFixed(1)} 秒</option>
+                )}
                 {(limit - start) % SECOND !== 0 && limit - start < 15 * SECOND && (
                   <option value={limit - start}>{((limit - start) / SECOND).toFixed(2)} 秒</option>
                 )}
@@ -1437,14 +1476,18 @@ function Source({
               {source.candidates.map((c) => (
                 <Button
                   key={c.at}
-                  title={c.reason}
+                  title={c.note ? `${c.reason}\n${c.note}` : c.reason}
                   aria-pressed={start === c.at}
                   onClick={() => {
-                    jump(c.at)
-                    if (source.url) void loadLink(c.at)
+                    jump(c.at, c.end)
+                    const desiredEnd = c.end && c.end > c.at ? c.end : Math.min(limit, c.at + 5 * SECOND)
+                    const inLoadedPreview = source.full || (c.at >= source.offset && desiredEnd <= source.offset + 15 * SECOND)
+                    if (source.url && !inLoadedPreview) {
+                      void loadLink(c.at, source.url, c.end && c.end > c.at ? c.end - c.at : undefined)
+                    }
                   }}
                 >
-                  <Play size={12} />
+                  {c.source === 'ai' ? <Sparkles size={12} /> : <Play size={12} />}
                   {fmt(c.at)} {c.reason}
                 </Button>
               ))}
@@ -1471,9 +1514,13 @@ function Source({
         <Button disabled={busy || !source || !view} onClick={() => void learn([undefined])}>
           自动提炼
         </Button>
-        <Button disabled={busy || !source} onClick={highlight}>
+        <Button
+          disabled={busy || !source}
+          onClick={highlight}
+          title="由多模态 AI 通看视频按剪辑审美挑选高光区间（Magpie Gemini 支持原生视频直传，GPT 自动使用带时间戳 3×3 高清故事板）"
+        >
           <Sparkles size={15} />
-          推荐高光
+          AI 审美高光
         </Button>
         <Button
           className="primary"

@@ -55,6 +55,7 @@ export function invokeStudio(command: StudioCommand, file?: File, quiet = false)
       reject(Error('请等待当前任务完成'))
       return
     }
+    const originScope = state().modal ?? 'global'
     if (!quiet)
       change({ task: { id, progress: 0, stage: '处理中', status: 'running' }, failure: undefined })
     const cleanup = () => {
@@ -77,7 +78,7 @@ export function invokeStudio(command: StudioCommand, file?: File, quiet = false)
         return
       }
       const result = e.result ?? {}
-      if (result.notice) notify(result.notice)
+      if (result.notice) notify(result.notice, undefined, originScope)
       if (result.attached !== undefined && command.action !== 'assets') change({ active: result.attached })
       if (result.skills) {
         change((s) => ({
@@ -122,13 +123,14 @@ export function invokeStudio(command: StudioCommand, file?: File, quiet = false)
       })
   })
 }
-export function failure(error: unknown) {
+export function failure(error: unknown, scope?: string) {
   const message = error instanceof Error ? error.message : String(error)
   change({ failure: message })
-  notify(message)
+  notify(message, undefined, scope)
 }
 export function studio(command: StudioCommand, file?: File) {
-  return invokeStudio(command, file).catch(failure)
+  const originScope = state().modal ?? 'global'
+  return invokeStudio(command, file).catch((err) => failure(err, originScope))
 }
 let saving: Promise<StudioResult> | undefined
 export async function saveDraft() {

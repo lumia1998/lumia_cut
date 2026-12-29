@@ -683,7 +683,7 @@ function Properties({ item }: { item: Exclude<Clip, { kind: 'effect' }> }) {
             <KeywordOptions item={item} />
             <div className="flex items-center gap-1">
               <select
-                aria-label="开源商用字体"
+                aria-label="字体"
                 className="font-name"
                 value={run?.fontFamily ?? item.fontFamily ?? fontFamily}
                 onChange={(e) => applyText({ fontFamily: e.target.value })}
@@ -1135,7 +1135,7 @@ function Properties({ item }: { item: Exclude<Clip, { kind: 'effect' }> }) {
               <summary className="cursor-pointer font-medium">滤镜与调色</summary>
               <fieldset className="flex min-w-0 flex-col gap-2 mt-2" disabled={locked}>
                 <select
-                  aria-label="开源滤镜预设"
+                  aria-label="滤镜预设"
                   value={filterVal.preset}
                   onChange={(e) => {
                     const preset = e.target.value as FilterPreset
@@ -2116,7 +2116,7 @@ function Properties({ item }: { item: Exclude<Clip, { kind: 'effect' }> }) {
             )}
             <Button
               className="secondary small grow"
-              title="根据转场、推近关键帧与花字自动匹配内置 CC0 音效"
+              title="根据转场、推近关键帧与花字自动匹配内置音效"
               onClick={() => {
                 try {
                   const prop = autoMatchSfx(state().project)
@@ -2190,7 +2190,7 @@ export function Inspector() {
       <div className="segmented">
         <Button aria-pressed={panel === 'ai'} onClick={() => set({ panel: 'ai' })}>
           <Sparkles size={15} />
-          AI 副驾驶
+          AI 助手
         </Button>
         <Button aria-pressed={panel === 'properties'} onClick={() => set({ panel: 'properties' })}>
           <SlidersHorizontal size={15} />

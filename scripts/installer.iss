@@ -74,4 +74,11 @@ Name: "{autoprograms}\LumiaCut"; Filename: "{app}\LumiaCut.exe"
 Name: "{autodesktop}\LumiaCut"; Filename: "{app}\LumiaCut.exe"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\LumiaCut.exe"; Description: "{cm:LaunchProgram,LumiaCut}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\LumiaCut.exe"; Description: "{cm:LaunchProgram,LumiaCut}"; Flags: nowait postinstall runasoriginaluser skipifsilent
+Filename: "{app}\LumiaCut.exe"; Flags: nowait runasoriginaluser; Check: ShouldRelaunchAfterSilent
+
+[Code]
+function ShouldRelaunchAfterSilent(): Boolean;
+begin
+  Result := WizardSilent and (ExpandConstant('{param:LUMIARELAUNCH|0}') = '1');
+end;

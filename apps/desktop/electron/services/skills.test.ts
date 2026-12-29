@@ -8,7 +8,7 @@ import { pipeline } from 'node:stream/promises'
 import { ZipFile } from 'yazl'
 import { readEvidence, readManifest, sourceUrl, studioCommand, SECOND, skillPath } from '@lumia/core-schema'
 import { Skills, archiveEntry } from './skills'
-import { section, Links, danmakuHeat, linkFailure } from './links'
+import { section, Links, linkFailure } from './links'
 import { highlights } from './studioMedia'
 
 const clip = Buffer.from('fixture')
@@ -241,21 +241,28 @@ test('URL and buffered range stay bounded and unavailable downloader reports the
   )
 })
 
-test('recommendations combine viewer heat, actual speech and shot boundaries', () => {
-  const comments = danmakuHeat('<d p="3.4,1">a</d><d p="4,2">b</d><d p="6.1,1">c</d><d p="88,1">d</d>', 15)
-  expect(comments.map((s) => s.value)).toEqual([1, 0.5])
-  expect(highlights(15 * SECOND, comments, [])[0]).toEqual({ at: SECOND, reason: '弹幕热度' })
-  expect(highlights(30 * SECOND, [], [], undefined, [0, 1], 10 * SECOND, 6 * SECOND)[0].at).toBe(
-    11 * SECOND,
-  )
-  const result = highlights(SECOND * 15, [{ start_time: 4, end_time: 5, value: 0.92 }], [4 * SECOND], {
-    assetId: 'a',
-    source: 'test',
-    language: 'zh',
-    segments: [{ start: 4 * SECOND, end: 6 * SECOND, text: '哈哈！', words: [] }],
+test('offline fallback highlights combine actual speech, audio peaks, and shot boundaries without danmaku heat', () => {
+  expect(highlights(30 * SECOND, [], undefined, [0, 1], 10 * SECOND, 6 * SECOND)[0]).toEqual({
+    at: 11 * SECOND,
+    reason: '音量动态',
+    source: 'local',
   })
-  expect(result[0]).toEqual({ at: 2 * SECOND, reason: '观看热度 / 语音峰值 / 镜头切换' })
-  expect(highlights(6 * SECOND, [], [5 * SECOND])[0].at).toBe(SECOND)
+  const result = highlights(
+    SECOND * 15,
+    [4 * SECOND],
+    {
+      assetId: 'a',
+      source: 'test',
+      language: 'zh',
+      segments: [{ start: 4 * SECOND, end: 6 * SECOND, text: '哈哈！', words: [] }],
+    },
+  )
+  expect(result[0]).toEqual({ at: 2 * SECOND, reason: '语音重点 / 镜头切换', source: 'local' })
+  expect(highlights(6 * SECOND, [5 * SECOND])[0]).toEqual({
+    at: SECOND,
+    reason: '镜头切换',
+    source: 'local',
+  })
 })
 
 test('YAML/JSON copyright-clean recipe round-trip, technique annotations, rename and delete skill', async () => {

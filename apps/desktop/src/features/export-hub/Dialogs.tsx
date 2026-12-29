@@ -2,6 +2,8 @@ import { lazy, Suspense, useEffect, useMemo, useState, type ReactNode } from 're
 import {
   AlertTriangle,
   Check,
+  Download,
+  ExternalLink,
   FileUp,
   FolderOpen,
   FolderPlus,
@@ -12,6 +14,7 @@ import {
   Pause,
   Play,
   Plus,
+  RefreshCw,
   RotateCcw,
   ShieldCheck,
   Square,
@@ -154,6 +157,7 @@ function Settings() {
   const [bgMode, setBgMode] = useState<'black' | 'color' | 'blur' | 'extend'>(p.settings.background?.mode ?? 'black')
   const [bgColor, setBgColor] = useState(p.settings.background?.color ?? '#111827')
   const [bgBlur, setBgBlur] = useState(p.settings.background?.blur ?? 24)
+  const runtimeVersion = useEditor((s) => s.updateState?.currentVersion) ?? version
   return (
     <Modal title="项目设置">
       <Field label="画布比例与分辨率">
@@ -199,8 +203,17 @@ function Settings() {
           <option value={540}>960 × 540</option>
         </select>
       </Field>
-      <Field label="默认商用字体">
-        <span>{fontFamily} 4.0（免费商用）</span>
+      <Field label="默认字体">
+        <span>{fontFamily} 4.0</span>
+      </Field>
+      <Field label="软件版本">
+        <div className="flex items-center justify-between gap-2 grow">
+          <span className="time">v{runtimeVersion}</span>
+          <Button className="small secondary" onClick={() => set({ modal: 'updates' })}>
+            <RefreshCw size={13} />
+            检查更新
+          </Button>
+        </div>
       </Field>
       <footer>
         <Button onClick={() => set({ modal: 'storage' })}>
@@ -209,7 +222,7 @@ function Settings() {
         </Button>
         <Button onClick={() => set({ modal: 'licenses' })}>
           <ShieldCheck size={14} />
-          版权声明
+          开源许可
         </Button>
         <Button onClick={() => set({ modal: 'errors' })}>错误日志</Button>
         <Button
@@ -297,9 +310,6 @@ function Export() {
   }, [folder, summary.count])
 
   const lowDisk = validOptions && diskInfo && diskInfo.freeBytes < summary.requiredBytes
-  const { usedIds } = summary
-  const privateAssets = p.assets.filter((a) => usedIds.has(a.id) && a.origin?.redistribution === 'private')
-  const reviewAssets = p.assets.filter((a) => usedIds.has(a.id) && a.origin?.redistribution === 'review')
   const submit = async () => {
     busy(true)
     previous = options
@@ -330,19 +340,6 @@ function Export() {
           导出队列 ({queue.items.length})
         </button>
       </div>
-      {privateAssets.length > 0 && (
-        <div className="problem" role="alert">
-          <AlertTriangle size={15} />
-          <span>
-            时间线包含 {privateAssets.length} 个参考/非公开再分发素材（{privateAssets.map((a) => a.name).slice(0, 2).join('、')}），公开或商业发布前请确认已获授权。
-          </span>
-        </div>
-      )}
-      {reviewAssets.length > 0 && !privateAssets.length && (
-        <p className="text-xs text-[var(--muted)]">
-          包含 {reviewAssets.length} 个在线/AI生成素材，商用请遵守对应供应商条款（详见「版权与许可声明」）。
-        </p>
-      )}
       <div className="export-summary" role="status" aria-label="导出摘要">
         <div>
           <strong className="truncate" title={tab === 'single' ? p.sceneName : undefined}>
@@ -729,17 +726,16 @@ function ProjectsModal() {
   )
 }
 function LicensesModal() {
+  const runtimeVersion = useEditor((s) => s.updateState?.currentVersion) ?? version
   const [docs, setDocs] = useState<{ title: string; license: string; text: string }[]>([])
   useEffect(() => {
     void window.lumia.licenses().then(setDocs).catch(notify)
   }, [])
   return (
-    <Modal title="字体版权与第三方开源许可声明">
+    <Modal title="开源许可">
       <div className="config-list">
-        <p>LumiaCut {version} · 工程格式 v{schemaVersion}</p>
-        <p>
-          <strong>显著声明：</strong>本软件界面与默认视频文字使用 <strong>OPPO Sans 4.0</strong> 免费商用字体，并仅提供开源/免费商用字体白名单与 CC0 合成音效。
-        </p>
+        <p>LumiaCut v{runtimeVersion} · 工程格式 v{schemaVersion}</p>
+        <p>本软件内置 OPPO Sans 4.0 字体，并包含以下第三方组件许可信息。</p>
         {docs.map((d) => (
           <details key={d.title} open={d.title.includes('OPPO')}>
             <summary>
@@ -749,6 +745,188 @@ function LicensesModal() {
           </details>
         ))}
       </div>
+    </Modal>
+  )
+}
+function formatReleaseNotes(notes: string) {
+  return notes
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .map((line, index) => {
+      if (/^#{1,6}\s+/.test(line)) {
+        return (
+          <strong key={index} className="block text-[13px] text-[var(--ink)] mt-1">
+            {line.replace(/^#{1,6}\s+/, '')}
+          </strong>
+        )
+      }
+      if (/^[-*]\s+/.test(line)) {
+        return (
+          <p key={index} className="text-[12px] leading-relaxed text-[var(--muted)] pl-2">
+            • {line.replace(/^[-*]\s+/, '')}
+          </p>
+        )
+      }
+      return (
+        <p key={index} className="text-[12px] leading-relaxed text-[var(--muted)]">
+          {line}
+        </p>
+      )
+    })
+}
+function UpdatesModal() {
+  const info = useEditor((s) => s.updateState)
+  const [submittingInstall, setSubmittingInstall] = useState(false)
+  useEffect(() => {
+    void window.lumia
+      .updateState()
+      .then((cur) => {
+        set({ updateState: cur })
+        if (cur.status === 'idle' || cur.status === 'up-to-date' || cur.status === 'error') {
+          return window.lumia.checkUpdate()
+        }
+      })
+      .catch(notify)
+  }, [])
+
+  const status = info?.status ?? 'idle'
+  const installing = status === 'installing' || submittingInstall
+  const busy = status === 'checking' || status === 'downloading' || status === 'verifying' || installing
+  const pct = Math.round((info?.progress ?? 0) * 100)
+  const downloaded = info?.downloadedBytes ? (info.downloadedBytes / 1048576).toFixed(1) : '0.0'
+  const total = info?.totalBytes ? (info.totalBytes / 1048576).toFixed(1) : ''
+
+  const runCheck = () => void window.lumia.checkUpdate().catch(notify)
+  const runDownload = () => void window.lumia.downloadUpdate().catch(notify)
+  const runCancel = () => void window.lumia.cancelUpdate().catch(notify)
+  const runInstall = async () => {
+    if (installing) return
+    setSubmittingInstall(true)
+    try {
+      await window.lumia.installUpdate()
+    } catch (error) {
+      setSubmittingInstall(false)
+      notify(error)
+    }
+  }
+
+  return (
+    <Modal title="软件更新">
+      <div className="export-summary" role="status">
+        <div>
+          <strong>当前版本</strong>
+          <span className="time">v{info?.currentVersion ?? version}</span>
+        </div>
+        <div>
+          <span>更新源</span>
+          <span className="truncate">{info?.repo ?? 'lumia1998/lumia_cut'}（GitHub Releases）</span>
+        </div>
+        {info?.latestVersion && (
+          <div>
+            <span>GitHub 最新版本</span>
+            <span className="time">v{info.latestVersion}</span>
+          </div>
+        )}
+      </div>
+
+      {status === 'checking' && (
+        <p className="flex items-center gap-2 text-xs text-[var(--muted)]">
+          <LoaderCircle size={14} className="spin" />
+          正在从 GitHub 检查最新版本…
+        </p>
+      )}
+      {status === 'up-to-date' && (
+        <p className="flex items-center gap-2 text-xs text-[var(--mint-11)]">
+          <Check size={14} />
+          当前已是最新版本（v{info?.currentVersion ?? version}）
+        </p>
+      )}
+      {status === 'available' && (
+        <p className="text-xs text-[var(--mint-11)]">
+          发现新版本 v{info?.latestVersion}
+          {info?.assetSize ? `（安装包约 ${(info.assetSize / 1048576).toFixed(1)} MB）` : ''}。第一步先下载并校验安装包，完成后再一键重启升级。
+        </p>
+      )}
+      {status === 'downloading' && (
+        <div className="flex flex-col gap-1">
+          <div className="flex items-center justify-between text-xs text-[var(--muted)]">
+            <span>正在下载安装包…</span>
+            <span className="time">
+              {pct}% · {downloaded}
+              {total ? ` / ${total}` : ''} MB
+            </span>
+          </div>
+          <progress value={info?.progress ?? 0} max={1} style={{ width: '100%' }} />
+        </div>
+      )}
+      {status === 'verifying' && (
+        <p className="flex items-center gap-2 text-xs text-[var(--muted)]">
+          <LoaderCircle size={14} className="spin" />
+          正在校验安装包 SHA-256 完整性…
+        </p>
+      )}
+      {status === 'installing' && (
+        <p className="flex items-center gap-2 text-xs text-[var(--muted)]">
+          <LoaderCircle size={14} className="spin" />
+          正在保存工程、工作坊草稿与导出队列并启动升级安装程序…
+        </p>
+      )}
+      {status === 'ready' && (
+        <p className="flex items-center gap-2 text-xs text-[var(--mint-11)]">
+          <Check size={14} />
+          安装包 SHA-256 校验通过，点击下方按钮将完整保存工程、工作坊草稿与队列后静默升级并重启。
+        </p>
+      )}
+      {status === 'error' && info?.error && (
+        <div className="problem" role="alert">
+          <AlertTriangle size={15} />
+          <span>{info.error}</span>
+        </div>
+      )}
+
+      {info?.releaseNotes && (
+        <details open={status === 'available' || status === 'ready'}>
+          <summary className="cursor-pointer text-xs">更新说明</summary>
+          <div className="flex flex-col gap-1 mt-2 max-h-[180px] overflow-auto pr-1">
+            {formatReleaseNotes(info.releaseNotes)}
+          </div>
+        </details>
+      )}
+
+      <footer className="flex-wrap">
+        <Button onClick={() => void window.lumia.openReleasePage().catch(notify)}>
+          <ExternalLink size={14} />
+          GitHub 发布页
+        </Button>
+        {(status === 'available' || status === 'ready') && (
+          <Button disabled={busy} onClick={runCheck}>
+            <RefreshCw size={14} />
+            重新检查
+          </Button>
+        )}
+        {status === 'downloading' || status === 'verifying' ? (
+          <Button className="secondary" onClick={runCancel}>
+            <X size={14} />
+            取消
+          </Button>
+        ) : status === 'ready' || status === 'installing' ? (
+          <Button className="primary" disabled={installing} onClick={() => void runInstall()}>
+            <Download size={14} />
+            {installing ? '正在保存并启动升级…' : '立即重启并升级'}
+          </Button>
+        ) : status === 'available' ? (
+          <Button className="primary" disabled={busy} onClick={runDownload}>
+            <Download size={14} />
+            下载安装包
+          </Button>
+        ) : (
+          <Button className="primary" disabled={busy} onClick={runCheck}>
+            <RefreshCw size={14} />
+            重新检查
+          </Button>
+        )}
+      </footer>
     </Modal>
   )
 }
@@ -1215,6 +1393,7 @@ export function Dialogs() {
   return (
     <>
       {modal === 'settings' && <Settings />}
+      {modal === 'updates' && <UpdatesModal />}
       {modal === 'projects' && <ProjectsModal />}
       {modal === 'licenses' && <LicensesModal />}
       {modal === 'shortcuts' && <ShortcutsModal />}

@@ -99,7 +99,7 @@ test('desktop, tablet and phone viewports keep the editing surface and controls 
     await page.keyboard.press('Control+z')
     await expect(page.locator('.clip.shape')).toHaveCount(0)
     await page.locator('.clip.video').first().click()
-    await button(page, 'AI 副驾驶').click()
+    await button(page, 'AI 助手').click()
     await expect(page.locator('.chatbox')).toBeInViewport()
     await check('assistant')
     await button(page, 'AI 设置').click()
@@ -291,7 +291,7 @@ test('resizing across breakpoints keeps tool panels, menus and the export queue 
   }
   for (const [width, height] of [[360, 720], [390, 844], [660, 800], [820, 1180], [1090, 720], [1440, 900]]) {
     await resize(width, height)
-    for (const name of ['快捷键一览', '版权与许可声明', '时间线互导', '封面工坊']) {
+    for (const name of ['快捷键一览', '开源许可', '时间线互导', '封面工坊']) {
       if (width < 1090) await button(page, '更多工具').click()
       await button(page, name).click()
       await check(name + '-' + width)
@@ -299,7 +299,7 @@ test('resizing across breakpoints keeps tool panels, menus and the export queue 
     }
     for (const tab of [
       '特效与贴纸', '画面特效与运镜', '转场', '滤镜', '高能与批注', '技能资产', '逐字稿',
-      '音效与 BGM', '素材与抓片', '属性', 'AI 副驾驶',
+      '音效与 BGM', '素材与抓片', '属性', 'AI 助手',
     ]) {
       await button(page, tab).click()
       await check(tab + '-' + width)
@@ -416,7 +416,7 @@ test('short tablets can read, preview and decide AI proposals', async ({ openEdi
   const { page } = await openEditor(info.outputPath('tablet-review'), ['--force-device-scale-factor=1'])
   await page.setViewportSize({ width: 720, height: 768 })
   await button(page, '添加文字').click()
-  await button(page, 'AI 副驾驶').click()
+  await button(page, 'AI 助手').click()
   const input = page.getByLabel('剪辑指令')
   const review = page.locator('.inspector .review')
   const clip = page.locator('.clip')
@@ -449,7 +449,7 @@ test('short tablets can read, preview and decide AI proposals', async ({ openEdi
     else expect(widthAfterDecision).toBeLessThan(originalWidth)
   }
   await button(page, '属性').click()
-  await button(page, 'AI 副驾驶').click()
+  await button(page, 'AI 助手').click()
   await expect(input).toHaveValue('')
 })
 
@@ -458,7 +458,7 @@ test('phone AI drafts follow the project and a region opens AI before capture fi
   await page.setViewportSize({ width: 390, height: 844 })
   const name = page.getByLabel('项目名', { exact: true })
   const firstName = await name.inputValue()
-  const ai = button(page, 'AI 副驾驶')
+  const ai = button(page, 'AI 助手')
   const input = page.getByLabel('剪辑指令')
   const firstDraft = '检查片头\n保留原声'
   await button(page, '添加文字').click()

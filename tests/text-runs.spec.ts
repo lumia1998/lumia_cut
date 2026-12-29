@@ -63,7 +63,7 @@ test('selected title characters keep their typography in the saved project, prev
     await text.blur()
     await selectText(text, 2, 4)
     await expect(page.getByText('选中「BC」', { exact: true })).toBeVisible()
-    await page.getByLabel('开源商用字体').selectOption('Noto Serif CJK SC')
+    await page.getByLabel('字体').selectOption('Noto Serif CJK SC')
     await page.getByLabel('字号', { exact: true }).fill('144')
     await button(page, '加粗').click()
     await page.getByLabel('自定义文字颜色').fill('#ff0000')

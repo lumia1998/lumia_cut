@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { AudioLines, FileAudio, Layers3, Link2, Plus, Search, FolderOpen, Sparkles } from 'lucide-react'
 import {
   SECOND,
@@ -26,101 +26,178 @@ function Sound({ src, name, place }: { src: string; name: string; place: () => v
 }
 export function SkillAssets() {
   const active = useStudio((s) => s.active)
+  const skills = useStudio((s) => s.skills)
   const [view, show] = useState<SkillView>()
+  const [loadError, setLoadError] = useState<string>()
+  const [retrySeq, setRetrySeq] = useState(0)
   const [query, edit] = useState('')
   const [hits, results] = useState<Evidence[]>()
   const [item, select] = useState<string>()
+  const searchSeq = useRef(0)
+  useEffect(() => {
+    searchSeq.current++
+    show(undefined)
+    setLoadError(undefined)
+    edit('')
+    results(undefined)
+    select(undefined)
+  }, [active?.id])
   useEffect(() => {
     let live = true
-    if (active)
+    if (active) {
+      setLoadError(undefined)
       void invokeStudio({ action: 'assets', skillId: active.id }, undefined, true)
         .then((r) => {
-          if (live) show(r.library)
+          if (live) {
+            setLoadError(undefined)
+            show(r.library)
+          }
         })
-        .catch(failure)
+        .catch((err) => {
+          if (live) {
+            show(undefined)
+            setLoadError(err instanceof Error ? err.message : String(err))
+          }
+          failure(err)
+        })
+    } else {
+      show(undefined)
+      setLoadError(undefined)
+    }
     return () => {
       live = false
     }
-  }, [active?.id, active?.revision])
+  }, [active?.id, active?.revision, retrySeq])
+  const mount = (skillId: string | null) => void studio({ action: 'attach', skillId })
   if (!active)
     return (
-      <div className="empty">
-        <Layers3 />
-        未挂载风格技能
+      <div className="studio-assets">
+        <div className="empty">
+          <Layers3 />
+          未挂载风格技能
+        </div>
+        {skills.length > 0 && (
+          <div className="flex flex-col gap-1">
+            {skills.map((s) => (
+              <div key={s.id} className="flex items-center justify-between gap-2 py-0.5">
+                <span className="truncate">{s.name}</span>
+                <Button className="small secondary" onClick={() => mount(s.id)}>
+                  挂载
+                </Button>
+              </div>
+            ))}
+          </div>
+        )}
       </div>
     )
-  if (!view) return <div className="empty">正在读取凭证</div>
+  const loaded = view && view.manifest.id === active.id ? view : undefined
   return (
     <div className="studio-assets">
-      <h3>{active.name}</h3>
+      <div className="flex items-center justify-between gap-2">
+        <h3 className="truncate">{active.name}</h3>
+        <Button className="small" onClick={() => mount(null)}>
+          取消挂载
+        </Button>
+      </div>
+      {skills.length > 1 && (
+        <select
+          aria-label="切换风格技能"
+          value={active.id}
+          onChange={(e) => mount(e.target.value)}
+        >
+          {skills.map((s) => (
+            <option key={s.id} value={s.id}>
+              {s.name}
+            </option>
+          ))}
+        </select>
+      )}
       <p>{active.summary}</p>
-      <form
-        className="sfx-tools"
-        onSubmit={async (e) => {
-          e.preventDefault()
-          const data = await studio({ action: 'retrieve', skillId: active.id, query, limit: 12 })
-          if (data) results(data.matches)
-        }}
-      >
-        <input
-          placeholder="检索凭证"
-          aria-label="检索凭证"
-          value={query}
-          onChange={(e) => {
-            edit(e.target.value)
-            results(undefined)
-          }}
-        />
-        <Tool type="submit" icon={Search} label="查找凭证" />
-      </form>
-      <TaskLine />
-      {(hits ?? view.index).map((e) => {
-        const number = active.evidenceIds.indexOf(e.id) + 1
-        const expanded = item === e.id
-        const anns = e.annotations ?? []
-        return (
-          <div key={e.id} className="skill-result">
-            <button aria-expanded={expanded} onClick={() => select(expanded ? undefined : e.id)}>
-              <h3 className="truncate">
-                [{number}] {e.title}
-              </h3>
-              <p>{e.tags.join(' / ')}</p>
-            </button>
-            {expanded && (
-              <>
-                {e.previewClipPath && (
-                  <video src={fileUrl(active.id, e.previewClipPath)} controls preload="metadata" />
-                )}
-                <p>{'notes' in e ? e.notes.userNote : e.note}</p>
-                <p>{'notes' in e ? e.notes.aiObservation : e.description}</p>
-                {anns.length > 0 && (
-                  <div className="flex flex-col gap-1">
-                    {anns.map((a) => (
-                      <p key={a.id}>
-                        {(a.atTicks / SECOND).toFixed(1)}s [{a.category}] {a.technique} {a.note}
-                      </p>
-                    ))}
-                  </div>
-                )}
-                {e.previewClipPath && (
-                  <Button className="secondary" onClick={() => useFile(active.id, e.id, e.previewClipPath!)}>
-                    加入时间线
-                  </Button>
-                )}
-                {e.extractedAssets.sfx.map((path) => (
-                  <Sound
-                    key={path}
-                    name={soundName(path)}
-                    src={fileUrl(active.id, path)}
-                    place={() => useFile(active.id, e.id, path)}
-                  />
-                ))}
-              </>
-            )}
+      {!loaded ? (
+        loadError ? (
+          <div className="empty flex flex-col gap-2">
+            <span>读取凭证失败：{loadError}</span>
+            <Button className="small secondary" onClick={() => setRetrySeq((n) => n + 1)}>
+              重试
+            </Button>
           </div>
+        ) : (
+          <div className="empty">正在读取凭证</div>
         )
-      })}
-      {hits?.length === 0 && <p>没有匹配的凭证</p>}
+      ) : (
+        <>
+          <form
+            className="sfx-tools"
+            onSubmit={async (e) => {
+              e.preventDefault()
+              const seq = ++searchSeq.current
+              const targetId = active.id
+              const data = await studio({ action: 'retrieve', skillId: targetId, query, limit: 12 })
+              if (data && searchSeq.current === seq) results(data.matches)
+            }}
+          >
+            <input
+              placeholder="检索凭证"
+              aria-label="检索凭证"
+              value={query}
+              onChange={(e) => {
+                searchSeq.current++
+                edit(e.target.value)
+                results(undefined)
+              }}
+            />
+            <Tool type="submit" icon={Search} label="查找凭证" />
+          </form>
+          <TaskLine />
+          {(hits ?? loaded.index).map((e) => {
+            const number = active.evidenceIds.indexOf(e.id) + 1
+            const expanded = item === e.id
+            const anns = e.annotations ?? []
+            return (
+              <div key={e.id} className="skill-result">
+                <button aria-expanded={expanded} onClick={() => select(expanded ? undefined : e.id)}>
+                  <h3 className="truncate">
+                    [{number}] {e.title}
+                  </h3>
+                  <p>{e.tags.join(' / ')}</p>
+                </button>
+                {expanded && (
+                  <>
+                    {e.previewClipPath && (
+                      <video src={fileUrl(active.id, e.previewClipPath)} controls preload="metadata" />
+                    )}
+                    <p>{'notes' in e ? e.notes.userNote : e.note}</p>
+                    <p>{'notes' in e ? e.notes.aiObservation : e.description}</p>
+                    {anns.length > 0 && (
+                      <div className="flex flex-col gap-1">
+                        {anns.map((a) => (
+                          <p key={a.id}>
+                            {(a.atTicks / SECOND).toFixed(1)}s [{a.category}] {a.technique} {a.note}
+                          </p>
+                        ))}
+                      </div>
+                    )}
+                    {e.previewClipPath && (
+                      <Button className="secondary" onClick={() => useFile(active.id, e.id, e.previewClipPath!)}>
+                        加入时间线
+                      </Button>
+                    )}
+                    {e.extractedAssets.sfx.map((path) => (
+                      <Sound
+                        key={path}
+                        name={soundName(path)}
+                        src={fileUrl(active.id, path)}
+                        place={() => useFile(active.id, e.id, path)}
+                      />
+                    ))}
+                  </>
+                )}
+              </div>
+            )
+          })}
+          {hits?.length === 0 && <p>没有匹配的凭证</p>}
+        </>
+      )}
     </div>
   )
 }
@@ -233,7 +310,7 @@ export function SemanticAudio() {
         <details open>
           <summary className="flex items-center gap-1 cursor-pointer">
             <Sparkles size={13} />
-            内置开源 CC0 音效（免版税直接用）
+            内置音效
           </summary>
           <div className="flex flex-col gap-1 mt-1">
             {builtin.map((item) => (
